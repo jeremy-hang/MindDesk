@@ -1,0 +1,1566 @@
+"""核心流程：扫描邮件 -> 分析 -> 待办/日历/分类 -> 转达草稿；待办状态管理。"""
+import datetime as dt
+import html
+import json
+import os
+import sys
+import re
+import threading
+import traceback
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+
+from . import mail, osutil
+from .analyzer import CAT_LABEL, SELF_SUBJECTS, analyze, clean_subject, is_self_mail, strip_quoted
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+HOME = os.environ.get("MINDDESK_HOME") or ROOT          # 你的数据和设置放哪：默认和程序放一起；演示模式用单独的文件夹
+DATA = os.path.join(HOME, "data")
+STATE = os.environ.get("MAILBOT_STATE") or os.path.join(DATA, "state.json")
+CONFIG = os.path.join(HOME, "config.json")
+LOG = os.path.join(os.path.dirname(STATE), "run.log")
+_lock = threading.RLock()
+
+
+# ---------------- 配置 / 状态 ----------------
+# 分组以前叫 provinces（省区），后来改成谁都能用的 groups。旧设置、旧数据读进来时自动换成新名字
+_OLD_KEYS = {"prov" + "inces": "groups", "prov" + "ince": "group", "draft_prov" + "inces": "draft_groups", "forward_prov" + "inces": "forward_groups",
+             "other_prov" + "inces": "other_groups", "by_prov" + "ince": "by_group", "all_prov" + "inces": "all_regions", "prov" + "ince_merge": "group_merge"}
+
+
+def rename_old(x):
+    if isinstance(x, dict):
+        return {(_OLD_KEYS.get(k, k) if isinstance(k, str) and _OLD_KEYS.get(k) not in x else k): rename_old(v) for k, v in x.items()}
+    return [rename_old(v) for v in x] if isinstance(x, list) else x
+
+
+def load_config():
+    from . import boards, contacts, defaults, scenes
+    if not os.path.exists(CONFIG):            # 第一次运行：用默认配置建一个，等向导填写
+        save_config(defaults.fill_defaults({}))
+    try:
+        with open(CONFIG, encoding="utf-8") as f:
+            cfg = json.load(f)
+    except ValueError:
+        cfg = _rescue(CONFIG) or defaults.fill_defaults({})
+        cfg.pop("rescued", None)
+        save_config(cfg)
+    if any(k in cfg for k in _OLD_KEYS):
+        cfg = rename_old(cfg)
+    if "setup_done" not in cfg:               # 向导上线前就在用的老配置：已经配好了
+        cfg["setup_done"] = bool(cfg.get("account"))
+    return contacts.migrate(migrate_ai(defaults.fill_defaults(scenes.own_templates(scenes.fold_low(boards.migrate(cfg))))))
+
+
+def whoami(cfg):
+    """给 AI 的自我介绍：「职位 + 姓名」，比如「销售经理张三」；没填职位就只写姓名。"""
+    return f"{(cfg.get('my_role') or '').strip()}{cfg.get('my_name') or '我'}"
+
+
+def migrate_ai(cfg):
+    """旧版单模型配置 -> 多模型配置：{enabled, active, models:[...]}"""
+    ai = cfg.get("ai") or {}
+    if "models" not in ai:
+        models = []
+        if ai.get("base_url") or ai.get("api_key") or ai.get("model"):
+            models.append({"id": "m1", "name": ai.get("model") or "我的模型", "api_type": ai.get("api_type", "openai"),
+                           "base_url": ai.get("base_url", ""), "api_key": ai.get("api_key", ""),
+                           "model": ai.get("model", ""), "timeout": ai.get("timeout", 60)})
+        cfg["ai"] = {"enabled": bool(ai.get("enabled")) and bool(models), "active": models[0]["id"] if models else "",
+                     "models": models, "only_candidates": ai.get("only_candidates", True)}
+    return cfg
+
+
+def ai_conf(cfg):
+    """当前生效的大模型配置（扁平字典，给 llm 模块用）。AI 模式关闭时 enabled=False。"""
+    ai = cfg.get("ai") or {}
+    models = ai.get("models") or []
+    m = next((x for x in models if x.get("id") == ai.get("active")), models[0] if models else None)
+    if not m:
+        return {"enabled": False}
+    out = dict(m, lang=cfg.get("lang") or "zh")
+    out["enabled"] = bool(ai.get("enabled"))
+    out["only_candidates"] = ai.get("only_candidates", True)
+    return out
+
+
+def save_config(cfg):
+    tmp = f"{CONFIG}.{os.getpid()}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, ensure_ascii=False, indent=2)
+    os.chmod(tmp, 0o600)  # 含 API Key / 授权码：只有本人可读
+    os.replace(tmp, CONFIG)
+
+
+def _rescue(path):
+    """文件损坏（断电、磁盘满）：坏的另存一份，换回最近一份完好的备份。没有备份就返回 None。"""
+    import shutil
+    root, name = os.path.join(DATA, "backup"), os.path.basename(path)
+    with _lock:
+        bad = f"{path}.损坏-{now():%m%d-%H%M%S}"
+        shutil.copy2(path, bad)
+        for day in sorted(os.listdir(root) if os.path.isdir(root) else [], reverse=True):
+            p = os.path.join(root, day, name)
+            try:
+                with open(p, encoding="utf-8") as f:
+                    d = json.load(f)
+            except (OSError, ValueError):
+                continue
+            if isinstance(d, dict):
+                log(f"{name} 损坏，已换回 {day} 的备份；损坏的文件另存为 {os.path.basename(bad)}")
+                d["rescued"] = {"day": day, "at": now().isoformat()}
+                return d
+        log(f"{name} 损坏，也没有可用的备份；损坏的文件另存为 {os.path.basename(bad)}")
+    return None
+
+
+def load_state():
+    if os.path.exists(STATE):
+        try:
+            with open(STATE, encoding="utf-8") as f:
+                st = json.load(f)
+            if st.get("v", 1) < 2:
+                st = dict(rename_old(st), v=2)
+            return st
+        except ValueError:
+            with _lock:
+                st = _rescue(STATE) or {"v": 2, "last_scan": None, "messages": {}, "todos": {}, "drafts": [], "briefings": {}}
+                save_state(st)
+            return st
+    return {"v": 2, "last_scan": None, "messages": {}, "todos": {}, "drafts": [], "briefings": {}}
+
+
+def save_state(st):
+    os.makedirs(os.path.dirname(STATE), exist_ok=True)
+    tmp = f"{STATE}.{os.getpid()}.tmp"                 # 带进程号：命令行和后台同时保存也不会写到同一个临时文件
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(st, f, ensure_ascii=False, indent=1)
+    os.chmod(tmp, 0o600)  # 含邮件摘要：只有本人可读
+    os.replace(tmp, STATE)
+
+
+def secure_data_dirs():
+    """邮件附件、写信上传的文件只给本人读写（同一台电脑上的其他账号看不到）。"""
+    for d in (DATA, os.path.join(DATA, "attachments"), os.path.join(DATA, "outgoing"), os.path.join(DATA, "backup"),
+              os.path.join(DATA, "mailbox")):
+        try:
+            os.makedirs(d, exist_ok=True)
+            os.chmod(d, 0o700)
+        except OSError:
+            pass
+
+
+SWAP = ("state.json", "library.db", "library.db-wal", "library.db-shm", "kb", "chats.json")
+
+
+def account_key(cfg):
+    import hashlib
+    return hashlib.md5(f"{mail.kind(cfg)}:{(cfg.get('account') or '').lower()}".encode()).hexdigest()[:12]
+
+
+def finish_switch():
+    """换邮箱后第一次启动：把上一个账号的待办、邮件记录和资料收进 data/accounts/<账号>/，换回这个账号原来的（有的话）。
+    通讯录、分组、看板和设置是共用的，不动。"""
+    import shutil
+    with _lock:
+        cfg = load_config()
+        old = cfg.get("switch_from")
+        if not old:
+            return
+        new = account_key(cfg)
+        if old != new and re.fullmatch(r"[0-9a-f]{12}", old):
+            base = os.path.dirname(STATE)
+            out, back = os.path.join(base, "accounts", old), os.path.join(base, "accounts", new)
+            os.makedirs(out, mode=0o700, exist_ok=True)
+            for n in SWAP:
+                p = os.path.join(base, n)
+                if os.path.exists(p) and not os.path.exists(os.path.join(out, n)):
+                    shutil.move(p, os.path.join(out, n))
+            for n in SWAP:
+                if os.path.exists(os.path.join(back, n)) and not os.path.exists(os.path.join(base, n)):
+                    shutil.move(os.path.join(back, n), os.path.join(base, n))
+            log("已切换邮箱账号，上一个账号的记录单独保存")
+        cfg.pop("switch_from", None)
+        save_config(cfg)
+
+
+def log(msg):
+    os.makedirs(DATA, exist_ok=True)
+    line = f"[{dt.datetime.now():%Y-%m-%d %H:%M:%S}] {msg}"
+    if sys.stdout and sys.stdout.isatty():       # 只在终端里运行时打印；后台服务的输出会被写进 web.log，再打印就记了两份
+        print(line, flush=True)
+    try:                                          # run.log 超过 2MB 时换一份（保留上一份 run.log.1）
+        if os.path.getsize(LOG) > 2 * 1024 * 1024:
+            os.replace(LOG, LOG + ".1")
+    except OSError:
+        pass
+    with open(LOG, "a", encoding="utf-8") as f:
+        f.write(line + "\n")
+
+
+def now():
+    return dt.datetime.now().replace(microsecond=0)
+
+
+def cn_name(sender_name):
+    """称呼用的中文名：先按通讯录的统一规则解析（括号里的中文名、去掉「-部门」后缀），再取其中的中文部分。"""
+    from .contacts import parse_name
+    n = parse_name(sender_name)
+    m = re.search(r"[一-龥]{2,6}", n)
+    return m.group(0) if m else n
+
+
+# ---------------- 待办 ----------------
+def subject_key(subject):
+    """主题去掉回复/转发前缀和括号、空白后的比较用文本（合并同一件事、比对已发送邮件都用它）。"""
+    return re.sub(r"[\s【】\[\]（）()：:]", "", clean_subject(subject))
+
+
+def _todo_key(kind, title):
+    return kind + "|" + subject_key(title)
+
+
+def _same_thread(td, msg):
+    """同主题的邮件是不是同一件事：同一会话或同一发件人才合并。
+    避免「通知」「请查收」这类通用主题把不同人的事并成一条。旧待办没记会话 / 发件人的，照旧合并。"""
+    c1, c2 = td.get("conversation"), msg.get("conversation")
+    if c1 and c2 and c1 == c2:
+        return True
+    s1, s2 = td.get("sender") or "", (msg.get("sender") or "").lower()
+    if s1 and s2 and s1 == s2:
+        return True
+    return not (c1 and c2) and not (s1 and s2)
+
+
+def _msg_of(rec):
+    """从邮件记录取出建待办要用的信息。发件人和会话一定要带上，不然同名的邮件会被并成一件事。"""
+    return {k: rec.get(k) or "" for k in ("id", "subject", "time", "sender_name", "sender", "conversation")}
+
+
+def upsert_todo(st, msg, res):
+    t = res["todo"]
+    kind = t.get("kind") or ("forward" if res["category"] == "forward" else "todo")
+    key = _todo_key(kind, msg["subject"])
+    for td in st["todos"].values():
+        if td["key"] == key and td["status"] != "done" and _same_thread(td, msg):
+            fresh = msg["id"] not in td["msg_ids"]
+            if fresh:
+                td["msg_ids"].append(msg["id"])
+            newest = msg["time"] >= td.get("last_time", "")
+            td["last_time"] = max(td.get("last_time", ""), msg["time"])
+            td["first_time"] = min(td.get("first_time") or msg["time"], msg["time"])
+            new_dl = t.get("deadline")
+            # 以最新一封邮件写的截止时间为准（提前、推后都跟）；你自己改过的时间不动，只提醒你新邮件写了什么
+            if new_dl and new_dl != td.get("deadline"):
+                if td.get("deadline_mine"):
+                    if newest and fresh:
+                        td["deadline_text"] = f"新来信写的是 {new_dl[5:16].replace('T', ' ')}，你改过时间，没有自动改"
+                elif newest or not td.get("deadline"):
+                    td["deadline"], td["deadline_text"] = new_dl, t.get("deadline_text")
+            # 「可能已办完」或推迟着的时候，对方又来信提了要求：重新放回待办
+            if fresh and newest:
+                if td["status"] == "suspected":
+                    td["status"], td["suspect_reason"] = "open", ""
+                td["snooze_until"] = None
+            td["updated"] = now().isoformat()
+            return td, False
+    tid = uuid.uuid4().hex[:10]
+    td = {
+        "id": tid, "key": key, "kind": kind, "title": t["title"], "detail": t.get("detail", ""),
+        "deadline": t.get("deadline"), "deadline_text": t.get("deadline_text"),
+        "status": "open", "suspect_reason": "", "created": now().isoformat(), "updated": now().isoformat(),
+        "first_time": msg["time"], "last_time": msg["time"], "msg_ids": [msg["id"]],
+        "sender_name": msg.get("sender_name", ""), "subject": msg.get("subject", ""),
+        "sender": (msg.get("sender") or "").lower(), "conversation": msg.get("conversation") or "",
+        "priority": res.get("priority", 2), "event_id": None, "done_at": None,
+    }
+    st["todos"][tid] = td
+    return td, True
+
+
+def set_todo_status(todo_id, status):
+    with _lock:
+        cfg = load_config()
+        st = load_state()
+        td = st["todos"].get(todo_id)
+        if not td:
+            return False
+        if status == "open" and td["status"] in ("suspected", "done"):
+            td["not_done_at"] = now().isoformat()            # 你说了没办完：在这之前的回复、转发不再当作办完的依据
+        td["status"] = status
+        td["done_at"] = now().isoformat() if status == "done" else None
+        if status != "suspected":
+            td["suspect_reason"] = "" if status == "open" else td.get("suspect_reason", "")
+        save_state(st)
+    if cfg.get("outlook_categories"):
+        cat = cfg["category_forward"] if td["kind"] == "forward" else cfg["category_todo"]
+        for mid in td["msg_ids"]:
+            mail.set_category(mid, cat, on=(status != "done"))
+    if td.get("event_id") and status in ("done", "open"):
+        try:
+            mail.set_event_subject(td["event_id"], ("[已完成] " if status == "done" else "[待办] ") + td["title"])
+        except Exception as e:
+            log(f"同步日历标题失败：{e}")
+    _push_flags(td, status)
+    if status == "done" and td.get("manual") and td.get("repeat"):
+        try:
+            from . import manual
+            manual.on_done(td)
+        except Exception as e:
+            log(f"生成下一次重复待办失败：{e}")
+    return True
+
+
+def _push_flags(td, status):
+    """待办完成 / 重新打开时，把 Outlook 里对应邮件的旗标一起改（只改你在 Outlook 里插过旗的邮件）。"""
+    st = load_state()
+    for mid in td.get("msg_ids", []):
+        rec = st["messages"].get(mid) or {}
+        cur = rec.get("ol_flag")
+        want = None
+        if status == "done" and cur == "not completed":
+            want = "completed"
+        elif status == "open" and cur == "completed":
+            want = "not completed"
+        if not want:
+            continue
+        try:
+            mail.set_flag(mid, want)
+            with _lock:
+                st2 = load_state()
+                if mid in st2["messages"]:
+                    st2["messages"][mid]["ol_flag"] = want
+                    save_state(st2)
+        except Exception as e:
+            log(f"同步 Outlook 旗标失败：{e}")
+
+
+def sync_flags(days=7, extra_ids=(), out=None):
+    """Outlook -> 这里：插旗未完成的邮件变成待办；旗标标为完成的，待办跟着完成；原邮件被删了，待办标为待确认。
+    extra_ids：顺便一起查的邮件；out：传入一个 dict，把查到的状态（含已回复 / 已转发）交回去，省得再查一遍 Outlook。"""
+    st = load_state()
+    cut = (now() - dt.timedelta(days=days)).isoformat()
+    live = [t for t in st["todos"].values() if t["status"] in ("open", "suspected")]
+    ids = sorted({m for t in live for m in t["msg_ids"]} | {mid for mid, r in st["messages"].items() if r["time"] >= cut} | set(extra_ids))
+    states = {}
+    try:
+        for i in range(0, len(ids), 80):
+            states.update(mail.message_states(ids[i:i + 80]))
+    except Exception as e:
+        log(f"读取 Outlook 旗标失败：{e}")
+        return 0
+    if not states:
+        return 0
+    if out is not None:
+        out.update(states)
+    trust_missing = len(states) >= len(ids) * 0.6      # Outlook 一大半都查不到时，多半是没开或出错，不当成删除
+    to_done, reopen, changed = [], [], 0
+    with _lock:
+        st = load_state()
+        prev = {}
+        for mid, x in states.items():
+            rec = st["messages"].get(mid)
+            if not rec:
+                continue
+            prev[mid] = rec.get("ol_flag", "__first__")
+            if (rec.get("ol_flag"), rec.get("ol_folder")) != (x["flag"], x["folder"]):
+                rec["ol_flag"], rec["ol_folder"] = x["flag"], x["folder"]
+                changed += 1
+        # 1) 已有待办：旗标完成 -> 完成；邮件删了 -> 待确认
+        for t in st["todos"].values():
+            if t["status"] not in ("open", "suspected"):
+                continue
+            xs = [states.get(m) for m in t["msg_ids"]]
+            if any(x and x["flag"] == "completed" and prev.get(m) != "completed" for m, x in zip(t["msg_ids"], xs)):
+                to_done.append(t["id"])
+                t["done_reason"] = mail.wording("你在 Outlook 里把旗标标为完成")
+            elif t.get("not_done_at"):                        # 你说过没办完：原邮件删了也照样留着
+                continue
+            elif t["status"] == "open" and xs and all(x and x["deleted"] for x in xs):
+                t["status"], t["suspect_reason"] = "suspected", mail.wording("原邮件已在 Outlook 里删除")
+                changed += 1
+            elif t["status"] == "open" and trust_missing and xs and all(x is None for x in xs):
+                t["status"], t["suspect_reason"] = "suspected", mail.wording("原邮件在 Outlook 里找不到了（可能已删除）")
+                changed += 1
+        # 2) 插了旗的邮件 -> 待办
+        for mid, x in states.items():
+            rec = st["messages"].get(mid)
+            if not rec or x["flag"] != "not completed" or x["deleted"]:
+                continue
+            td = st["todos"].get(rec.get("todo_id") or "")
+            newly = prev.get(mid) not in ("not completed", "__first__")
+            if td and td["status"] != "done":
+                continue
+            if td and td["status"] == "done":
+                if newly:                                  # 完成后你又在 Outlook 里插了旗：重新打开
+                    reopen.append(td["id"])
+                continue
+            msg = _msg_of(rec)
+            res = {"category": "todo", "priority": 2,
+                   "todo": {"title": clean_subject(rec["subject"]), "deadline": None, "deadline_text": "", "kind": "todo",
+                            "detail": mail.wording("你在 Outlook 里给这封邮件插了旗")}}
+            td, _ = upsert_todo(st, msg, res)
+            td["from_flag"] = True
+            rec["todo_id"] = td["id"]
+            if rec.get("category") in ("fyi", "low", "meeting"):
+                rec["category"] = "todo"
+            changed += 1
+        if changed or to_done:
+            save_state(st)
+    for tid in reopen:
+        set_todo_status(tid, "open")
+    for tid in to_done:
+        set_todo_status(tid, "done")
+    return changed + len(to_done)
+
+
+def snooze_todo(todo_id, when):
+    """推迟待办：when = tomorrow / 3d / monday / 具体时间(ISO)；到点自动回到待办列表。"""
+    n = now()
+    if when == "tomorrow":
+        until = (n + dt.timedelta(days=1)).replace(hour=9, minute=0, second=0)
+    elif when == "3d":
+        until = (n + dt.timedelta(days=3)).replace(hour=9, minute=0, second=0)
+    elif when == "monday":
+        until = (n + dt.timedelta(days=(7 - n.weekday()) or 7)).replace(hour=9, minute=0, second=0)
+    elif when in ("", None, "cancel"):
+        until = None
+    else:
+        until = dt.datetime.fromisoformat(when)
+    with _lock:
+        st = load_state()
+        td = st["todos"].get(todo_id)
+        if not td:
+            return None
+        td["snooze_until"] = until.isoformat() if until else None
+        save_state(st)
+    return td["snooze_until"]
+
+
+def notify_new(created_ids):
+    """新出现的紧急事项（今天到期 / 已逾期 / 高优先级），弹系统通知。"""
+    cfg = load_config()
+    if not cfg.get("notify", True) or not created_ids:
+        return
+    st = load_state()
+    n = now()
+    urgent = []
+    for tid in created_ids:
+        t = st["todos"].get(tid)
+        if not t or t["status"] != "open":
+            continue
+        d = dt.datetime.fromisoformat(t["deadline"]) if t.get("deadline") else None
+        if (d and d.date() <= n.date()) or t.get("priority") == 1:
+            urgent.append(t)
+    if urgent:
+        lines = "；".join(t["title"][:24] for t in urgent[:3])
+        mail.notify("MindDesk", lines + ("……" if len(urgent) > 3 else ""), f"{len(urgent)} 件紧急事项需要处理")
+
+
+def daily_backup(keep=7):
+    """每天备份一次设置和数据（保留最近 7 天）。"""
+    import shutil
+    root = os.path.join(DATA, "backup")
+    day = now().date().isoformat()
+    dst = os.path.join(root, day)
+    if os.path.isdir(dst):
+        return None
+    os.makedirs(dst, exist_ok=True)
+    os.chmod(root, 0o700)
+    for f in (CONFIG, STATE):
+        if os.path.exists(f):
+            shutil.copy2(f, os.path.join(dst, os.path.basename(f)))
+            os.chmod(os.path.join(dst, os.path.basename(f)), 0o600)
+    for old in sorted(d for d in os.listdir(root) if os.path.isdir(os.path.join(root, d)))[:-keep]:
+        shutil.rmtree(os.path.join(root, old), ignore_errors=True)
+    log(f"已备份设置和数据：data/backup/{day}")
+    try:
+        clean_caches()
+    except Exception as e:
+        log(f"清理附件缓存失败：{e}")
+    return dst
+
+
+def clean_caches(days=30):
+    """每天一次，只清理能重新生成的附件缓存：data/attachments/<邮件>/拆分、转换。
+
+    只动「邮件记录已过期（不在扫描范围、也没有未完成的待办 / 等待回复）」且 30 天没动过的；
+    原件、交回的表（回收）、汇总表一律不删。"""
+    import shutil
+    import time
+    root = os.path.join(DATA, "attachments")
+    if not os.path.isdir(root):
+        return 0
+    st = load_state()
+    keep = set(st.get("messages") or {}) | {str(w.get("msg_id")) for w in (st.get("waits") or {}).values()}
+    cut = time.time() - days * 86400
+    n = 0
+    for mid in os.listdir(root):
+        if mid in keep or not mid.isdigit():
+            continue
+        for sub in ("拆分", "转换"):
+            d = os.path.join(root, mid, sub)
+            if os.path.isdir(d) and os.path.getmtime(d) < cut:
+                shutil.rmtree(d, ignore_errors=True)
+                n += 1
+    if n:
+        log(f"已清理 {n} 个过期的拆分 / 转换缓存（原件和交回的表都保留）")
+    return n
+
+
+def refresh_style(force=False):
+    """从你最近发出的邮件里取一些例子，让 AI 模仿你的写法（每天更新一次）。"""
+    cfg = load_config()
+    st = load_state()
+    if not force and (st.get("style_updated") or "")[:10] == now().date().isoformat():
+        return st.get("style_samples") or []
+    samples = []
+    try:
+        for batch in mail.iter_folder(f"mail folder id {int(cfg['sent_folder_id'])}", 30, 2000, with_body=True, batch=50):
+            for m in batch:
+                body = strip_quoted(m.get("body", ""))
+                body = re.sub(r"\n{2,}", "\n", body).strip()
+                # 去掉签名
+                marks = [m for m in [cfg.get("my_name")] + list(cfg.get("signature_markers") or []) if m]
+                if marks:
+                    body = re.split(r"\n\s*(" + "|".join(re.escape(m) + r"\s*$" for m in marks) + ")", body, flags=re.M)[0].strip()
+                if 25 <= len(body) <= 600 and not m["subject"].startswith(SELF_SUBJECTS + ("自动回复",)):
+                    samples.append({"subject": m["subject"][:40], "to": m["to"][:2], "body": body})
+            if len(samples) >= 12:
+                break
+    except Exception as e:
+        log(f"读取写作风格样本失败：{e}")
+        return st.get("style_samples") or []
+    with _lock:
+        st = load_state()
+        st["style_samples"] = samples[:12]
+        st["style_updated"] = now().isoformat()
+        save_state(st)
+    return samples[:12]
+
+
+def style_hint(n=5):
+    """给 AI 的写作风格参考（他最近写的几封邮件正文）。"""
+    sm = (load_state().get("style_samples") or [])[:n]
+    if not sm:
+        return ""
+    ex = "\n---\n".join(x["body"][:300] for x in sm)
+    return ("\n\n【他平时写邮件的例子，请模仿他的称呼习惯和语气，但不要照抄内容；该说明清楚的事照样写清楚，不要因为例子短就省略】\n" + ex)
+
+
+def confirm_all_suspected():
+    """把所有「可能已办完」的标为完成。返回撤销用的记录 [{id, prev}]。"""
+    with _lock:
+        st = load_state()
+        ids = [t["id"] for t in st["todos"].values() if t["status"] == "suspected"]
+    for i in ids:
+        set_todo_status(i, "done")
+    return [{"id": i, "prev": "suspected"} for i in ids]
+
+
+def complete_group(kind):
+    """把某一类没做完的待办全部标为完成。返回撤销用的记录 [{id, prev}]。"""
+    with _lock:
+        st = load_state()
+        items = [{"id": t["id"], "prev": t["status"]} for t in st["todos"].values() if t["kind"] == kind and t["status"] != "done"]
+    for x in items:
+        set_todo_status(x["id"], "done")
+    return items
+
+
+def undo_batch(undo):
+    """撤销一次批量操作：待办恢复到原来的状态，邮件去掉「不需要回复」标记。重复待办完成时已生成的下一次不撤销。"""
+    msgs = [str(m) for m in (undo.get("msgs") or [])]
+    if msgs:
+        with _lock:
+            st = load_state()
+            for mid in msgs:
+                rec = st["messages"].get(mid)
+                if rec:
+                    rec.pop("manual_done", None)
+            save_state(st)
+    if undo.get("skips"):
+        from . import flow
+        flow.unskip([str(m) for m in undo["skips"]])
+    n = 0
+    for x in undo.get("todos") or []:
+        if x.get("id") and x.get("prev") in ("open", "suspected") and set_todo_status(str(x["id"]), x["prev"]):
+            n += 1
+    return n
+
+
+def _detect_handled(st, cfg, sent_msgs, flags=None):
+    """根据"已回复/已转发"标记和已发送邮件，把可能已完成的待办标为"疑似已完成"（需你确认）。"""
+    open_todos = [t for t in st["todos"].values() if t["status"] == "open" and not t.get("manual")]   # 自己加的待办只由你自己完成
+    if not open_todos:
+        return 0
+    if flags is None:
+        ids = sorted({m for t in open_todos for m in t["msg_ids"]})
+        flags = {}
+        try:
+            for i in range(0, len(ids), 80):
+                flags.update(mail.message_flags(ids[i:i + 80]))
+        except Exception as e:
+            log(f"读取回复标记失败：{e}")
+    sent_by_key = {}
+    for s in sent_msgs:
+        k = subject_key(s["subject"])
+        sent_by_key.setdefault(k, []).append(s)
+    n = 0
+    for t in open_todos:
+        # 只认「最新一封来信之后、你上次说没办完之后」的回复：回过旧邮件，不代表新要求办完了
+        reason, since = "", max(t["last_time"], (t.get("not_done_at") or "")[:19])
+        if since == t["last_time"]:
+            for mid in t["msg_ids"]:
+                if (st["messages"].get(mid) or {}).get("time", since) < since:
+                    continue
+                r, f = flags.get(mid, (False, False))
+                if r or f:
+                    reason = "你已" + ("回复" if r else "转发") + "过这封邮件"
+                    break
+        if not reason:
+            k = t["key"].split("|", 1)[1]
+            hits = [s for s in sent_by_key.get(k, []) if s["time"] >= since]
+            if t["kind"] == "forward":
+                # 转达类：看发给各分组联系人的邮件是否都发出
+                prov_emails = {p["name"]: {c["email"].lower() for c in p.get("contacts", [])} for p in cfg["groups"]}
+                need = set(t.get("draft_groups") or [])
+                done = {pn for pn, em in prov_emails.items() if pn in need and any(set(s["to"]) & em for s in hits)}
+                if need and done >= need:
+                    reason = "转发邮件均已发出"
+            elif hits:
+                reason = "已发送邮件中有同主题的回复（" + hits[-1]["time"][5:16].replace("T", " ") + "）"
+        if reason:
+            t["status"] = "suspected"
+            t["suspect_reason"] = reason
+            n += 1
+    return n
+
+
+# ---------------- 扫描 ----------------
+_scan_lock = threading.Lock()
+SCAN_STATUS = {"running": False, "msg": "", "last_error": "", "pct": 0, "finished": None}
+
+
+def scan(full=False, progress=None, dry_run=False):
+    if not _scan_lock.acquire(blocking=False):
+        return {"error": "已经有一个扫描在运行"}
+    SCAN_STATUS.update(running=True, msg=mail.wording("正在读取 Outlook 邮件……"), last_error="", pct=1)
+    try:
+        return _scan(full, progress, dry_run)
+    except Exception as e:
+        SCAN_STATUS["last_error"] = str(e)
+        log("扫描出错：" + traceback.format_exc())
+        raise
+    finally:
+        SCAN_STATUS["running"] = False
+        _scan_lock.release()
+
+
+WINDOW = 7                 # 平时回看几天
+_SENT = {}                 # 已发送邮件的信息（不含正文），只在内存里，省得每次扫描重读一个月
+_TRIED = set()             # 看到过但没读成功的编号：不为同一封反复触发扫描
+
+
+def sent_heads(cfg, days):
+    """最近 days 天发出的邮件（不含正文）。读过的留在内存里，每次只补新的。"""
+    box = _SENT.setdefault((mail.kind(cfg), cfg["account"], cfg["sent_folder_id"]), {})
+    for b in mail.iter_new(mail.sent_expr(cfg), {i: m["time"] for i, m in box.items()}, days, 0, with_body=False, batch=100):
+        box.update({m["id"]: m for m in b})
+    cut = (now() - dt.timedelta(days=days)).isoformat()
+    for i in [i for i, m in box.items() if m["time"] <= cut]:
+        del box[i]
+    return sorted(box.values(), key=lambda m: m["time"], reverse=True)
+
+
+def has_new(cfg):
+    """只比对编号，看有没有还没读过的邮件。不读正文，零点几秒。"""
+    cut = (now() - dt.timedelta(days=WINDOW)).isoformat()
+    known = load_state()["messages"]
+    n = sum(1 for r in known.values() if r["time"] > cut)
+    miss = {i for i in mail.recent_ids(mail.inbox_expr(cfg["account"]), max(n, 20)) if i not in known} - _TRIED
+    _TRIED.update(miss)
+    return len(miss)
+
+
+def _retry_ai(cfg, created_ids, limit=40):
+    """上次连不上 AI、先用规则分类的邮件：现在连上了就补做。你已经处理过或改过的不动。"""
+    st = load_state()
+    ids = [i for i, r in st["messages"].items() if r.get("ai_failed")]
+    todo = []
+    for i in ids[:limit]:
+        r = st["messages"][i]
+        td = st["todos"].get(r.get("todo_id") or "")
+        if r.get("manual_done") or r.get("late") or str(r.get("reason", "")).startswith("你改为") or (td and td["status"] == "done"):
+            todo.append((i, None))
+            continue
+        me = cfg["account"].lower()
+        m = dict(_msg_of(r), body=mail.read_body(i, 3000), attachments=r.get("attachments") or [], to=[me] if r.get("to_me") else [], cc=[me] if r.get("cc_me") else [])
+        res = analyze(m, cfg)
+        if res.get("ai_failed"):                           # 还是连不上：这次不再试了
+            break
+        todo.append((i, (m, res)))
+    if not todo:
+        return 0
+    with _lock:
+        st = load_state()
+        for i, x in todo:
+            rec = st["messages"].get(i)
+            if rec and rec.pop("ai_failed", None) and x:
+                _reapply(st, rec, x[0], x[1], created_ids)
+        save_state(st)
+    n = sum(1 for _, x in todo if x)
+    if n:
+        log(f"AI 恢复，补分类 {n} 封")
+    return n
+
+
+def late_list(st):
+    """「补收」：以前漏掉、看起来要处理的邮件。"""
+    return sorted((r for r in st["messages"].values() if r.get("late")), key=lambda r: r["time"], reverse=True)
+
+
+def late_decide(ids, add):
+    """补收的邮件：加入待办，或者不用管。"""
+    n, gone = 0, []
+    with _lock:
+        st = load_state()
+        for i in ids:
+            rec = st["messages"].get(str(i))
+            res = rec and rec.pop("late", None)
+            if not res:
+                continue
+            n += 1
+            if add:
+                td, _ = upsert_todo(st, _msg_of(rec), res)
+                rec["todo_id"] = td["id"]
+                if res["category"] == "forward":
+                    td["forward_msg"], td["forward_groups"] = rec["id"], res["forward"]["groups"]
+            else:
+                rec["manual_done"] = now().isoformat()
+                gone.append(dict(rec))
+        save_state(st)
+    if gone:
+        from . import flow
+        flow.dismissed(gone)
+    return n
+
+
+def _scan(full, progress, dry_run=False):
+    cfg = load_config()
+    if not cfg.get("setup_done") or not cfg.get("account"):
+        raise ValueError("还没有完成首次设置：请在网页上选择邮箱账号")
+    if dry_run:  # 试运行：不写日历、不打分类、不建草稿
+        cfg.update(calendar_sync=False, outlook_categories=False, auto_create_forward_drafts=False)
+    st = load_state()
+    first_run = not st.get("last_scan")
+    scan_days = float(cfg.get("scan_days", 30))
+    started = now()
+    last = None if first_run else dt.datetime.fromisoformat(st["last_scan"])
+    today = started.date().isoformat()
+    # 每天第一次核对整个范围，平时看最近 7 天。按编号比对，已有的不再读，范围大也不慢
+    if first_run or full or st.get("audit_day") != today:
+        days = scan_days
+    else:
+        days = min(scan_days, max(WINDOW, (started - last).total_seconds() / 86400 + 0.25))
+    late_cut = (last - dt.timedelta(days=2)).isoformat() if last else ""      # 比上次扫描还早两天的，是以前漏掉的
+    log(f"开始扫描：最近 {days:.0f} 天")
+    SCAN_STATUS.update(stage="read", pct=2, msg="正在读取最新邮件……")
+
+    created_ids, auto_forward, follow = [], [], []
+    fetched = new_count = 0
+    from . import llm
+    ai_on = llm.ready(ai_conf(cfg))
+    recent_cut = (now() - dt.timedelta(hours=cfg.get("auto_draft_recent_hours", 48))).isoformat()
+    old_cut = (now() - dt.timedelta(days=cfg.get("first_run_recent_days", 7))).isoformat()
+    # 从最新的邮件开始一批批读：每批读完立刻分析并保存，看板上马上能看到。
+    # 读邮件、AI 分析在锁外做；写入时重新读取最新状态再合并，避免覆盖你在看板上同时做的修改。
+    all_new = []
+    late_n = 0
+    for batch in mail.iter_new(mail.inbox_expr(cfg["account"]), {i: r["time"] for i, r in st["messages"].items()}, days):
+        fetched += len(batch)
+        known = set(load_state()["messages"])
+        new_msgs = [m for m in batch if m["id"] not in known]
+        new_count += len(new_msgs)
+        ordered = sorted(new_msgs, key=lambda x: x["time"])
+        all_new += ordered
+        if ai_on and ordered:
+            SCAN_STATUS["msg"] = f"AI 正在分类 {len(ordered)} 封邮件……"
+        with ThreadPoolExecutor(max_workers=6 if ai_on else 1) as pool:
+            results = list(pool.map(lambda x: analyze(x, cfg), ordered))
+        # 每封新邮件写一张资料库卡片（长期保存，不随邮件记录清理）
+        if not dry_run:
+            try:
+                from . import library
+                library.add([library.card_from(m, r) for m, r in zip(ordered, results) if not is_self_mail(m, cfg)])
+            except Exception as e:
+                log(f"写资料库失败：{e}")
+        with _lock:
+            st = load_state()
+            for m, res in zip(ordered, results):
+                if m["id"] in st["messages"]:
+                    continue
+                rec = {k: m[k] for k in ("id", "time", "subject", "sender_name", "sender", "attachments", "conversation")}
+                rec.update(to_me=cfg["account"].lower() in m["to"], cc_me=cfg["account"].lower() in m["cc"],
+                           snippet=strip_quoted(m["body"])[:400], category=res["category"], tag=res.get("tag") or "", priority=res["priority"],
+                           summary=res["summary"], reason=res["reason"], engine=res["engine"], forward=res.get("forward"),
+                           evidence=res.get("evidence", []), ol_replied=m.get("replied"), ol_forwarded=m.get("forwarded"),
+                           todo_id=None)
+                if res.get("ai_failed"):
+                    rec["ai_failed"] = True                 # 连不上 AI 时先用规则分的，下次扫描再补
+                st["messages"][m["id"]] = rec
+                if m.get("sender", "").lower() != cfg["account"].lower():
+                    try:
+                        from . import waits
+                        if waits.match_replies(st, [m]):
+                            # 你在等的回信：在「等待回复」里打勾就够了，不再单独生成待办
+                            ws = st["waits"].get(rec.get("reply_to_wait") or "") or {}
+                            rec["category"] = "fyi"
+                            rec["reason"] = f"对《{ws.get('subject', '')}》的回复，已在「跟进」里打勾"
+                            rec["evidence"] = [rec["reason"]]
+                            res = dict(res, todo=None, category="fyi")
+                    except Exception as e:
+                        log(f"匹配回复失败：{e}")
+                if res.get("todo") and m["time"] < late_cut:
+                    # 以前漏掉的旧邮件：先放进「补收」，加不加待办由你定，不会一下子冒出一堆旧事
+                    rec["was_late"] = True
+                    rec["late"] = {k: res.get(k) for k in ("category", "priority", "todo", "forward")}
+                    late_n += 1
+                elif res.get("todo"):
+                    td, is_new = upsert_todo(st, m, res)
+                    rec["todo_id"] = td["id"]
+                    if td.get("event_id") and td.get("deadline") and not is_new:
+                        follow.append(td["id"])
+                    if is_new:
+                        created_ids.append(td["id"])
+                        if first_run and m["time"] < old_cut:
+                            td["status"] = "suspected"
+                            td["suspect_reason"] = "首次导入的历史邮件（超过 7 天），请确认是否已经处理"
+                    if res["category"] == "forward":
+                        td["forward_msg"] = m["id"]
+                        td["forward_groups"] = res["forward"]["groups"]
+                        if (cfg.get("auto_create_forward_drafts") and not first_run and m["time"] >= recent_cut
+                                and not m.get("forwarded")):
+                            auto_forward.append(m["id"])
+            save_state(st)
+        oldest = dt.datetime.fromisoformat(min(m["time"] for m in batch))
+        covered = (now() - oldest).total_seconds() / 86400
+        SCAN_STATUS.update(pct=min(85, int(5 + 80 * covered / max(days, 0.01))),
+                           msg=f"新邮件 {new_count} 封（到 {oldest.month}月{oldest.day}日）")
+    log(f"新邮件 {new_count} 封" + (f"，其中 {late_n} 封以前漏掉的旧邮件放进「补收」" if late_n else ""))
+    if ai_on and not dry_run:
+        try:
+            _retry_ai(cfg, created_ids)
+        except Exception as e:
+            log(f"补做 AI 分类失败：{e}")
+    # 新来的会议纪要存一份全文到「资料」（不随邮件记录清理）
+    if not dry_run:
+        try:
+            from . import kb
+            kb.capture(all_new)
+        except Exception as e:
+            log(f"存会议纪要失败：{e}")
+
+    # 核对已发送邮件 / 回复标记：Outlook 查询在锁外，写入时再合并
+    SCAN_STATUS.update(pct=88, msg="正在核对已发送邮件……")
+    sent_at = {}
+    try:
+        sent = sent_heads(cfg, 37)
+        sent_at = {m["id"]: m["time"] for m in sent}
+    except Exception as e:
+        log(f"读取已发送邮件失败：{e}")
+        sent = []
+    # 我发出去的新邮件：需要对方回复的，自动加入「等待回复」
+    if cfg.get("auto_track_sent", True) and not dry_run:
+        try:
+            SCAN_STATUS.update(msg="正在检查你发出的邮件是否需要等回复……")
+            st_ = load_state()
+            seen = set(st_.get("sent_seen") or [])
+            fresh = [m for b in mail.iter_new(mail.sent_expr(cfg), {i: t for i, t in sent_at.items() if i in seen}, 3) for m in b if m["id"] not in seen]
+            if fresh:
+                from . import waits
+
+                def judge(m):
+                    try:
+                        m["_track"], m["_deadline"], m["_reason"] = waits.needs_reply(
+                            m["subject"], m.get("body", ""), dt.datetime.fromisoformat(m["time"][:19]), cfg)
+                    except Exception as e:
+                        m["_track"] = False
+                        log(f"判断是否等回复失败：{e}")
+                    return m
+                with ThreadPoolExecutor(max_workers=4) as pool:
+                    fresh = list(pool.map(judge, fresh))
+                with _lock:
+                    st = load_state()
+                    n = waits.track_sent(st, fresh, cfg)
+                    st["sent_tracking_init"] = True
+                    save_state(st)
+                if n:
+                    log(f"等待回复：新增 {n} 件（你发出的邮件里要求对方回复）")
+        except Exception as e:
+            log(f"检查发出的邮件失败：{e}")
+
+    if not dry_run:                       # 你发出的新邮件也写进资料库（带正文，只读）
+        try:
+            from . import library
+            library.capture_sent(WINDOW, heads=sent)
+        except Exception as e:
+            log(f"资料库收录已发送邮件失败：{e}")
+    # 旗标、已回复 / 已转发一次查完（sync_status 里），再据此找「可能已办完」的待办
+    flags = {}
+    try:
+        SCAN_STATUS.update(pct=90, msg="正在同步已回复 / 已转发状态……")
+        sync_status(sent, out_flags=flags)
+    except Exception as e:
+        log(f"同步处理状态失败：{e}")
+    with _lock:
+        st = load_state()
+        suspected = _detect_handled(st, cfg, sent, flags or None)
+        save_state(st)
+
+    # 日历 & 分类（Outlook 操作在锁外）
+    SCAN_STATUS.update(pct=93, msg="正在写入日历和分类……")
+    events, event_ids = 0, {}
+    st0 = load_state()
+    for tid in created_ids:
+        td = st0["todos"].get(tid)
+        if not td or td["status"] != "open":
+            continue
+        if cfg.get("calendar_sync") and td.get("deadline") and td["deadline"] >= now().isoformat():
+            try:
+                start = dt.datetime.fromisoformat(td["deadline"]) - dt.timedelta(minutes=30)
+                notes = f"来自邮件：{td['subject']}\n发件人：{td['sender_name']}\n{td.get('deadline_text') or ''}\n{td.get('detail') or ''}"
+                event_ids[tid] = mail.create_event(cfg["calendar_id"], "[待办] " + td["title"], start, 30,
+                                                      notes, cfg.get("reminder_minutes", 1440))
+                events += 1
+            except Exception as e:
+                log(f"写日历失败：{e}")
+        if cfg.get("outlook_categories"):
+            cat = cfg["category_forward"] if td["kind"] == "forward" else cfg["category_todo"]
+            for mid in td["msg_ids"]:
+                mail.set_category(mid, cat, True)
+
+    # 会议 / 培训通知（不是 Outlook 会议邀请的那种）：识别出时间就加进日历，提前 30 分钟提醒
+    meet_events = {}
+    if cfg.get("calendar_sync") and cfg.get("calendar_id") and cfg.get("meeting_to_calendar", True):
+        from .dates import find_meeting_time
+        for m in all_new:
+            rec0 = st0["messages"].get(m["id"]) or {}
+            if rec0.get("category") != "meeting" or rec0.get("meeting_event"):
+                continue
+            try:
+                when, minutes, src = find_meeting_time(m["subject"] + "\n" + strip_quoted(m.get("body", ""))[:3000],
+                                                       dt.datetime.fromisoformat(m["time"][:19]))
+                if not when or when < now():
+                    continue
+                if mail.message_class(m["id"]) != "incoming message":
+                    continue                      # 正式会议邀请本来就在日历里
+                notes = f"来自邮件：{m['subject']}\n发件人：{m.get('sender_name', '')}\n时间：{src}\n\n{strip_quoted(m.get('body', ''))[:800]}"
+                meet_events[m["id"]] = mail.create_event(cfg["calendar_id"], "[会议] " + clean_subject(m["subject"]),
+                                                            when, minutes or 60, notes, 30)
+                events += 1
+            except Exception as e:
+                log(f"会议写日历失败：{e}")
+
+    with _lock:
+        st = load_state()
+        for mid, eid in meet_events.items():
+            if mid in st["messages"]:
+                st["messages"][mid]["meeting_event"] = str(eid)
+        for tid, eid in event_ids.items():
+            if tid in st["todos"]:
+                st["todos"][tid]["event_id"] = eid
+        st["last_scan"] = started.isoformat()
+        if days >= scan_days:
+            st["audit_day"] = today
+        _prune(st, cfg)
+        save_state(st)
+
+    from . import manual
+    st = load_state()
+    for tid in dict.fromkeys(follow):                     # 截止时间跟着新来信变了：日历事项一起挪
+        if tid in st["todos"]:
+            manual._calendar_follow(st["todos"][tid], cfg, True)
+
+    drafts = 0
+    for mid in auto_forward:
+        try:
+            SCAN_STATUS["msg"] = "正在生成转发草稿……"
+            r = make_forward_drafts(mid)
+            drafts += len(r.get("drafts", []))
+        except Exception as e:
+            log(f"生成转达草稿失败 {mid}：{e}")
+
+    if not dry_run:
+        try:
+            notify_new(created_ids)
+        except Exception as e:
+            log(f"通知失败：{e}")
+        for fn in (daily_backup, refresh_style):
+            try:
+                fn()
+            except Exception as e:
+                log(f"{fn.__name__} 失败：{e}")
+    summary = {"fetched": fetched, "new": new_count, "late": late_n, "new_todos": len(created_ids),
+               "suspected": suspected, "events": events, "drafts": drafts}
+    log("扫描完成：" + json.dumps(summary, ensure_ascii=False))
+    SCAN_STATUS["pct"] = 100
+    SCAN_STATUS["finished"] = now().isoformat()
+    SCAN_STATUS["msg"] = (f"完成：新邮件 {new_count} 封，新待办 {len(created_ids)} 条，"
+                          f"写入日历 {events} 条，生成草稿 {drafts} 封")
+    return summary
+
+
+def _prune(st, cfg):
+    """邮件记录只保留扫描范围内的；待办（包括已完成的）关联的邮件永远保留，已完成的待办也不再删除。"""
+    keep_days = max(float(cfg.get("scan_days", 30)), 7) + 5
+    cut = (now() - dt.timedelta(days=keep_days)).isoformat()
+    linked = {m for t in st["todos"].values() for m in t["msg_ids"]}
+    for mid in list(st["messages"]):
+        if st["messages"][mid]["time"] < cut and mid not in linked:
+            del st["messages"][mid]
+    # 已不存在的邮件，清掉草稿索引
+    di = st.get("draft_index") or {}
+    for k in [k for k, v in di.items() if v not in st["messages"]]:
+        del di[k]
+
+
+# ---------------- 转达草稿 ----------------
+def text_to_html(text):
+    """把纯文本正文转成邮件 HTML：段落之间只留一个正常间距，不会出现大片空白。"""
+    text = (text or "").replace("\r", "").strip()
+    text = re.sub(r"[ \t]+\n", "\n", text)
+    paras = [p.strip() for p in re.split(r"\n\s*\n", text) if p.strip()]
+    out = []
+    for p in paras:
+        out.append("<p style='margin:0 0 10px;line-height:1.7'>" + "<br>".join(html.escape(l) for l in p.split("\n")) + "</p>")
+    return ("<div style='font-family:\"PingFang SC\",\"Microsoft YaHei\",微软雅黑,sans-serif;font-size:14px;color:#222'>"
+            + "".join(out) + "</div>")
+
+
+def make_forward_drafts(msg_id):
+    """定时扫描自动生成：默认正文 + 默认附件（只存草稿箱）。"""
+    from . import forward
+    return forward.auto(msg_id)
+
+
+def backfill_evidence():
+    """为旧记录补上"识别依据"（只补依据，不改变分类）。看板服务启动时调用。"""
+    from .analyzer import analyze_rules
+    cfg = load_config()
+    me = cfg["account"].lower()
+    with _lock:
+        st = load_state()
+        n = 0
+        for rec in st["messages"].values():
+            if rec.get("evidence") is not None:
+                continue
+            m = {"subject": rec["subject"], "body": rec.get("snippet", ""), "time": rec["time"],
+                 "to": [me] if rec.get("to_me") else [], "cc": [me] if rec.get("cc_me") else [],
+                 "attachments": rec.get("attachments", []), "sender": rec.get("sender", "")}
+            r = analyze_rules(m, cfg)
+            ev = r.get("evidence", [])
+            if r["category"] != rec["category"]:
+                ev = [f"识别结果：{rec.get('reason', '')}"] + [e for e in ev if e.startswith(("你在", "原文", "附件", "截止", "有 Excel"))]
+            rec["evidence"] = ev
+            n += 1
+        if n:
+            save_state(st)
+    return n
+
+
+def _reapply(st, rec, m, res, created_ids):
+    """用新的分类结果更新邮件记录和待办（st 已加锁）。不会直接删待办，改判成不用处理的放进「可能已办完」。"""
+    out = {"changed": int(rec["category"] != res["category"]), "new_todos": 0, "to_confirm": 0}
+    rec.update({k: res.get(k) for k in ("category", "tag", "priority", "summary", "reason", "engine", "forward")}, evidence=res.get("evidence", []))
+    if not res.get("ai_failed"):
+        rec.pop("ai_failed", None)
+    td = st["todos"].get(rec.get("todo_id") or "")
+    if res.get("todo") and not (td and td["status"] != "done"):
+        td2, is_new = upsert_todo(st, m, res)
+        rec["todo_id"] = td2["id"]
+        if res["category"] == "forward":
+            td2["forward_msg"] = m["id"]
+            td2["forward_groups"] = res["forward"]["groups"]
+        if is_new:
+            out["new_todos"] = 1
+            created_ids.append(td2["id"])
+    elif res.get("todo") and td:
+        if res["todo"].get("deadline") and not td.get("deadline"):
+            td["deadline"], td["deadline_text"] = res["todo"]["deadline"], res["todo"].get("deadline_text")
+        nt = res["todo"]["title"] or td["title"]
+        if td["kind"] == "forward" and not nt.startswith("转达"):
+            nt = "转达：" + nt
+        td["title"] = nt
+    elif not res.get("todo") and td and td["status"] == "open":
+        td["status"] = "suspected"
+        td["suspect_reason"] = f"AI 重新判断为「{CAT_LABEL.get(res['category'], res['category'])}」：{res['reason'].replace('AI 判断：', '')[:60]}"
+        out["to_confirm"] = 1
+    return out
+
+
+def reclassify(days=7, since=None):
+    """开启 AI 模式后：用 AI 重新分类最近 days 天的邮件，以及所有未完成待办关联的邮件。
+
+    - 原来不是待办、AI 认为需要处理的 -> 新建待办
+    - 原来是待办、AI 认为不需要处理的 -> 放进「待确认完成」，由你确认（不会直接删）
+    since：只补分类这个时间之后到的、当时是用规则分类的邮件（重新打开 AI 模式时用），别的一律不动。
+    """
+    from . import llm
+    cfg = load_config()
+    if not llm.ready(ai_conf(cfg)):
+        return {"error": "AI 模式未开启"}
+    if not _scan_lock.acquire(blocking=False):
+        return {"error": "正在扫描，请稍后"}
+    try:
+        SCAN_STATUS.update(running=True, last_error="", pct=3, msg="AI 重新分类：正在读取邮件……")
+        st = load_state()
+        open_ids = {m for t in st["todos"].values() if t["status"] == "open" for m in t["msg_ids"]}
+        if since:
+            # 只补 AI 关闭期间进来、用规则分类的邮件；AI 分过的、你手动改过的都不动
+            keep = {mid for mid, r in st["messages"].items() if r["time"] >= since[:19]
+                    and r.get("engine") == "rules" and not str(r.get("reason", "")).startswith("你改为")
+                    and not r.get("reply_to_wait")}
+            if not keep:
+                SCAN_STATUS.update(pct=100, msg="AI 模式已开启：关闭期间没有需要补分类的邮件")
+                return {"total": 0}
+            open_ids = keep
+            days = max(0.01, (now() - dt.datetime.fromisoformat(since[:19])).total_seconds() / 86400)
+        oldest_open = min([st["messages"][m]["time"] for m in open_ids if m in st["messages"]] or [now().isoformat()])
+        span = max(days, (now() - dt.datetime.fromisoformat(oldest_open)).total_seconds() / 86400 + 0.5)
+        cut = (now() - dt.timedelta(days=days)).isoformat()
+        targets = []
+        for batch in mail.iter_folder(mail.inbox_expr(cfg["account"]), span):
+            if since:
+                targets += [m for m in batch if m["id"] in open_ids]
+            else:
+                targets += [m for m in batch if m["time"] >= cut or m["id"] in open_ids]
+            SCAN_STATUS["msg"] = f"AI 重新分类：已读取 {len(targets)} 封……"
+        total = len(targets)
+        done = [0]
+
+        def work(m):
+            r = analyze(m, cfg)
+            done[0] += 1
+            SCAN_STATUS.update(pct=5 + int(85 * done[0] / max(total, 1)), msg=f"AI 正在分类 {done[0]}/{total}")
+            return r
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            results = list(pool.map(work, targets))
+        try:                                   # 重新分类时 AI 顺带写的卡片内容，也更新到资料库
+            from . import library
+            library.add([library.card_from(m, r) for m, r in zip(targets, results) if not is_self_mail(m, cfg)])
+        except Exception as e:
+            log(f"写资料库失败：{e}")
+        stats = {"total": total, "new_todos": 0, "to_confirm": 0, "changed": 0}
+        with _lock:
+            st = load_state()
+            for m, res in zip(targets, results):
+                rec = st["messages"].get(m["id"])
+                if not rec:
+                    continue
+                for k, v in _reapply(st, rec, m, res, []).items():
+                    stats[k] += v
+            save_state(st)
+        SCAN_STATUS.update(pct=100, msg=f"AI 重新分类完成：{total} 封，分类有变化 {stats['changed']} 封，"
+                                        f"新待办 {stats['new_todos']} 条，待你确认 {stats['to_confirm']} 条")
+        log("AI 重新分类：" + json.dumps(stats, ensure_ascii=False))
+        return stats
+    except Exception as e:
+        SCAN_STATUS["last_error"] = str(e)
+        log("AI 重新分类出错：" + traceback.format_exc())
+        raise
+    finally:
+        SCAN_STATUS["running"] = False
+        _scan_lock.release()
+
+
+def mark_handled(ids):
+    """把一批邮件标为已处理（不改分类）；对应的待办一起完成。返回处理的邮件数。"""
+    todo_ids = set()
+    with _lock:
+        st = load_state()
+        n = 0
+        for mid in ids:
+            rec = st["messages"].get(mid)
+            if not rec:
+                continue
+            rec["manual_done"] = now().isoformat()
+            n += 1
+            td = st["todos"].get(rec.get("todo_id") or "")
+            if td and td["status"] != "done":
+                todo_ids.add((td["id"], td["status"]))
+        save_state(st)
+    for tid, _ in todo_ids:
+        set_todo_status(tid, "done")
+    return n, {"msgs": [m for m in ids if m in st["messages"]], "todos": [{"id": i, "prev": p} for i, p in todo_ids]}
+
+
+def set_category(msg_id, category, learn_it=True):
+    """你手动改邮件分类：改分类、相应地关闭或生成待办，并记住这类邮件以后怎么分。"""
+    from . import learn
+    from .analyzer import clean_subject as _cs
+    cfg = load_config()
+    close_tid, open_tid = None, None
+    with _lock:
+        st = load_state()
+        rec = st["messages"].get(str(msg_id))
+        if not rec:
+            raise ValueError("找不到这封邮件")
+        old = rec.get("category")
+        rec["category"] = category
+        rec["reason"] = f"你改为「{learn.LABEL.get(category, category)}」"
+        rec["evidence"] = [rec["reason"]] + (rec.get("evidence") or [])[:3]
+        td = st["todos"].get(rec.get("todo_id") or "")
+        if category in ("fyi", "low", "meeting"):
+            if td and td["status"] != "done":
+                close_tid = td["id"]
+                td["done_reason"] = "你标记为不需要处理"
+        elif not td or td["status"] == "done" or (category == "forward") != (td.get("kind") == "forward"):
+            if td and td["status"] != "done":
+                close_tid = td["id"]
+            kind = "forward" if category == "forward" else "todo"
+            title = ("转达：" if kind == "forward" else "") + _cs(rec["subject"])
+            msg = _msg_of(rec)
+            res = {"category": category, "priority": 2, "todo": {"title": title, "deadline": None, "deadline_text": "", "kind": kind}}
+            ntd, _ = upsert_todo(st, msg, res)
+            ntd["status"] = "open"
+            if kind == "forward":
+                ntd["forward_msg"] = rec["id"]
+                rec["forward"] = rec.get("forward") or {"groups": [p["name"] for p in cfg["groups"]], "note": ""}
+            rec["todo_id"] = ntd["id"]
+            open_tid = ntd["id"]
+        save_state(st)
+    if close_tid:
+        set_todo_status(close_tid, "done")
+    try:
+        from . import library
+        library.set_category(msg_id, category)
+    except Exception as e:
+        log(f"资料库同步分类失败：{e}")
+    if learn_it and old != category:
+        with _lock:
+            c2 = load_config()
+            if learn.remember(c2, rec.get("sender"), rec["subject"], category):
+                save_config(c2)
+    return {"closed": close_tid, "opened": open_tid}
+
+
+def dismiss_forward(todo_id):
+    """「不是转达」：关掉这条转达待办，邮件改为仅供知悉。"""
+    with _lock:
+        st = load_state()
+        td = st["todos"].get(todo_id)
+        if not td:
+            return False
+        td["status"] = "done"
+        td["done_at"] = now().isoformat()
+        td["suspect_reason"] = "你标记为「不用转发」"
+        for mid in td["msg_ids"]:
+            if mid in st["messages"]:
+                st["messages"][mid]["category"] = "fyi"
+                st["messages"][mid]["reason"] = "你标记为不需要转发"
+        save_state(st)
+    try:
+        from . import learn
+        rec0 = st["messages"].get(td["msg_ids"][0]) or {}
+        with _lock:
+            c2 = load_config()
+            if learn.remember(c2, rec0.get("sender"), rec0.get("subject"), "fyi"):
+                save_config(c2)
+    except Exception as e:
+        log(f"记住分类失败：{e}")
+    cfg = load_config()
+    if cfg.get("outlook_categories"):
+        for mid in td["msg_ids"]:
+            mail.set_category(mid, cfg["category_forward"], on=False)
+    if td.get("event_id"):                       # 和「完成」一样：日历标题、Outlook 旗标跟着改
+        try:
+            mail.set_event_subject(td["event_id"], "[已完成] " + td["title"])
+        except Exception as e:
+            log(f"同步日历标题失败：{e}")
+    _push_flags(td, "done")
+    return True
+
+
+# ---------------- 处理记录：已回复 / 已转发 / 已转达（草稿或已发送） ----------------
+ACTION_LABEL = {"reply": "已回复", "reply_all": "已回复全部", "forward": "已转发", "relay": "已分发"}
+
+
+def record_action(msg_id, action):
+    """action: {type, to, cc, draft_id, groups?}；状态先记为草稿。"""
+    with _lock:
+        st = load_state()
+        rec = st["messages"].get(str(msg_id))
+        if not rec:
+            return
+        a = dict(action, time=now().isoformat(), state="draft")
+        rec.setdefault("actions", []).append(a)
+        if a.get("draft_id"):
+            st.setdefault("draft_index", {})[str(a["draft_id"])] = str(msg_id)
+        try:
+            from . import waits
+            waits.add(st, msg_id, a, load_config())
+        except Exception as e:
+            log(f"记录等待回复失败：{e}")
+        save_state(st)
+
+
+def mark_draft_sent(draft_id, via="system"):
+    """草稿已发送：更新对应邮件的处理记录。返回邮件 id。"""
+    with _lock:
+        st = load_state()
+        nm = (st.get("new_mails") or {}).get(str(draft_id))
+        if nm is not None:
+            nm["sent"], nm["sent_time"] = True, now().isoformat()
+            save_state(st)
+        mid = (st.get("draft_index") or {}).get(str(draft_id))
+        rec = st["messages"].get(mid or "")
+        if not rec:
+            return None
+        for a in rec.get("actions", []):
+            if str(a.get("draft_id")) == str(draft_id):
+                a["state"] = "sent"
+                a["sent_time"] = now().isoformat()
+                a["via"] = via
+        save_state(st)
+        return mid
+
+
+def msg_status(rec):
+    """把处理记录汇总成界面上的状态标签。"""
+    out = {}
+    for a in rec.get("actions", []):
+        if a.get("state") == "gone":
+            continue
+        lab = ACTION_LABEL.get(a.get("type"), "已处理")
+        cur = out.setdefault(lab, {"label": lab, "sent": False, "draft": False, "groups": [], "time": ""})
+        cur["sent"] |= a.get("state") == "sent"
+        cur["draft"] |= a.get("state") == "draft"
+        cur["groups"] += [p for p in a.get("groups", []) if p not in cur["groups"]]
+        cur["time"] = max(cur["time"], a.get("sent_time") or a.get("time") or "")
+    if rec.get("ol_replied") and "已回复" not in out and "已回复全部" not in out:
+        out["已回复"] = {"label": "已回复", "sent": True, "draft": False, "groups": [], "time": "", "outlook": True}
+    if rec.get("ol_forwarded") and "已转发" not in out and "已分发" not in out:
+        out["已转发"] = {"label": "已转发", "sent": True, "draft": False, "groups": [], "time": "", "outlook": True}
+    return list(out.values())
+
+
+def fix_asof_deadlines():
+    """以前把「数据截止 12 月 15 日」误当成期限的待办：去掉错误的期限（只做一次）。"""
+    from .dates import asof_dates
+    with _lock:
+        st = load_state()
+        if st.get("asof_fixed"):
+            return
+        for td in st["todos"].values():
+            if td.get("manual") or td["status"] == "done" or not td.get("deadline") or not td.get("first_time"):
+                continue
+            ref = dt.datetime.fromisoformat(td["first_time"][:19])
+            if dt.datetime.fromisoformat(td["deadline"][:19]).date() in asof_dates(td.get("deadline_text"), ref):
+                td["deadline"], td["deadline_text"] = None, ""
+                td.setdefault("log", []).append({"time": now().isoformat(timespec="seconds"), "text": "去掉了误判的截止时间（原文说的是数据统计日期）"})
+        st["asof_fixed"] = True
+        save_state(st)
+
+
+def migrate_actions():
+    """把以前生成过的转达草稿补进处理记录（只做一次）。"""
+    with _lock:
+        st = load_state()
+        if st.get("actions_migrated"):
+            return 0
+        n = 0
+        for d in st.get("drafts", []):
+            rec = st["messages"].get(str(d.get("msg_id")))
+            if not rec:
+                continue
+            known = {str(a.get("draft_id")) for a in rec.get("actions", [])}
+            for x in (d.get("result") or {}).get("drafts", []):
+                if str(x.get("draft_id")) in known or not x.get("draft_id"):
+                    continue
+                rec.setdefault("actions", []).append({"type": "forward" if x.get("mode") == "whole" else "relay",
+                                                      "to": x.get("to", []), "cc": [], "draft_id": str(x["draft_id"]),
+                                                      "groups": [x.get("group")] if x.get("group") else [],
+                                                      "subject": "", "time": d.get("created", now().isoformat()), "state": "draft"})
+                st.setdefault("draft_index", {})[str(x["draft_id"])] = str(d["msg_id"])
+                known.add(str(x["draft_id"]))
+                n += 1
+        st["actions_migrated"] = True
+        save_state(st)
+    return n
+
+
+def sync_status(sent_msgs=None, days=7, out_flags=None):
+    """同步处理状态：Outlook 的已回复/已转发标记 + 旗标 + 系统草稿是否已从草稿箱发出。
+    旗标和已回复/已转发一次查回来（message_states）；out_flags 传入 dict 时，把 {id: (已回复, 已转发)} 交给调用方。"""
+    cfg = load_config()
+    st = load_state()
+    cut = (now() - dt.timedelta(days=days)).isoformat()
+    open_ids = {m for t in st["todos"].values() if t["status"] != "done" for m in t["msg_ids"]}
+    ids = [mid for mid, r in st["messages"].items() if r["time"] >= cut or mid in open_ids]
+    states = {}
+    try:
+        sync_flags(days, ids, states)
+    except Exception as e:
+        log(f"同步 Outlook 旗标失败：{e}")
+    flags = {mid: (x["replied"], x["forwarded"]) for mid, x in states.items()}
+    if not flags:                                  # 上面没查到（Outlook 出错等），退回只查回复标记
+        for i in range(0, len(ids), 80):
+            try:
+                flags.update(mail.message_flags(ids[i:i + 80]))
+            except Exception as e:
+                log(f"同步回复标记失败：{e}")
+    if out_flags is not None:
+        out_flags.update(flags)
+    st = load_state()
+    pending = [(mid, a) for mid, r in st["messages"].items() for a in r.get("actions", [])
+               if a.get("state") == "draft" and a.get("draft_id")]
+    new_pending = [d for d, v in (st.get("new_mails") or {}).items() if not v.get("sent")]
+    if new_pending:
+        try:
+            ex = mail.drafts_exist(new_pending)
+            with _lock:
+                st2 = load_state()
+                for d in new_pending:
+                    if not ex.get(str(d), True) and d in st2.get("new_mails", {}):
+                        st2["new_mails"][d]["sent"] = True          # 草稿箱里没了：你在 Outlook 里发出了
+                save_state(st2)
+        except Exception as e:
+            log(f"检查新邮件草稿失败：{e}")
+    gone = {}
+    if pending:
+        try:
+            gone = mail.drafts_exist([a["draft_id"] for _, a in pending])
+        except Exception as e:
+            log(f"检查草稿状态失败：{e}")
+    if sent_msgs is None:
+        try:
+            sent_msgs = mail.fetch_sent(cfg["sent_folder_id"], days + 1)
+        except Exception:
+            sent_msgs = []
+    changed = 0
+    with _lock:
+        st = load_state()
+        for mid, (r, f) in flags.items():
+            rec = st["messages"].get(mid)
+            if rec and (rec.get("ol_replied"), rec.get("ol_forwarded")) != (r, f):
+                rec["ol_replied"], rec["ol_forwarded"] = r, f
+                changed += 1
+        for mid, a0 in pending:
+            if gone.get(str(a0["draft_id"]), True):
+                continue  # 还在草稿箱
+            rec = st["messages"].get(mid)
+            if not rec:
+                continue  # 期间邮件记录被清理了
+            for a in rec.get("actions", []):
+                if str(a.get("draft_id")) != str(a0["draft_id"]) or a.get("state") != "draft":
+                    continue
+                subj = re.sub(r"\s", "", clean_subject(a.get("subject") or rec["subject"]))
+                hit = [m for m in sent_msgs if m["time"] >= a["time"][:19]
+                       and subj[:12] in re.sub(r"\s", "", clean_subject(m["subject"]))
+                       and (not a.get("to") or set(a["to"]) & set(m["to"]))]
+                a["state"] = "sent" if hit else "gone"
+                a["via"] = "outlook"
+                if hit:
+                    a["sent_time"] = hit[0]["time"]
+                changed += 1
+        if changed:
+            save_state(st)
+    return changed
+
+
+# ---------------- 未完成的编辑（转达 / 回复窗口里的修改，关掉再打开能恢复） ----------------
+def get_edit(key):
+    with _lock:
+        return (load_state().get("edits") or {}).get(key)
+
+
+def put_edit(key, data):
+    with _lock:
+        st = load_state()
+        ed = st.setdefault("edits", {})
+        if data is None:
+            ed.pop(key, None)
+        else:
+            ed[key] = {"time": now().isoformat(), "data": data}
+        # 只保留最近 30 天
+        cut = (now() - dt.timedelta(days=30)).isoformat()
+        for k in [k for k, v in ed.items() if v.get("time", "") < cut]:
+            del ed[k]
+        save_state(st)
+
+
+# ---------------- 晨报 ----------------
+def _attempt_key(kind, now_=None):
+    n = now_ or dt.datetime.now()
+    return f"{kind}:{n.date().isoformat()}"
+
+
+def mark_attempt(kind):
+    with _lock:
+        st = load_state()
+        at = st.setdefault("auto_attempts", {})
+        at[_attempt_key(kind)] = now().isoformat()
+        for k in sorted(at)[:-20]:
+            del at[k]
+        save_state(st)
+
+
+def _recently_tried(st, kind, n, hours=2):
+    t = (st.get("auto_attempts") or {}).get(_attempt_key(kind, n))
+    try:
+        return bool(t) and (n - dt.datetime.fromisoformat(t)).total_seconds() < hours * 3600
+    except ValueError:
+        return False
+
+
+def briefing_due(cfg, st, now_=None):
+    """每日总结到点了吗：开着、今天在设定的星期里、过了设定时间（提前 5 分钟内也算）、今天还没生成过、不晚于 23 点。"""
+    sch = cfg.get("schedule") or {}
+    if sch.get("briefing_enabled") is False:
+        return False
+    n = now_ or dt.datetime.now()
+    days = sch.get("briefing_days")
+    if days is not None and n.weekday() not in [int(x) for x in days]:
+        return False
+    try:
+        h, m = [int(x) for x in str(sch.get("briefing_time") or "09:00").split(":")[:2]]
+    except ValueError:
+        h, m = 9, 0
+    at = n.replace(hour=h, minute=m, second=0, microsecond=0)
+    return at - dt.timedelta(minutes=5) <= n <= n.replace(hour=23, minute=0) and \
+        n.date().isoformat() not in (st.get("briefings") or {}) and not _recently_tried(st, "brief", n)
+
+
+def weekly_due(cfg, st, now_=None):
+    w = cfg.get("weekly_summary") or {}
+    if not w.get("enabled", True):
+        return False
+    n = now_ or dt.datetime.now()
+    if n.weekday() != int(w.get("weekday", 4)):
+        return False
+    try:
+        h, m = [int(x) for x in str(w.get("time", "14:00")).split(":")[:2]]
+    except ValueError:
+        h, m = 14, 0
+    if n < n.replace(hour=h, minute=m, second=0) - dt.timedelta(minutes=5):
+        return False
+    start = (n - dt.timedelta(days=6)).date().isoformat()
+    return ("W-" + start) not in (st.get("summaries") or {}) and not _recently_tried(st, "week", n)
+
+
+def make_briefing(force=False, open_web=None):
+    """每日总结（原晨报）：AI 写内容，存一封草稿，并打开看板的「每日总结」页。"""
+    from . import summary
+    cfg = load_config()
+    today = now().date().isoformat()
+    with _lock:
+        st = load_state()
+        if not force and today in st.get("briefings", {}):
+            return {"skipped": "今天已生成过每日总结"}
+    from . import mailer
+    send = mailer.ready(cfg)
+    rec = summary.generate(save_draft=cfg.get("briefing_draft_email", True) and not send, send_mail=send)
+    if open_web if open_web is not None else cfg.get("briefing_open_web", True):
+        osutil.open_path(f"http://127.0.0.1:{cfg.get('web_port', 8765)}/#summary")
+    return {"draft_id": rec.get("draft_id"), "model": rec.get("model"), "error": rec.get("error")}

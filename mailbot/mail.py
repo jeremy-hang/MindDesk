@@ -1,0 +1,72 @@
+"""邮箱统一入口：其他模块只调用这里，由设置决定实际走哪一种。
+
+- outlook：Mac 上的旧版 Outlook（outlook.py，AppleScript）
+- imap：QQ、网易、企业邮箱、Gmail 等（imapbox.py），Mac 和 Windows 都能用
+- demo：虚构邮箱（demobox.py），演示和测试用
+各模块的函数名和返回格式一致；要支持新的邮箱，照着写一个同样的模块，登记到 KINDS 即可（tests 会核对函数齐不齐）。
+"""
+import importlib
+import json
+import os
+
+from . import osutil
+from .outlook import SafetyViolation  # noqa: F401
+
+KINDS = {"outlook": "outlook", "imap": "imapbox", "demo": "demobox"}          # 设置里的写法 → 模块
+_cache = {"sig": None, "kind": None}
+
+
+def kind(cfg=None):
+    if cfg is None:
+        from . import engine
+        try:
+            sig = os.stat(engine.CONFIG).st_mtime_ns
+            if _cache["sig"] == sig:
+                return _cache["kind"]
+            with open(engine.CONFIG, encoding="utf-8") as f:
+                cfg = json.load(f)
+            _cache.update(sig=sig, kind=kind(cfg))
+            return _cache["kind"]
+        except (OSError, ValueError):
+            cfg = {}
+    k = (cfg.get("mail") or {}).get("kind")
+    return k if k in KINDS and not (k == "outlook" and not osutil.MAC) else "outlook" if osutil.MAC else "imap"
+
+
+def backend(cfg=None):
+    return importlib.import_module("." + KINDS[kind(cfg)], __package__)
+
+
+def sent_expr(cfg):
+    """「已发送」文件夹。"""
+    return f"mail folder id {int(cfg['sent_folder_id'])}"
+
+
+def wording(text):
+    """界面文字里的「Outlook」按实际邮箱改说法。只用在程序自己的文字上，不能用在邮件内容上。"""
+    import re
+    if kind() == "outlook":
+        return text
+    for a, b in (("本机 Outlook 发给自己", "用当前邮箱发给自己"), ("在 Outlook 中打开", "用邮件软件打开"), ("在 Outlook 里打开", "用邮件软件打开"),
+                 ("在 Outlook 打开", "用邮件软件打开"), ("旧版 Outlook", "旧版 _OL_"), ("新版 Outlook", "新版 _OL_")):
+        text = text.replace(a, b)
+    text = re.sub(r"(?<![A-Za-z_]) ?(?<![A-Za-z_])Outlook(?![A-Za-z_(/.]) ?(?=草稿箱|日历|「草稿」|收件箱|联系人)", "", text)
+    text = re.sub(r" ?(?<![A-Za-z_])Outlook(?![A-Za-z_(/.]) ?", "邮箱", text)
+    return text.replace("_OL_", "Outlook")
+
+
+def signature_html(name=None):
+    """加在每封草稿末尾的签名：自己写的优先，其次是 Outlook 里选的那个。"""
+    import html
+    from . import engine
+    t = (engine.load_config().get("signature_text") or "").strip()
+    if t:
+        return ("<div style='font-family:\"PingFang SC\",\"Microsoft YaHei\",微软雅黑,sans-serif;font-size:14px;color:#222;line-height:1.7;margin-top:14px'>"
+                + html.escape(t).replace("\n", "<br>") + "</div>")
+    return backend().signature_html(name)
+
+
+def __getattr__(name):
+    if name.startswith("__"):
+        raise AttributeError(name)
+    return getattr(backend(), name)

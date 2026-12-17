@@ -1,0 +1,33 @@
+# 推送 v1.2.0 这样的标签时，打包 Windows 免安装版（自带 Python），和源码一起放进 Release 草稿
+name: release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  windows:
+    runs-on: windows-latest
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install -r requirements.txt
+      - run: python run.py check
+      - run: python tools/make_portable.py MindDesk-windows.zip
+      - name: 用双击的脚本启动演示，确认网页能打开
+        shell: pwsh
+        run: |
+          Expand-Archive MindDesk-windows.zip -DestinationPath try
+          $env:MINDDESK_NO_OPEN = "1"
+          $p = Start-Process -PassThru cmd -ArgumentList "/c","演示MindDesk.bat" -WorkingDirectory try/MindDesk
+          $ok = $false
+          foreach ($i in 1..120) { Start-Sleep 1; try { $ok = (Invoke-WebRequest -UseBasicParsing http://127.0.0.1:8766/api/data).StatusCode -eq 200; if ($ok) { break } } catch {} }
+          taskkill /T /F /PID $p.Id | Out-Null
+          if (-not $ok) { throw "没有启动成功" }
+      - run: gh release create "${{ github.ref_name }}" MindDesk-windows.zip --draft --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}

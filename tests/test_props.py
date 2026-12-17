@@ -1,0 +1,518 @@
+"""属性测试：把修过的每一类问题写成「无论数据怎样都必须成立」的规律，用大量随机数据去找反例。
+
+随机种子固定，结果可以重现；失败时会打印出反例。全部用虚构数据，不联网、不碰你的邮箱和设置。
+"""
+import datetime as dt
+import json
+import os
+import random
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+import test_core as core
+from mailbot import analyzer, boards, briefing, dates, defaults, engine, imapbox, learn, llm, mail, mailhtml, manual, osutil, outlook, quote, splitter, waits
+
+REF = dt.datetime(2026, 12, 16, 10)          # 周三
+TMP = core.TMP
+setUpModule = core.setUpModule
+
+
+def iso(d):
+    return d.isoformat(timespec="seconds")
+
+
+class FakeBox:
+    """假邮箱：按 Outlook 的样子工作——邮件按时间倒序排，可以随时「补下载」旧邮件。"""
+
+    def __init__(self):
+        self.m = {}
+
+    def add(self, i, t, **k):
+        self.m[str(i)] = dict({"id": str(i), "time": iso(t), "subject": f"事项{i}", "sender": "a@test.cn", "sender_name": "甲", "conversation": f"c{i}",
+                               "to": ["me@test.cn"], "cc": [], "attachments": [], "body": "请于明天前反馈", "replied": False, "forwarded": False}, **k)
+
+    def order(self):
+        return sorted(self.m.values(), key=lambda x: x["time"], reverse=True)
+
+    def recent_ids(self, folder, n, start=1):
+        return [m["id"] for m in self.order()[start - 1:start - 1 + n]] if "inbox" in folder else []
+
+    def fetch(self, folder, a, b, *k, **kw):
+        return [dict(m) for m in self.order()[a - 1:b]] if "inbox" in folder else []
+
+
+class 不漏邮件(unittest.TestCase):
+    def test_编号比对_任意到达顺序都不漏不重(self):
+        rnd = random.Random(1)
+        for case in range(300):
+            box, known, seen = FakeBox(), {}, []
+            now = dt.datetime.now()
+            with mock.patch.object(outlook, "recent_ids", box.recent_ids), mock.patch.object(outlook, "_fetch_range", box.fetch):
+                for step in range(rnd.randint(1, 5)):
+                    for _ in range(rnd.choice([0, 1, 3, 60, 130])):      # 每次随机到几封，时间随机落在过去 9 天里
+                        box.add(len(box.m) + 1, now - dt.timedelta(hours=rnd.uniform(0, 216)))
+                    got = [m for b in outlook.iter_new("inbox", known, 7, batch=rnd.choice([7, 50])) for m in b]
+                    seen += [m["id"] for m in got]
+                    known.update({m["id"]: m["time"] for m in got})
+            want = sorted(i for i, m in box.m.items() if m["time"] > iso(now - dt.timedelta(days=7)) )
+            self.assertEqual(len(seen), len(set(seen)), f"第 {case} 组有邮件读了两次")
+            self.assertEqual(sorted(seen), want, f"第 {case} 组漏了邮件")
+
+    def test_IMAP_晚进收件箱的也不漏(self):
+        rnd = random.Random(2)
+        with mock.patch.object(imapbox, "_sync", lambda c, w, days: {r[0] for r in imapbox._db().execute("SELECT uid FROM msgs WHERE uid IS NOT NULL")}), \
+                mock.patch.object(imapbox, "_Session", mock.MagicMock()):
+            now, known, seen = dt.datetime.now(), {}, []
+            with imapbox._DB() as d:
+                d.execute("DELETE FROM msgs")
+            for step in range(6):
+                with imapbox._DB() as d:
+                    for _ in range(rnd.randint(1, 30)):
+                        d.execute("INSERT INTO msgs(folder, uid, mid, time, subject, rto, rcc, atts, body) VALUES('inbox', ?, ?, ?, 's', '[]', '[]', '[]', 'x')",
+                                  (rnd.randint(1, 10**9), str(rnd.random()), iso(now - dt.timedelta(hours=rnd.uniform(0, 160)))))
+                got = [m for b in imapbox.iter_new("inbox", known, 7) for m in b]
+                seen += [m["id"] for m in got]
+                known.update({m["id"]: m["time"] for m in got})
+            with imapbox._DB() as d:
+                want = sorted(str(r[0]) for r in d.execute("SELECT id FROM msgs"))
+        self.assertEqual(sorted(seen), want)
+
+    def scan(self, box, st=None):
+        if st is not None:
+            engine.save_state(st)
+        cfg = dict(core.CFG, setup_done=True, sent_folder_id=1, scan_days=30, ai={"enabled": False})
+        with mock.patch.object(outlook, "recent_ids", box.recent_ids), mock.patch.object(outlook, "_fetch_range", box.fetch), \
+                mock.patch.object(mail, "backend", lambda *a: outlook), mock.patch.object(engine, "load_config", lambda: defaults.fill_defaults(json.loads(json.dumps(cfg)))), \
+                mock.patch.object(engine, "ai_conf", lambda c=None: {"enabled": False}), mock.patch.object(engine, "sync_status", lambda *a, **k: None), \
+                mock.patch.object(engine, "notify_new", lambda *a: None), mock.patch.object(engine, "daily_backup", lambda: None), \
+                mock.patch.object(engine, "refresh_style", lambda: None), mock.patch.object(outlook, "message_flags", lambda ids: {}), \
+                mock.patch.object(outlook, "set_category", lambda *a: None), mock.patch.object(outlook, "create_event", lambda *a, **k: "1"):
+            return engine.scan(), engine.load_state()
+
+    def test_扫描_刚晚到的照常进待办_以前漏掉的先进补收(self):
+        now = dt.datetime.now()
+        box = FakeBox()
+        box.add(1, now - dt.timedelta(hours=1))
+        r, st = self.scan(box, {"last_scan": iso(now - dt.timedelta(hours=1)), "messages": {}, "todos": {}, "drafts": [], "briefings": {}})
+        box.add(2, now - dt.timedelta(hours=9))                # 晚到 9 小时：旧做法只回看 6 小时，会漏
+        box.add(3, now - dt.timedelta(days=10))                # 十天前漏掉的
+        with mock.patch.object(engine, "_TRIED", set()):
+            st["audit_day"] = ""
+            r, st = self.scan(box, st)
+        self.assertEqual({m for t in st["todos"].values() for m in t["msg_ids"]}, {"1", "2"})
+        self.assertEqual([x["id"] for x in engine.late_list(st)], ["3"])
+        self.assertEqual(engine.late_decide(["3"], True), 1)
+        st = engine.load_state()
+        self.assertEqual({m for t in st["todos"].values() for m in t["msg_ids"]}, {"1", "2", "3"})
+        self.assertEqual(engine.late_list(st), [])
+
+    def test_没有新邮件时不再反复触发(self):
+        box = FakeBox()
+        box.add(1, dt.datetime.now())
+        engine.save_state({"messages": {}, "todos": {}})
+        with mock.patch.object(outlook, "recent_ids", box.recent_ids), mock.patch.object(mail, "backend", lambda *a: outlook), mock.patch.object(engine, "_TRIED", set()):
+            self.assertEqual([engine.has_new(core.CFG), engine.has_new(core.CFG)], [1, 0])
+
+
+class 截止时间(unittest.TestCase):
+    def test_常见写法全部认对(self):
+        cases = [("请在今天下午3点前反馈", "12-16 15:00"), ("明天下午3点前给我", "12-17 15:00"), ("明天晚上8点前提交", "12-17 20:00"), ("后天上午10点前反馈", "12-18 10:00"),
+                 ("周五下午3点前回复", "12-18 15:00"), ("下周一上午9点前提交", "12-21 09:00"), ("请于12月20日下午3点前反馈", "12-20 15:00"),
+                 ("请于12月20日晚上12点前反馈", "12-20 23:59"), ("12/20前反馈", "12-20 18:00"), ("12-20前反馈", "12-20 18:00"), ("请于本月25日前反馈", "12-25 18:00"),
+                 ("25号前给我", "12-25 18:00"), ("十二月二十日前反馈", "12-20 18:00"), ("三天内反馈", "12-19 18:00"), ("今晚8点前", "12-16 20:00"),
+                 ("请于2026年12月20日18:30前", "12-20 18:30"), ("下周三前反馈", "12-23 18:00"), ("下班前反馈", "12-16 17:30"), ("EOD tomorrow", "12-17 18:00"),
+                 ("please reply by Dec 20", "12-20 18:00"), ("by Friday 5pm", "12-18 17:00"), ("reply by 5pm Friday", "12-18 17:00"), ("请在12月18日（周五）17:00前", "12-18 17:00"),
+                 ("12月14日（下周一）下班前", None), ("24小时内回复", "12-17 10:00"), ("两个工作日内", "12-18 18:00"), ("请于1月5日前", "01-05 18:00")]
+        not_dl = ["12月20日 14:00 会议", "数据截至12月15日", "项目进展截止12月15日", "第3号楼", "版本1.2前", "过去三天内", "近7天内", "60天内未回款的客户", "12月10日的会议纪要", "报价10-12元"]
+        for t, w in cases + [(x, None) for x in not_dl]:
+            d, _ = dates.find_deadline(t, REF)
+            if t == "12月14日（下周一）下班前":
+                self.assertIsNone(d)            # 已经过去两天
+            else:
+                self.assertEqual(d and d.strftime("%m-%d %H:%M"), w, t)
+
+    def test_随机日期和钟点都还原得出来(self):
+        rnd = random.Random(3)
+        forms = [lambda d: f"{d.month}月{d.day}日", lambda d: f"{d.year}年{d.month}月{d.day}日", lambda d: f"{d.year}-{d.month:02d}-{d.day:02d} ", lambda d: f"{d.month}/{d.day} ",
+                 lambda d: d.strftime("%b ") + str(d.day) + " "]
+        clocks = [lambda h: (f"{h}:30", h, 30), lambda h: (f"{h}点", h, 0), lambda h: (f"下午{h - 12}点", h, 0) if h > 12 else (f"上午{h}点", h, 0), lambda h: ("", 18, 0)]
+        for _ in range(5000):
+            d, h = (REF + dt.timedelta(days=rnd.randint(1, 150))).date(), rnd.randint(8, 22)
+            c, hh, mm = rnd.choice(clocks)(h)
+            s = rnd.choice(["请于", "", "麻烦在", "务必于"]) + rnd.choice(forms)(d) + c + "前反馈"
+            got, _ = dates.find_deadline(s, REF)
+            self.assertEqual(got, dt.datetime.combine(d, dt.time(hh, mm)), s)
+
+    def test_统计口径永远不算截止(self):
+        rnd = random.Random(4)
+        for _ in range(2000):
+            m, d = rnd.randint(1, 12), rnd.randint(1, 28)
+            s = rnd.choice(["数据截至{}", "项目进展截止{}", "截至{}的库存情况如下", "业绩统计截止到{}"]).format(f"{m}月{d}日")
+            self.assertEqual(dates.find_deadline(s, REF), (None, None), s)
+
+    def test_乱码文字不崩溃(self):
+        rnd = random.Random(5)
+        z = "请于在前截止12月日号点周五下午：3/-.年2026今明后天本每个一二十\n（）by fri dec 5pm within days<>&\"'{}[]@"
+        for _ in range(8000):
+            s = "".join(rnd.choice(z) for _ in range(rnd.randint(0, 60)))
+            dates.find_deadline(s, REF), dates.find_meeting_time(s, REF)
+            try:
+                manual.parse(s, {"directory": [], "groups": [], "teams": []}, REF)
+            except ValueError:
+                pass                                                  # 没写要做什么：提示补充，不算出错
+            a = analyzer.clean_subject(s)
+            self.assertEqual(analyzer.clean_subject(a), a)
+
+
+class 待办不丢不乱(unittest.TestCase):
+    def msg(self, i, t, **k):
+        return dict({"id": str(i), "subject": "项目材料", "sender": "a@test.cn", "sender_name": "甲", "conversation": "c1", "time": iso(t)}, **k)
+
+    def res(self, dl=None):
+        return {"category": "todo", "priority": 2, "todo": {"title": "交材料", "deadline": dl and iso(dl), "deadline_text": "x"}}
+
+    def test_截止时间永远以最新来信为准(self):
+        rnd = random.Random(6)
+        for _ in range(1000):
+            ms = [(REF + dt.timedelta(hours=k), rnd.choice([None, REF + dt.timedelta(days=rnd.randint(1, 20))])) for k in range(rnd.randint(1, 6))]
+            st = {"todos": {}, "messages": {}}
+            for k, (t, d) in enumerate(ms):
+                td, _ = engine.upsert_todo(st, self.msg(k, t), self.res(d))
+            self.assertEqual(len(st["todos"]), 1)
+            last = [d for _, d in ms if d]
+            self.assertEqual(td["deadline"], iso(last[-1]) if last else None)
+
+    def test_自己改过的时间不被来信覆盖(self):
+        st = {"todos": {}, "messages": {}}
+        td, _ = engine.upsert_todo(st, self.msg(1, REF), self.res(REF + dt.timedelta(days=5)))
+        td.update(deadline=iso(REF + dt.timedelta(days=3)), deadline_mine=True)
+        engine.upsert_todo(st, self.msg(2, REF + dt.timedelta(hours=1)), self.res(REF + dt.timedelta(days=9)))
+        self.assertEqual(td["deadline"], iso(REF + dt.timedelta(days=3)))
+        self.assertIn("新来信写的是 12-25", td["deadline_text"])
+
+    def test_又来新要求时放回待办(self):
+        for before in ({"status": "suspected", "suspect_reason": "x"}, {"snooze_until": "2027-02-01T09:00:00"}):
+            st = {"todos": {}, "messages": {}}
+            td, _ = engine.upsert_todo(st, self.msg(1, REF), self.res())
+            td.update(before)
+            engine.upsert_todo(st, self.msg(1, REF), self.res())                    # 同一封再分析一次：不变
+            self.assertEqual(td.get("status"), before.get("status", "open"))
+            engine.upsert_todo(st, self.msg(2, REF + dt.timedelta(hours=2)), self.res())
+            self.assertEqual((td["status"], td.get("snooze_until")), ("open", None))
+
+    def test_说了没办完就不会再被改回去(self):
+        rnd = random.Random(7)
+        cfg = dict(core.CFG)
+        for _ in range(300):
+            st = {"todos": {}, "messages": {}}
+            td, _ = engine.upsert_todo(st, self.msg(1, REF), self.res())
+            st["messages"]["1"] = self.msg(1, REF)
+            sent = [{"subject": "回复: 项目材料", "to": [], "time": iso(REF + dt.timedelta(hours=h))} for h in (rnd.randint(1, 50) for _ in range(rnd.randint(0, 3)))]
+            flags = {"1": (rnd.random() < .5, rnd.random() < .5)}
+            engine._detect_handled(st, cfg, sent, flags)
+            self.assertEqual(td["status"], "suspected" if sent or any(flags["1"]) else "open")
+            td.update(status="open", not_done_at=iso(REF + dt.timedelta(hours=60)))       # 你说没办完
+            engine._detect_handled(st, cfg, sent, flags)
+            self.assertEqual(td["status"], "open")
+            engine._detect_handled(st, cfg, sent + [{"subject": "回复: 项目材料", "to": [], "time": iso(REF + dt.timedelta(hours=61))}], flags)
+            self.assertEqual(td["status"], "suspected")                                   # 之后又回了一封，才再问你
+
+    def test_不同人的同名邮件不会并成一条(self):
+        st = {"todos": {}, "messages": {i: dict(self.msg(i, REF, subject="通知", sender=f"{i}@test.cn", conversation="v" + i), category="fyi", todo_id=None) for i in "abc"}}
+        engine.save_state(st)
+        with mock.patch.object(mail, "set_category", lambda *a, **k: None, create=True), mock.patch.object(engine, "save_config", lambda c: None):
+            for i in "abc":
+                engine.set_category(i, "todo", learn_it=False)
+        self.assertEqual(len(engine.load_state()["todos"]), 3)
+
+    def test_每条没办完的待办恰好出现在一组(self):
+        rnd = random.Random(8)
+        for _ in range(1500):
+            f = lambda: rnd.choice([None, iso(REF + dt.timedelta(hours=rnd.randint(-400, 600)))])
+            T = {str(i): dict(id=str(i), status=rnd.choice(["open", "done", "suspected"]), kind=rnd.choice(["todo", "forward", "approve"]), deadline=f(),
+                              snooze_until=f(), last_time=iso(REF), done_at=None) for i in range(rnd.randint(0, 12))}
+            b = briefing.build({"todos": T}, {}, REF)
+            got = sorted(t["id"] for k in ("alerts", "forwards", "mine", "approves") for t in b[k])
+            self.assertEqual(got, sorted(i for i, t in T.items() if t["status"] == "open"), T)
+
+
+class 认回信(unittest.TestCase):
+    def hit(self, sent, reply, **p):
+        w = {"waits": {"w": {"msg_id": "w", "subject": sent, "sent_subject": sent, "created": iso(REF), "status": "open",
+                             "people": {"b@test.cn": dict({"name": "张伟", "replied_at": None, "files": []}, **p)}}}, "messages": {}}
+        return bool(waits.match_replies(w, [{"id": "r", "sender": "b@test.cn", "subject": reply, "time": iso(REF + dt.timedelta(days=1))}]))
+
+    def test_只认同一个主题的真回信(self):
+        for a, b, want in [("设备清点结果", "自动回复: 设备清点结果", False), ("设备清点结果", "Automatic reply: 设备清点结果", False), ("通知", "关于春节放假的通知", False),
+                           ("周报", "回复: 周报", True), ("预算", "12月部门预算表请确认", False), ("Re: budget plan", "RE: Budget Plan", True),
+                           ("项目（一期）", "回复: 项目（二期）", False), ("设备清点结果", "答复: [外部邮件] 设备清点结果", True), ("设备清点结果", "转发: 设备清点结果", True)]:
+            self.assertEqual(self.hit(a, b), want, (a, b))
+        self.assertTrue(self.hit("销售数据（北组）", "回复: 销售数据（南组）", label="南组"))         # 每组一封、末尾是组名
+        self.assertFalse(self.hit("销售数据（北组）", "回复: 销售数据（东组）", label="南组"))
+
+    def test_随机主题只和自己对上(self):
+        rnd = random.Random(9)
+        for _ in range(3000):
+            a, b = ("".join(rnd.choice("预算项目通知一二期12月表") for _ in range(rnd.randint(1, 6))) for _ in range(2))
+            self.assertTrue(self.hit(a, "回复: " + a), a)
+            if a != b:
+                self.assertFalse(self.hit(a, "回复: " + b), (a, b))
+
+
+    def test_随口一问不自动记成等回复(self):
+        with mock.patch.object(llm, "ready", lambda a: False):
+            for t, want in (("这个型号能否评估一下？", False), ("转给你看看，麻烦确认", False), ("请于12月20日前反馈结果", True), ("收到请回复", True), ("资料见附件，无需回复", False)):
+                self.assertEqual(waits.needs_reply("x", t, REF, core.CFG)[0], want, t)
+
+
+class 数据安全(unittest.TestCase):
+    def test_文件损坏自动换回备份(self):
+        root = os.path.join(engine.DATA, "backup")
+        for day, txt in (("2026-12-14", '{"messages": {}, "todos": {"好": {}}}'), ("2026-12-15", '{"messages": {')):
+            os.makedirs(os.path.join(root, day), exist_ok=True)
+            with open(os.path.join(root, day, "state.json"), "w", encoding="utf-8") as f:
+                f.write(txt)
+        for bad in ('{"messages": {', "", "\x00" * 50):
+            with open(engine.STATE, "w", encoding="utf-8") as f:
+                f.write(bad)
+            st = engine.load_state()                           # 最近一份备份也坏了，要继续往前找
+            self.assertEqual((st["todos"], st["rescued"]["day"]), ({"好": {}}, "2026-12-14"))
+        shutil.rmtree(root)
+        engine.save_state({"messages": {}, "todos": {}})
+
+    def test_保存再读取和原来一样(self):
+        rnd = random.Random(10)
+        for _ in range(200):
+            d = {"v": 2, "messages": {}, "todos": {str(i): {"t": "".join(chr(rnd.choice([34, 92, 10, 0x4e00 + rnd.randint(0, 999), 0x1F600])) for _ in range(8))} for i in range(5)}}
+            engine.save_state(d)
+            self.assertEqual(engine.load_state(), d)
+
+
+    def test_旧数据自动换成新名字_内容不变(self):
+        old = {"messages": {"1": {"forward": {"prov" + "inces": ["甲"]}}}, "todos": {"t": {"draft_prov" + "inces": ["甲"], "forward_prov" + "inces": ["乙"]}}}
+        with open(engine.STATE, "w", encoding="utf-8") as f:
+            json.dump(old, f)
+        st = engine.load_state()
+        self.assertEqual((st["messages"]["1"]["forward"]["groups"], st["todos"]["t"]), (["甲"], {"draft_groups": ["甲"], "forward_groups": ["乙"]}))
+        self.assertEqual(engine.rename_old(st), st)                     # 换过的再换一次不变
+
+
+class 越用越懂(unittest.TestCase):
+    """从操作里学：次数够了才学，处理过、撤销过就不算，学到的能删。"""
+
+    def setUp(self):
+        engine.save_state({"v": 2, "messages": {}, "todos": {}})
+        self.cfg = defaults.fill_defaults({"account": "me@test.cn"})
+        self.ps = [mock.patch.object(engine, "load_config", lambda: self.cfg), mock.patch.object(engine, "save_config", lambda c: self.cfg.update(c))]
+        for p in self.ps:
+            p.start()
+            self.addCleanup(p.stop)
+
+    def rec(self, i, subject="系统周报 第%d期", who="bot@test.cn"):
+        return {"id": str(i), "subject": subject % i if "%" in subject else subject, "sender": who}
+
+    def test_随机操作_只有连续三次不用管才学会(self):
+        from mailbot import flow
+        rnd = random.Random(7)
+        for case in range(200):
+            engine.save_state({"v": 2, "messages": {}, "todos": {}})
+            self.cfg["learned_rules"], live = [], []
+            for i in range(rnd.randint(1, 9)):
+                op = rnd.choice(["skip", "skip", "act", "undo"])
+                if op == "skip":
+                    learned = flow.dismissed([self.rec(i)])
+                    live.append(str(i))
+                    self.assertEqual(bool(learned), len(live) >= flow.TIMES, (case, live))
+                    if learned:
+                        break
+                elif op == "act":
+                    flow.acted(self.rec(i))
+                    live = []
+                elif live:
+                    flow.unskip([live.pop()])
+            self.assertEqual(bool(self.cfg["learned_rules"]), len(live) >= flow.TIMES)
+
+    def test_同一封点几次只算一次_不同发件人不混(self):
+        from mailbot import flow
+        for _ in range(5):
+            flow.dismissed([self.rec(1)])
+        for k in range(5):
+            flow.dismissed([self.rec(9, who=f"p{k}@test.cn")])
+        self.assertEqual(self.cfg["learned_rules"], [])
+
+    def test_提前备的草稿_不覆盖你已经写的(self):
+        from mailbot import flow
+        st, t = {"edits": {"cmp:1": {"data": {"draft": {"body": "我写的"}}}}}, {}
+        flow.keep(st, t, {"mid": "1", "time": "", "say": ""}, {"body": "AI 写的"})
+        self.assertEqual(st["edits"]["cmp:1"]["data"]["draft"]["body"], "我写的")
+
+
+class 大模型(unittest.TestCase):
+    AI = dict(core.AI, base_url="http://127.0.0.1:1/v1")
+
+    def test_断线任意一次都能接上_不重复(self):
+        ok = {"choices": [{"message": {"content": "好"}}]}
+        for fails in range(3):
+            seq = [llm.LLMError("连不上", again=True)] * fails + [ok]
+            with mock.patch.object(llm, "_post_once", mock.Mock(side_effect=seq)) as p, mock.patch.object(llm, "RETRY_WAIT", (0, 0)):
+                llm_post = core.mock.DEFAULT  # noqa: F841
+                with mock.patch.object(llm, "_post", REAL_POST):
+                    self.assertEqual(llm.chat(self.AI, [{"role": "user", "content": "x"}])["content"], "好")
+                self.assertEqual(p.call_count, fails + 1)
+
+    def test_参数错误不重试(self):
+        with mock.patch.object(llm, "_post_once", mock.Mock(side_effect=llm.LLMError("模型接口返回 401"))) as p, mock.patch.object(llm, "_post", REAL_POST):
+            with self.assertRaises(llm.LLMError):
+                llm.chat(self.AI, [{"role": "user", "content": "x"}])
+            self.assertEqual(p.call_count, 1)
+
+    def test_连不上时先用规则_恢复后补做(self):
+        m = {"id": "9", "time": iso(REF), "subject": "材料", "sender": "a@test.cn", "sender_name": "甲", "conversation": "c", "attachments": [], "category": "fyi",
+             "reason": "x（AI 调用失败）", "engine": "rules", "to_me": True, "todo_id": None, "ai_failed": True}
+        engine.save_state({"messages": {"9": m}, "todos": {}})
+        good = {"category": "todo", "priority": 1, "summary": "s", "todo": {"title": "交材料", "deadline": None}, "forward": None, "reason": "AI 判断", "engine": "ai", "evidence": []}
+        made = []
+        with mock.patch.object(mail, "read_body", lambda *a: "正文", create=True), mock.patch.object(engine, "analyze", lambda *a: dict(good, ai_failed=True)):
+            engine._retry_ai(core.CFG, made)
+            self.assertTrue(engine.load_state()["messages"]["9"]["ai_failed"])        # 还是连不上：留着下次再试
+        with mock.patch.object(mail, "read_body", lambda *a: "正文", create=True), mock.patch.object(engine, "analyze", lambda *a: good):
+            engine._retry_ai(core.CFG, made)
+            engine._retry_ai(core.CFG, made)
+        st = engine.load_state()
+        self.assertEqual((len(made), len(st["todos"]), "ai_failed" in st["messages"]["9"]), (1, 1, False))
+
+    def test_JSON放在任何文字里都取得出来(self):
+        rnd = random.Random(11)
+        z = "请{}[]\"\\'\n：a，"
+        R = lambda n: "".join(rnd.choice(z) for _ in range(rnd.randint(0, n)))
+        for _ in range(2000):
+            o = {R(8): rnd.choice([R(20), 1, None, [R(5)], {"a": R(10)}]) for _ in range(3)}
+            raw = rnd.choice(["", "```json\n", "好的："]) + json.dumps(o, ensure_ascii=False) + rnd.choice(["", "\n```", " 完毕"])
+            self.assertEqual(llm.parse_json(raw), o, raw)
+
+
+class 拆表(unittest.TestCase):
+    def test_每行恰好归到一份_合起来等于原表(self):
+        import openpyxl
+        rnd = random.Random(12)
+        names = ["市场部", "人事部", "一班", "二班", "张伟"]
+        groups = [{"name": n, "aliases": [], "contacts": [{"name": n, "email": f"{i}@test.cn"}]} for i, n in enumerate(names)]
+        done = 0
+        for k in range(40):
+            wb = openpyxl.Workbook()
+            ws = wb.active
+            nc = rnd.randint(2, 30)                                   # 列很多、有没有标题行都要读全
+            col = rnd.randint(0, nc - 1)
+            if rnd.random() < .3:
+                ws.append(["标题说明"])
+            ws.append(["归属" if i == col else f"列{i}" for i in range(nc)])
+            rows = []
+            for i in range(rnd.randint(2, 25)):
+                r = [rnd.choice(["文字", rnd.randint(1, 999), None]) for _ in range(nc)]
+                r[col], r[(col + 1) % nc] = rnd.choice(names), f"U{k}-{i}"
+                rows.append((r[(col + 1) % nc], r[col]))
+                ws.append(r)
+            p, out = os.path.join(TMP, "s.xlsx"), os.path.join(TMP, "out")
+            wb.save(p)
+            shutil.rmtree(out, True)
+            os.makedirs(out)
+            try:
+                splitter.split_excel(p, groups, out)
+            except ValueError:
+                continue                                              # 认不出就明说，不硬拆
+            done += 1
+            seen = {}
+            for f in os.listdir(out):
+                g = next((n for n in names if n in f), None)
+                for w in openpyxl.load_workbook(os.path.join(out, f)).worksheets:
+                    for c in (c for row in w.iter_rows(values_only=True) for c in row if isinstance(c, str) and c.startswith("U")):
+                        seen.setdefault(c, set()).add(g)
+            self.assertEqual(seen, {u: {g} for u, g in rows}, f"第 {k} 份")
+        self.assertGreater(done, 30)
+
+
+class 邮件内容(unittest.TestCase):
+    def test_净化后没有脚本(self):
+        rnd = random.Random(13)
+        bits = ["<script>", "</script>", "<img src=x onerror=alert(1)>", '<a href="java\nscript:alert(1)">', "<svg onload=a>", "<b", ">", "<iframe src=//x>", '" onclick="x',
+                "<style>@import url(//x)", "</style>", "text", "<a href=javascript:1>", '<math><mi//xlink:href="data:x,<script>">', "<form action=//x>", "<meta http-equiv=refresh>"]
+        bad = re.compile(r"<\s*(script|iframe|meta|form|svg|object|embed)|<[^>]*\son\w+\s*=|<[^>]*(?:href|src)\s*=\s*[\"']?\s*java", re.I)
+        for _ in range(4000):
+            h = "".join(rnd.choice(bits) for _ in range(rnd.randint(1, 8)))
+            self.assertIsNone(bad.search(str(mailhtml.sanitize(h))), h)
+
+    def test_转发后原文的文字和表格一个不少(self):
+        rnd = random.Random(14)
+        for _ in range(300):
+            cells = [f"格{rnd.randint(0, 10**6)}" for _ in range(rnd.randint(1, 12))]
+            raw = "<html><head><style>p{color:red}</style></head><body><p>正文A</p><table>" + "".join(f"<tr><td>{c}</td></tr>" for c in cells) + "</table><img src='cid:x1'></body></html>"
+            out = quote._clean(raw)
+            out = out if isinstance(out, str) else "".join(map(str, out))
+            for c in cells + ["正文A", "<table", "cid:x1"]:
+                self.assertIn(c, out)
+
+
+class 布局(unittest.TestCase):
+    def test_存下的布局永远合法_再存一次不变(self):
+        rnd = random.Random(15)
+        for _ in range(8000):
+            ly = {"cards": [rnd.choice([{"id": rnd.choice("abc"), "w": rnd.choice([3, 5, 99, "x", None]), "h": rnd.choice([0, 50, 9999, "x", None, True]),
+                                         "x": rnd.choice([1, 9, 13, -1, "x", None, True])}, 3, None, "a"]) for _ in range(rnd.randint(0, 5))]}
+            o = boards.clean_layout(ly)
+            if o:
+                self.assertEqual(len({c["id"] for c in o["cards"]}), len(o["cards"]))
+                self.assertEqual(boards.clean_layout(o), o)
+                self.assertFalse([c for c in o["cards"] if c.get("x", 1) + c["w"] > 13], ly)
+
+    @unittest.skipUnless(shutil.which("node"), "需要 node")
+    def test_拖动宽度_任意布局都不重叠不越界(self):
+        r = subprocess.run(["node", os.path.join(core.ROOT, "tests", "layout.js"), os.path.join(core.ROOT, "mailbot", "static", "app.js")], capture_output=True, text=True, encoding="utf-8")
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, "ok"), r.stdout + r.stderr)
+
+
+class 两个系统(unittest.TestCase):
+    def test_两种邮箱的函数一一对应(self):
+        """其他模块通过 mail 调用的每个函数，Outlook 和 IMAP 都要有，参数也要对得上。"""
+        import inspect
+        used = set()
+        for n in os.listdir(os.path.join(core.ROOT, "mailbot")):
+            if n.endswith(".py"):
+                with open(os.path.join(core.ROOT, "mailbot", n), encoding="utf-8") as f:
+                    used |= set(re.findall(r"(?<![\w.])mail\.([a-z_]\w*)\(", f.read()))
+        used -= {k for k in vars(mail) if not k.startswith("_")}
+        for n in sorted(used):
+            if n == "notify":
+                continue
+            a, b = getattr(outlook, n, None), getattr(imapbox, n, None)
+            self.assertTrue(a and b, f"{n} 有一种邮箱没有实现")
+            pa, pb = ([p.name for p in inspect.signature(f).parameters.values() if p.default is p.empty and p.kind != p.VAR_KEYWORD] for f in (a, b))
+            self.assertEqual(len(pa), len(pb), f"{n} 的必填参数不一致")
+
+    def test_文件读写都写明编码(self):
+        """Windows 默认编码不是 UTF-8，漏写就会乱码或报错。"""
+        bad = []
+        for base, _, fs in os.walk(os.path.join(core.ROOT, "mailbot")):
+            for n in fs:
+                if n.endswith(".py"):
+                    with open(os.path.join(base, n), encoding="utf-8") as f:
+                        for i, line in enumerate(f, 1):
+                            for m in re.finditer(r"(?<![\w.])open\((.*)", line):
+                                if "encoding" not in line and "description" not in line and not re.search(r'["\'][rwa]b\+?["\']', line):
+                                    bad.append(f"{n}:{i} {line.strip()[:80]}")
+        self.assertEqual(bad, [])
+
+    def test_只在Mac有的命令不会在Windows上跑(self):
+        with mock.patch.object(osutil, "MAC", False), mock.patch.object(osutil, "WIN", True):
+            self.assertEqual(mail.kind({"mail": {"kind": "outlook"}}), "imap")
+            self.assertEqual(mail.kind({}), "imap")
+
+
+REAL_POST = llm._post        # setUpModule 会把 _post 换成「不许联网」，这里留一份原来的
+
+if __name__ == "__main__":
+    unittest.main(verbosity=1)

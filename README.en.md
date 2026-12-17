@@ -1,0 +1,64 @@
+[中文](README.md) | English
+
+# MindDesk
+
+Turn your inbox into a list you can finish. MindDesk runs on your own computer, reads your mail, works out what you need to do, what to pass on and when it is due, and drafts replies for you to check before anything is sent.
+
+![Demo: review tasks one by one, confirm, then split a sheet between teams](docs/images/demo.gif)
+
+## Try it first
+
+No mailbox and no AI needed. Every email in the demo is made up and nothing is really sent.
+
+```bash
+python3 run.py demo
+```
+
+You can add a role: `pm`, `teacher`, `sales`, `hr`, `service` or `freelancer`. On macOS you can also double-click `演示MindDesk.command`, on Windows `演示MindDesk.bat`. The demo emails are in Chinese; the interface follows your browser language and can be changed in Settings.
+
+## What it does
+
+- **Finds the work in your mail**: tasks, due dates, things to pass on and approvals, each with the reason it was picked
+- **Review one by one**: one item at a time, urgent ones already drafted, all from the keyboard
+- **Split and send**: splits a master sheet by team, class, customer, owner or any other column, so each person only gets their own rows
+- **Tracks replies**: who hasn't answered, what is overdue, and a one-click reminder draft
+- **Summaries and reports**: daily summary, weekly report, meeting prep and minutes
+- **Fits your job**: six role packs, plus your own categories and keywords that you can export and share
+- **Learns from you**: remembers your writing style, and stops turning a kind of email into a task after you dismiss it three times in a row. You can undo this at any time
+
+| Home | Split and send |
+|---|---|
+| ![Home](docs/images/home-en.png) | ![Split and send](docs/images/split-en.png) |
+
+## Safety and privacy
+
+- Mail, tasks, memory and settings stay on your computer, and only that computer can open the page
+- Only drafts are saved by default. With sending turned on, you still confirm the recipients of every email. AI and scheduled jobs cannot send
+- It never deletes or moves mail you receive
+- AI is optional. It works with Claude and any OpenAI-compatible API, using your own address and key. When it is on, the relevant mail and attachments are sent to the service you chose. When it is off, only local rules are used
+
+## Getting started
+
+| System | Steps |
+|---|---|
+| Windows 10 / 11 | Download `MindDesk-windows.zip` from [Releases](https://github.com/jeremy-hang/MindDesk/releases), unzip it and double-click `启动MindDesk.bat`. Python is included. If there is no release yet, download the source, install Python 3.9 or later and double-click the same file |
+| macOS | Download the source and double-click `启动MindDesk.command` |
+
+The packages are not code-signed. Windows may show "Windows protected your PC": choose More info, then Run anyway. On a Mac, right-click the file and choose Open.
+
+Your browser opens <http://127.0.0.1:8765>. Follow the steps to connect a mailbox. Double-click again to stop MindDesk.
+
+| Mailbox | Support |
+|---|---|
+| Gmail, iCloud, QQ, NetEase, Tencent / Alibaba business mail and other IMAP mailboxes | macOS and Windows. Turn on IMAP and use an app password, not your login password |
+| Outlook.com, Microsoft 365, Exchange | Only on a Mac through classic Outlook for now |
+
+## Known limits
+
+- The local rules are written for Chinese email. For English email, turn on AI
+- Signing in directly to Microsoft mailboxes is not supported yet
+- The page works on a phone-sized screen, but there is no phone app
+
+## More
+
+[Contributing](CONTRIBUTING.md) · [Changelog](CHANGELOG.md) (Chinese) · [MIT license](LICENSE)
