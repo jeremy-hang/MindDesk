@@ -1499,7 +1499,6 @@ body.collapsed .scanline .scanrow .ico{width:28px;height:28px;border-radius:8px}
 .abr{background:#14172b;color:#c3c7da}
 .abk{font-size:13px;color:#9aa0ba}
 .abr h2{margin-top:22px;font-size:40px;color:#fff;line-height:1.2}
-.abrole{margin-top:8px;font-size:15px;color:#e3e5f0}
 .abr p{margin:24px 0 0;font-size:14px;line-height:1.85;text-wrap:pretty}
 .absite{display:flex;justify-content:space-between;align-items:baseline;gap:16px;margin-top:28px;padding:16px 0;border:solid #30354f;border-width:1px 0;font-size:13px;color:#9aa0ba}
 .absite{text-decoration:none}.absite b{display:inline-flex;align-items:center;gap:8px;font-size:16px;font-weight:600;color:#fff}
@@ -1509,7 +1508,7 @@ body.collapsed .scanline .scanrow .ico{width:28px;height:28px;border-radius:8px}
 .abqrs figure{margin:0}
 .abqrs img{display:block;width:100%;aspect-ratio:1;object-fit:contain;background:#fff;border-radius:8px}
 .abqrs .qr-gzh img{padding:3px}.abqrs .qr-wechat img{padding:12px}   /* 两张原图留白不同，补齐后码一样大 */
-.abqrs figcaption{margin-top:12px;font-size:14px;font-weight:600;color:#fff}.abqrs figcaption span{display:block;margin-top:2px;font-size:12px;font-weight:400;color:#9aa0ba}
+.abqrs figcaption{margin-top:12px;text-align:center;font-size:14px;font-weight:600;color:#fff}.abqrs figcaption span{display:block;margin-top:2px;font-size:12px;font-weight:400;color:#9aa0ba}
 @media (max-width:1180px){.about{grid-template-columns:minmax(0,1fr)}.abqrs{max-width:380px;margin-top:0}}
 @media (max-width:760px){.abl,.abr{padding:28px 22px}.abl h2{margin-top:28px;font-size:26px}.abmods,.absec{grid-template-columns:1fr;gap:22px}}
 

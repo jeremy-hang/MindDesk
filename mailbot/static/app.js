@@ -736,7 +736,6 @@ function aboutView(){
     <section class="abr">
       <div class="abk">开发者</div>
       <h2>杭传龙</h2>
-      <div class="abrole">识野 Insight 主理人</div>
       <p>专注 AI 协作与业务效率领域的产品设计与开发，作品包括识野 AI 团队空间、业务罗盘与 MindDesk。</p>
       <a class="absite" href="https://jeremyhang.online" target="_blank" rel="noopener"><span>个人网站</span><b>jeremyhang.online${ic('open')}</b></a>
       <div class="abqrs">${qr('qr-gzh','微信公众号','识野 Insight')}${qr('qr-wechat','个人微信','Jeremy')}</div>
@@ -897,15 +896,16 @@ async function loadSplit(mid,reset){
   fwdCheckSplit();
   fpInit();
   FI=Math.max(0,FP.items.findIndex(x=>x.on));
-  if(!reset&&!FP.unsplit){const e=await post('/api/edit/get',{key:'fwd:'+mid});if(e.ok&&e.result){const d=e.result.data;
-    if(d&&d.splitOpts&&Object.keys(d.splitOpts).length){await resplit(d.splitOpts,true)}applyFwdEdit(d,e.result.time)}}
+  if(!reset&&!FP.unsplit){const mine=()=>WB.mid===mid&&FP&&FP.sid===sid;   // 等的时候你可能已经切到别的邮件：不能写进那一封
+    const e=await post('/api/edit/get',{key:'fwd:'+mid});if(!mine())return;if(e.ok&&e.result&&(!(e.result.data||{}).mid||String(e.result.data.mid)===String(mid))){const d=e.result.data;
+    if(d&&d.splitOpts&&Object.keys(d.splitOpts).length){await resplit(d.splitOpts,true);if(!mine())return}applyFwdEdit(d,e.result.time)}}
   FP.mode='split';
   renderWork();
   /* AI 开着就自动分析怎么拆；你认可过的同类文件、这封已经定过拆法的，直接沿用 */
   if(FP.ai_ready&&!FP.unsplit&&!FP.known&&(FP.checks||[]).some(c=>c.sheets.some(s=>(s.cols||[]).length))&&!Object.keys(FP.splitOpts).some(k=>k!=='__files__'))autoSplit();
 }
 function fwdSnapshot(){const items={};FP.items.forEach(x=>items[x.group]={on:x.on,to:x.to,cc:x.cc,subject:x.subject,body:x.body,fileOn:x.fileOn,edited:x.edited});
-  const W=FP.whole;return {mode:FP.mode,fi:FI,leaderOn:FP.leaderOn,splitOpts:FP.splitOpts||{},chat:FP.chat||[],items,whole:{provs:W.provs,to:W.to,cc:W.cc,subject:W.subject,body:W.body,fileOn:W.fileOn,quote:W.quote,toEdited:W.toEdited}}}
+  const W=FP.whole;return {mid:FP.msg_id,mode:FP.mode,fi:FI,leaderOn:FP.leaderOn,splitOpts:FP.splitOpts||{},chat:FP.chat||[],items,whole:{provs:W.provs,to:W.to,cc:W.cc,subject:W.subject,body:W.body,fileOn:W.fileOn,quote:W.quote,toEdited:W.toEdited}}}
 function applyFwdEdit(d,time){if(!d)return;FP.mode=d.mode||FP.mode;
   FP.items.forEach(x=>{const o=(d.items||{})[x.group];if(!o)return;Object.assign(x,{on:o.on&&!x.skip,to:o.to,cc:o.cc,subject:o.subject,body:o.body,edited:!!o.edited});
     x.files.forEach(f=>{if(o.fileOn&&f.name in o.fileOn)x.fileOn[f.name]=o.fileOn[f.name]})});
@@ -922,7 +922,7 @@ function wholeRecalc(){const W=FP.whole;if(W.toEdited)return;const to=[],cc=[...
 function syncForm(){if(!FP||FP_BG)return;
   if(FP.mode==='whole'){const W=FP.whole;if(!$('#fw_body'))return;W.subject=$('#fw_subj').value;W.body=$('#fw_body').value;
     document.querySelectorAll('#fw_files input').forEach(c=>W.fileOn[c.value]=c.checked);const q=$('#fw_quote');if(q)W.quote=q.checked;return}
-  const it=FP.items[FI];if(!it||!$('#ff_body'))return;
+  const it=FP.items[FI];if(!it||($('#ff_body')||{dataset:{}}).dataset.mid!==String(FP.msg_id))return;   // 输入框还是上一封的
   it.subject=$('#ff_subj').value;it.body=$('#ff_body').value;
   document.querySelectorAll('#ff_files input').forEach(c=>it.fileOn[c.value]=c.checked)}
 function leaksIn(it){const others=[];FP.items.forEach(o=>{if(o.group!==it.group&&(it.body+it.subject).includes(o.group))others.push(o.group)});return others}
@@ -946,7 +946,7 @@ function fwdFormHtml(){
         ${FP.ai_ready&&FP.items.filter(x=>x.on&&!x.skip).length>1?`<button class="btn sm soft" onclick="aiRewriteAllBtn()" ${FP.aiAll?'disabled':''} title="一次写好所有勾选的，每封只用它自己的数据">${ic('spark')}${FP.aiAll?'AI 正在写…':`AI 按每份数据写正文（全部 ${FP.items.filter(x=>x.on&&!x.skip).length} 份）`}</button>`:''}
         <button class="btn sm" id="aiBodyBtn" onclick="aiRewrite()" ${FP.ai_ready?it.aiBusy?'disabled':'':'disabled title="请先开启 AI 模式"'}>${ic('spark')}${it.aiBusy?'AI 正在写…':'AI 改写正文'}</button>
         <button class="btn sm ghost" onclick="applyAll()">套用到全部</button></label>
-        <textarea id="ff_body" style="min-height:180px" oninput="FP.items[FI].body=this.value;FP.items[FI].edited=true">${esc(it.body)}</textarea>
+        <textarea id="ff_body" data-mid="${esc(String(FP.msg_id))}" style="min-height:180px" oninput="FP.items[FI].body=this.value;FP.items[FI].edited=true">${esc(it.body)}</textarea>
         ${lk.length?`<div class="warn">正文里提到了其他对象：${lk.map(esc).join('、')}，每一份只能看到自己的信息，请检查</div>`:''}
         ${it.aiLeaks&&it.aiLeaks.length?`<div class="warn">AI 写的正文提到了：${it.aiLeaks.map(esc).join('、')}，请检查后再生成</div>`:''}</div>`}
 function fwdBodyHtml(){
@@ -1151,6 +1151,10 @@ function applyForwardPreset(opts){const d=CP.draft,i=CP.info;CP.pristine=true;CP
   d.subject='转发：'+(i.subject||'').replace(/^((回复|答复|转发|RE|FW|Fwd)\s*[:：]\s*)+/i,'');d.attach_original=i.attachments.length>0;
   const names=d.to.map(e=>(personOf(e)||{}).name).filter(Boolean);d.body=(names.length?names.join('、')+'，你好：':'各位好：')+'\n转发'+shortName(i.sender)+'的邮件《'+d.subject.replace(/^转发：/,'')+'》，请查收。\n谢谢！';CP.saved=null}
 const CPS=new Map();   // AI 正在写、或写好你还没打开的回复：直接接着用，不重新读
+/* 恢复的旧草稿，主题和这封邮件完全对不上：只用来判断没记归属的旧草稿（以前切换太快时可能存错过） */
+function cpStray(cp){const n=s=>String(s||'').replace(/^((回复|答复|转发|RE|FW|Fwd)\s*[:：]\s*)+/i,'').replace(/[\s\W_]+/gu,m=>/[\p{L}\p{N}]/u.test(m)?m.replace(/[^\p{L}\p{N}]/gu,''):'').toLowerCase();
+  const a=n(cp.draft.subject),b=n(cp.info.subject);if(a.length<4||b.length<4||a.includes(b)||b.includes(a))return false;
+  const g=s=>new Set([...s].slice(1).map((c,i)=>s[i]+c)),x=g(a),y=g(b);let k=0;x.forEach(v=>{if(y.has(v))k++});return k/Math.min(x.size,y.size)<.3}
 async function loadCompose(id,body='',opts=null){
   await loadDir();await loadPeople();
   const s=CPS.get(id);if(s&&(s.busy||!opts&&!(body&&body.trim()))){if(WB.mid!==id)return;if(!s.busy)CPS.delete(id);else if(opts||body&&body.trim())toast('AI 还在写这一封，写完再改',3000);s.resume=true;CP=s;return}
@@ -1163,14 +1167,20 @@ async function loadCompose(id,body='',opts=null){
   else if(body&&body.trim())cp.draft.body=body;
   else{const e=await post('/api/edit/get',{key:'cmp:'+id});if(WB.mid!==id)return;   // 读草稿时你已经切走了：不能放进现在打开的那封
     const dd=e.ok&&e.result&&e.result.data;
-    if(dd&&((dd.hist||[]).length||(dd.draft&&(dd.draft.body||'').trim())||dd.saved)){Object.assign(cp,{draft:dd.draft||cp.draft,hist:histFix(dd.hist),saved:dd.saved||null,sent:!!dd.sent});cp.restored=e.result.time}}
+    if(dd&&((dd.hist||[]).length||(dd.draft&&(dd.draft.body||'').trim())||dd.saved)){
+      /* 草稿上记着它属于哪封邮件；对不上的绝不放进来，另存一边 */
+      if(dd.mid?String(dd.mid)!==String(id):dd.draft&&cpStray({draft:dd.draft,info:cp.info})){cp.aside=dd;post('/api/edit/put',{key:'aside:'+id,data:dd}).then(r=>{if(r.ok)post('/api/edit/put',{key:'cmp:'+id,data:null})})}
+      else{Object.assign(cp,{draft:dd.draft||cp.draft,hist:histFix(dd.hist),saved:dd.saved||null,sent:!!dd.sent});cp.restored=e.result.time}}}
   CP=cp}
 let cpSaveH=null;
-function cpSnapshot(cp=CP){return {draft:cp.draft,hist:cp.hist,saved:cp.saved,sent:!!cp.sent}}
+function cpSnapshot(cp=CP){return {mid:cp.id,draft:cp.draft,hist:cp.hist,saved:cp.saved,sent:!!cp.sent}}
 function cpMeaningful(){return CP&&!CP.sent&&!CP.pristine&&(CP.hist.length||(CP.draft.body||'').trim()||CP.saved)}
-function saveCpSoon(){if(!CP)return;clearTimeout(cpSaveH);const cp=CP;cpSaveH=setTimeout(()=>{if(CP===cp&&CP){syncCompose();post('/api/edit/put',{key:'cmp:'+CP.id,data:cpMeaningful()?cpSnapshot():null})}},600)}
+/* 没改过就不重新存：只是打开看看，不能把旧草稿的时间刷成现在 */
+function cpPut(){const data=cpMeaningful()?cpSnapshot():null,k=JSON.stringify(data);if(k===CP.last)return;CP.last=k;post('/api/edit/put',{key:'cmp:'+CP.id,data})}
+function cpTake(){const a=CP&&CP.aside;if(!a)return;CP.aside=null;CP.draft=a.draft;CP.hist=histFix(a.hist);CP.saved=null;CP.pristine=false;WB.tab=CP.draft.action||'reply';renderCompose()}
+function saveCpSoon(){if(!CP)return;clearTimeout(cpSaveH);const cp=CP;cpSaveH=setTimeout(()=>{if(CP===cp&&CP){syncCompose();cpPut()}},600)}
 async function resetCompose(){if(!await uiConfirm('清空对话和草稿，重新开始？'))return;const id=CP.id,t=WB.tab;post('/api/edit/put',{key:'cmp:'+id,data:null}).then(async()=>{CPS.delete(id);if(WB.mid!==id)return;CP=null;renderWork();await loadCompose(id,' ');if(WB.mid!==id)return;if(!CP||CP.error)return renderWork();CP.draft.body='';CP.restored=null;if(t!=='split'&&t!==CP.draft.action)setAction(t);else renderWork()})}
-function cpSaveNow(){if(CP&&CP.info){syncCompose();clearTimeout(cpSaveH);post('/api/edit/put',{key:'cmp:'+CP.id,data:cpMeaningful()?cpSnapshot():null})}}
+function cpSaveNow(){if(CP&&CP.info){syncCompose();clearTimeout(cpSaveH);cpPut()}}
 function syncCompose(){if(!CP||($('#cp_body')||{dataset:{}}).dataset.mid!==String(CP.id))return;   // 输入框还是上一封的，不能当成这一封的
   const d=CP.draft;
   CP.badNames=[];d.subject=$('#cp_subj').value;d.body=$('#cp_body').value;
@@ -1189,12 +1199,8 @@ function cpChatHtml(){const i=CP.info;
      <div class="wbai-c" id="cp_chat"><div id="wbPlan">${mailPlanHtml(String(CP.id))}</div>${chat||`<div class="wbai-tip">也可以直接说怎么处理，比如「回复说本周内完成」「转发给张三，抄送李四」</div>`}</div>
      <div class="quick one"><span class="qmain" title="AI 看完这封邮件，自己判断该回复、转发、拆分，还是不用写" onclick="cpAuto()">${ic('spark')}智能处理</span>${cpQuicks().map(l=>`<span onclick="cpSend(${jsArg(l)})">${esc(l)}</span>`).join('')}</div>
      <div class="din" style="padding:10px 12px 12px"><textarea id="cp_ask" placeholder="${i.ai_ready?'说说要怎么处理，回车发送':'AI 模式未开启，可直接在右边手动编辑'}" ${i.ai_ready?'':'disabled'} onkeydown="if(event.key==='Enter'&&!event.shiftKey&&!event.isComposing){event.preventDefault();cpSend()}"></textarea><button class="btn pri" onclick="cpSend()" ${i.ai_ready&&!CP.busy?'':'disabled'}>发送</button></div>`}
-/* 恢复的旧草稿，主题和这封邮件完全对不上：以前切换太快时可能存错过，提醒核对 */
-function cpStray(cp){const n=s=>String(s||'').replace(/^((回复|答复|转发|RE|FW|Fwd)\s*[:：]\s*)+/i,'').replace(/[\s\W_]+/gu,m=>/[\p{L}\p{N}]/u.test(m)?m.replace(/[^\p{L}\p{N}]/gu,''):'').toLowerCase();
-  const a=n(cp.draft.subject),b=n(cp.info.subject);if(a.length<4||b.length<4||a.includes(b)||b.includes(a))return false;
-  const g=s=>new Set([...s].slice(1).map((c,i)=>s[i]+c)),x=g(a),y=g(b);let k=0;x.forEach(v=>{if(y.has(v))k++});return k/Math.min(x.size,y.size)<.3}
 function cpFormHtml(){const i=CP.info,d=CP.draft;
-  const warnHtml=[CP.restored&&cpStray(CP)?`<div class="warn"><b>这份草稿可能不是这封邮件的：</b>主题和当前邮件对不上，发之前请核对。<a class="lnk" onclick="resetCompose()">重新开始</a></div>`:'',CP.notice?`<div class="note" style="margin:0 0 10px"><b>说明：</b>${esc(CP.notice)}</div>`:'',...(CP.warn||[]).filter(w=>w!=='SPLIT_HINT').map(w=>`<div class="warn">${esc(w)}</div>`),
+  const warnHtml=[CP.aside?`<div class="note" style="margin:0 0 10px">有一份旧草稿的主题和这封邮件对不上，没有放进来。<a class="lnk" onclick="cpTake()">还是要用它</a></div>`:'',CP.notice?`<div class="note" style="margin:0 0 10px"><b>说明：</b>${esc(CP.notice)}</div>`:'',...(CP.warn||[]).filter(w=>w!=='SPLIT_HINT').map(w=>`<div class="warn">${esc(w)}</div>`),
     d.action==='forward'&&i.restrict?`<div class="warn"><b>原文对转发有要求：</b>${esc(i.restrict.text)}${d.to.length+d.cc.length>1?`<br>现在有 ${d.to.length+d.cc.length} 个人在同一封里，会看到彼此和全部附件。建议改用 <a class="lnk" onclick="wbTab('split')">拆分分发</a>，每人单独一封。`:''}</div>`:'',
     !(d.action==='forward'&&i.restrict)&&(CP.warn||[]).includes('SPLIT_HINT')?`<div class="warn" style="color:var(--orangeInk);background:var(--orangeSoft)">收件人是分组对接人，原附件里可能有其他人的数据。建议改用 <a class="lnk" onclick="wbTab('split')">拆分分发</a>（每人只收到自己那部分）。</div>`:'',
     (CP.badNames||[]).length?`<div class="warn">这些名字在联系人里找不到或有重名：${CP.badNames.map(esc).join('、')}。请写邮箱，或先加到联系人</div>`:'',
@@ -1221,7 +1227,8 @@ function cpAfter(){const ch=$('#cp_chat');if(ch)ch.scrollTop=ch.scrollHeight;
   RCP.cp_to={get:()=>CP.draft.to,set:l=>{CP.draft.to=l},changed:()=>{CP.saved=null;CP.pristine=false;saveCpSoon();updLdr()},ph:'输入姓名或邮箱搜索'};
   RCP.cp_cc={get:()=>CP.draft.cc,set:l=>{CP.draft.cc=l},changed:()=>{CP.saved=null;CP.pristine=false;saveCpSoon();updLdr()},ph:'可空'};
   const box=$('#wbAct');mountRecips(box);hlArea('cp_body');
-  box.oninput=()=>{CP.pristine=false;saveCpSoon()};box.onchange=()=>{CP.pristine=false;saveCpSoon()};saveCpSoon()}
+  box.oninput=()=>{CP.pristine=false;saveCpSoon()};box.onchange=()=>{CP.pristine=false;saveCpSoon()};
+  if(CP.last===undefined&&CP.restored){syncCompose();CP.last=JSON.stringify(cpSnapshot())}else saveCpSoon()}
 function cpUndo(){if(!CP||!CP.prev)return;CP.draft=CP.prev;CP.prev=null;CP.saved=null;CP.warn=[];renderCompose();saveCpSoon();toast('已恢复到 AI 修改前的草稿')}
 /* 快捷说法只列这封用得上的 */
 const cpQuicks=()=>{const i=CP.info,n=[...(i.orig_to||[]),...(i.orig_cc||[])].length;return [(CP.draft.body||'').trim()&&'语气再正式一点','回复：收到，本周内完成',n>1&&'回复全部，说已知悉','转发给相关同事，请他们跟进',i.attachments.length&&'把附件拆分发给对应的人'].filter(Boolean)};
@@ -2594,7 +2601,7 @@ function header(){
   const name=(D.my_name||'').slice(-2);
   // 首页：问候语后面跟日期（同一行，灰色小字）；其它页只显示页面名称。标题下面不再放概况句
   const dateTxt=`${n.getMonth()+1}月${n.getDate()}日 周${WD[n.getDay()]}`;
-  if(view==='home')$('#hello').innerHTML=`${esc(g+(name?'，'+name:''))}<span class="hdate">${dateTxt}</span>${HL?'':'<button class="hopen" onclick="hlOpen()" title="卡片放哪、多大、显不显示，自己定">编辑布局</button>'}`;
+  if(view==='home')$('#hello').innerHTML=`${esc(g+(name?'，'+name:''))}<span class="hdate">${dateTxt}</span>`;
   else $('#hello').innerHTML=esc(view==='todos'?(TF==='soon'?soonLabel():(LABEL[TF]||LABEL.all)):(TITLES[view]||{mail:'邮件',work:'邮件',agenda:'日程',settings:'设置',summary:'报告',kb:'资料',contacts:'联系人',about:'关于'}[view]||(boardOf(view)||{}).name||''))+webOpenBtn();
   const TOP=['home','todos','agenda','mail','work','contacts','kb','summary','about','settings'];const bb=$('#backbtn');if(bb)bb.style.display=NAV.length&&!TOP.includes(view)&&!isBoard(view)?'grid':'none';
   $('#subhello').textContent='';

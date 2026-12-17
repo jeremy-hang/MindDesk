@@ -516,6 +516,33 @@ class 后台写和停在原处(unittest.TestCase):
           DOM={value:'甲的内容',subj:'甲',dataset:{mid:'甲'}};syncCompose();console.log(JSON.stringify([bad,CP.draft.body]))})()"""
         self.assertEqual(self.node(js), [[], "乙的草稿"])
 
+    @unittest.skipUnless(shutil.which("node"), "没有安装 node，跳过页面部分")
+    def test_以前串了的草稿不会放进来_打开不刷新时间(self):
+        js = """const loadDir=async()=>{},loadPeople=async()=>{},toast=()=>{},histFix=h=>h||[],WB={},saved=[];let CP=null,view='work',E=null;
+        const $=s=>null,post=async(p,b)=>{if(p==='/api/edit/put'){saved.push([b.key,b.data&&b.data.draft.subject]);return {ok:true}}return {ok:true,result:p.endsWith('start')?{subject:'11月平台授信进展',draft:{subject:'回复：11月平台授信进展',body:'',to:[],cc:[]}}:E}};
+        """ + self.part("const CPS=new Map()", "async function resetCompose(") + self.part("function cpSaveNow(", "function setAction(") + """
+        const run=async(mid,subject)=>{saved.length=0;CP=null;WB.mid='7';E={time:'昨天',data:{mid,draft:{subject,body:'旧内容'},hist:[]}};await loadCompose('7');await 0;await 0;await 0;
+          if(CP.restored)CP.last=JSON.stringify(cpSnapshot());const k=saved.slice();saved.length=0;cpSaveNow();return [CP.draft.body,!!CP.aside,k,CP.restored?saved.length:0]};
+        (async()=>console.log(JSON.stringify([await run(undefined,'转发：服务器备货审批申请'),await run('9','回复：11月平台授信进展'),await run(undefined,'转发：11月平台授信进展'),await run('7','自己改的新主题叫法')])))()"""
+        aside = ["", True]
+        got = self.node(js)
+        self.assertEqual([x[:2] for x in got], [aside, aside, ["旧内容", False], ["旧内容", False]])
+        self.assertEqual([k for k, _ in got[0][2]], ["aside:7", "cmp:7"])          # 先另存，再清掉
+        self.assertEqual([x[3] for x in got[2:]], [0, 0])                            # 没改过就不重新存
+
+    @unittest.skipUnless(shutil.which("node"), "没有安装 node，跳过页面部分")
+    def test_拆分草稿读到一半切走_不写进另一封(self):
+        js = """const WB={},FPS=new Map(),FPN=new Map(),done=[];let FP=null,FI=0,FP_SID=0;const renderWork=()=>{},loadPeople=async()=>{},fwdCheckSplit=()=>{},fpInit=()=>{},autoSplit=()=>{},resplit=async()=>{await new Promise(r=>setTimeout(r,wait))};
+        let wait=0;const applyFwdEdit=d=>done.push([FP.msg_id,d.v]),post=(p,b)=>new Promise(r=>setTimeout(()=>r({ok:true,result:p.endsWith('preview')?{items:[]}:{time:1,data:{v:b.key.slice(4),splitOpts:{a:1}}}}),wait));
+        """ + self.part("async function loadSplit(", "function fwdSnapshot(") + """
+        (async()=>{for(const gap of [0,3,7,11,16]){wait=5;WB.mid='甲';const x=loadSplit('甲');await new Promise(r=>setTimeout(r,gap));WB.mid='乙';wait=2;await loadSplit('乙');await x}console.log(JSON.stringify(done.filter(([a,b])=>a!==b).concat([done.length>=5])))})()"""
+        self.assertEqual(self.node(js), [True])
+
+    def test_后台不收别的邮件的草稿(self):
+        for k in ("cmp:1", "fwd:1"):
+            with self.assertRaises(ValueError):
+                engine.put_edit(k, {"mid": "2", "draft": {}})
+
     def test_等AI时不认当前打开的那封(self):
         """等 AI 的时候可能已经切到别的邮件，之后只能用事先记下的 cp / J / nm"""
         after = self.part("const r=await post('/api/compose/turn'", "function addUnres(")

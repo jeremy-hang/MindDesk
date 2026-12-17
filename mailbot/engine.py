@@ -1476,6 +1476,9 @@ def get_edit(key):
 
 
 def put_edit(key, data):
+    kind, _, mid = str(key).partition(":")
+    if kind in ("cmp", "fwd") and isinstance(data, dict) and data.get("mid") and str(data["mid"]) != mid:
+        raise ValueError("这份草稿属于另一封邮件，没有保存")      # 最后一道关：页面万一弄混了，也存不进来
     with _lock:
         st = load_state()
         ed = st.setdefault("edits", {})

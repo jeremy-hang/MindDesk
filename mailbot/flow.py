@@ -84,7 +84,7 @@ def keep(st, t, mark, draft):
     t["ready"], key = mark, "cmp:" + mark["mid"]
     if draft and key not in (st.get("edits") or {}):
         hist = ASK + [{"role": "assistant", "content": mark["say"] or "已写好"}]
-        st.setdefault("edits", {})[key] = {"time": mark["time"], "data": {"draft": draft, "hist": hist, "saved": None, "sent": False}}
+        st.setdefault("edits", {})[key] = {"time": mark["time"], "data": {"mid": mark["mid"], "draft": draft, "hist": hist, "saved": None, "sent": False}}
 
 
 def ready_view(t, st):
@@ -95,7 +95,7 @@ def ready_view(t, st):
     if r["act"] in ("none", "split"):
         return {"act": r["act"], "say": r.get("say"), "mid": r["mid"]}
     e = ((st.get("edits") or {}).get("cmp:" + r["mid"]) or {}).get("data") or {}
-    d = e.get("draft")
+    d = e.get("draft") if str(e.get("mid") or r["mid"]) == str(r["mid"]) else None
     return {"act": d["action"], "say": r.get("say"), "mid": r["mid"], "draft": d} if d and (d.get("body") or "").strip() and not e.get("sent") else None
 
 
