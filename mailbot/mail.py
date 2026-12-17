@@ -54,7 +54,8 @@ def wording(text):
     if kind() == "outlook":
         return text.replace("旧版 Outlook", "Outlook 经典版") if osutil.WIN else text
     for a, b in (("本机 Outlook 发给自己", "用当前邮箱发给自己"), ("在 Outlook 中打开", "用邮件软件打开"), ("在 Outlook 里打开", "用邮件软件打开"),
-                 ("在 Outlook 打开", "用邮件软件打开"), ("旧版 Outlook", "旧版 _OL_"), ("新版 Outlook", "新版 _OL_")):
+                 ("在 Outlook 打开", "用邮件软件打开"), ("旧版 Outlook", "旧版 _OL_"), ("新版 Outlook", "新版 _OL_"),
+                 ("新 Outlook", "新 _OL_"), ("Outlook 经典版", "_OL_ 经典版"), ("Outlook（classic）", "_OL_（classic）")):      # 软件的名字，不能改
         text = text.replace(a, b)
     text = re.sub(r"(?<![A-Za-z_]) ?(?<![A-Za-z_])Outlook(?![A-Za-z_(/.]) ?(?=草稿箱|日历|「草稿」|收件箱|联系人)", "", text)
     text = re.sub(r" ?(?<![A-Za-z_])Outlook(?![A-Za-z_(/.]) ?", "邮箱", text)

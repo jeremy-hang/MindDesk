@@ -343,6 +343,12 @@ class 经典版Outlook(unittest.TestCase):
         self.assertEqual(len(outwin.list_accounts()), 2)
         self.assertEqual(ran, [])                              # 已经放弃的操作不会过后又偷偷执行
 
+    def test_还没连邮箱时也叫得出软件的名字(self):
+        with mock.patch.object(mail, "kind", lambda *a: "imap"):
+            for x in ("读取 Outlook 经典版", "读取旧版 Outlook", "关掉「新 Outlook」开关", "「Outlook（classic）」"):
+                self.assertEqual(mail.wording(x), x)
+            self.assertNotIn("Outlook", mail.wording("在 Outlook 里打开"))
+
     def test_Windows上走经典版(self):
         with mock.patch.object(osutil, "MAC", False), mock.patch.object(osutil, "WIN", True):
             self.assertIs(mail.backend({"mail": {"kind": "outlook"}}), outwin)
