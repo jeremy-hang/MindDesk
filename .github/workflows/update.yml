@@ -1,0 +1,37 @@
+# 手动运行：在 Windows 上装一份旧版免安装包，从网页接口点「更新」，确认能换成最新版并重新启动
+name: update
+on:
+  workflow_dispatch:
+    inputs:
+      from:
+        description: 从哪个版本开始更新，比如 v1.2.5
+        required: true
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - shell: pwsh
+        env:
+          FROM: ${{ inputs.from }}
+          MINDDESK_NO_OPEN: "1"
+        run: |
+          Invoke-WebRequest "https://github.com/${{ github.repository }}/releases/download/$env:FROM/MindDesk-windows.zip" -OutFile old.zip
+          Expand-Archive old.zip -DestinationPath .
+          Set-Location MindDesk
+          New-Item -ItemType Directory data | Out-Null; "keep" | Out-File data/my.txt
+          Start-Process runtime\python.exe -ArgumentList "-X","utf8","run.py","serve"
+          $u = "http://127.0.0.1:8765"; $h = @{"X-Mailbot" = "1"}
+          function Ver { try { (Invoke-RestMethod "$u/api/update" -TimeoutSec 5).version } catch { "" } }
+          foreach ($i in 1..60) { Start-Sleep 1; $old = Ver; if ($old) { break } }
+          $c = Invoke-RestMethod "$u/api/update/check" -Method Post -Headers $h -ContentType application/json -Body "{}"
+          $tag = $c.update.info.tag; "现在 $old，最新 $tag"
+          $r = Invoke-RestMethod "$u/api/update/install" -Method Post -Headers $h -ContentType application/json -Body (@{tag = $tag} | ConvertTo-Json) -TimeoutSec 300
+          $r | ConvertTo-Json -Depth 3 -Compress
+          foreach ($i in 1..90) { Start-Sleep 1; $new = Ver; if ("v$new" -eq $tag) { break } }
+          "更新后 $new"
+          if ("v$new" -ne $tag) { Get-Content data\*.log -Tail 30; throw "没有更新成功" }
+          if (-not (Test-Path data/my.txt)) { throw "个人数据不见了" }
+          runtime\python.exe -c "import openpyxl, dateutil, pythoncom"
+          if ($LASTEXITCODE) { throw "组件不完整" }

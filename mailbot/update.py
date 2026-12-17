@@ -126,6 +126,12 @@ def daily():
 
 
 # ---------------- 安装 ----------------
+def _user_site():
+    """组件装到个人目录才找得到的只有系统自带的 Python；独立环境和 Windows 免安装版要装在它自己里面。"""
+    import site
+    return sys.prefix == sys.base_prefix and bool(site.ENABLE_USER_SITE)
+
+
 def _git(*a):
     r = subprocess.run(["git", *a], cwd=engine.ROOT, capture_output=True, encoding="utf-8", errors="replace", timeout=120, creationflags=osutil.NO_WINDOW)
     if r.returncode:
@@ -231,10 +237,12 @@ def install(tag):
         new = open(req, "rb").read() if os.path.exists(req) else b""
         if new != old:                                     # 新版本需要新的组件
             r = subprocess.run([sys.executable, "-m", "pip", "install", "-q", "--disable-pip-version-check"]
-                               + ([] if sys.prefix != sys.base_prefix else ["--user"]) + ["-r", req],
+                               + (["--user"] if _user_site() else []) + ["-r", req],
                                capture_output=True, timeout=600, creationflags=osutil.NO_WINDOW)
             if r.returncode:
                 engine.log("新版本的组件没有装好：" + r.stderr.decode("utf-8", "replace")[-300:])
+            elif not _user_site():                         # 启动脚本靠这份记录判断组件装没装过
+                shutil.copy2(req, os.path.join(os.path.dirname(sys.executable), "installed.txt"))
         engine.log(f"已更新到 {info['latest']}，旧程序备份在 {where}")
         return info
     finally:
