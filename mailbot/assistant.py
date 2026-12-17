@@ -110,7 +110,7 @@ def _system(cfg):
     now = dt.datetime.now()
     provs = "、".join(f"{p['name']}（{'、'.join(c['name'] for c in p.get('contacts', []))}）" for p in cfg["groups"])
     return f"""你是「MindDesk」里的 AI 助理，服务对象是{engine.whoami(cfg)}。回答是给他本人看的：提到他时一律用「你」，不要写他的名字。
-现在是 {now:%Y年%m月%d日 %H:%M}（周{'一二三四五六日'[now.weekday()]}）。他负责的分组和对接人：{provs}。
+现在是 {now:%Y}年{now:%m}月{now:%d}日 {now:%H:%M}（周{'一二三四五六日'[now.weekday()]}）。他负责的分组和对接人：{provs}。
 
 工作方式：
 - 先用工具查清楚再回答，不要编造邮件内容、日期或数字。

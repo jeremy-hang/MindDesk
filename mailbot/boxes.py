@@ -27,7 +27,7 @@ def refine(history, subject, body, to_names=None, context="", files=None):
     sys = REFINE_SYS.format(name=engine.whoami(cfg)) + engine.style_hint()
     ask = " ".join(writer.said(history, 6)) + " " + subject
     sys += writer.extra(ask + " " + body[:500], cfg, mem=ask + " " + " ".join(to_names or []))
-    ctx = (f"今天是 {engine.now():%Y年%m月%d日}。\n收件人：{'、'.join(to_names or []) or '（未填）'}\n"
+    ctx = (f"今天是 {engine.now():%Y}年{engine.now():%m}月{engine.now():%d}日。\n收件人：{'、'.join(to_names or []) or '（未填）'}\n"
            f"附件：{'、'.join(files or []) or '没有（正文不要提附件）'}\n当前主题：{subject}\n当前正文：\n{body[:6000] or '（还没写，按要求起草）'}"
            + (f"\n\n【下面引用的历史邮件，只作参考，不要写进正文】\n{context[:4000]}" if context else ""))
     j = writer.ask(ai, sys, ctx, "好的，要怎么改？", history, max_tokens=3000)

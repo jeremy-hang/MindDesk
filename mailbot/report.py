@@ -129,7 +129,7 @@ def write(kind="week", days=7, offset=0, include=None, org="team", ask=""):
              "other": ""}.get(kind, "")
     if ask:
         extra += f"\n他的具体要求：{ask[:500]}"
-    text = llm.complete(ai, PROMPT.format(name=engine.whoami(cfg), kind=KINDS.get(kind, "文稿"), period=f"{start:%m月%d日}–{end:%m月%d日}",
+    text = llm.complete(ai, PROMPT.format(name=engine.whoami(cfg), kind=KINDS.get(kind, "文稿"), period=f"{start:%m}月{start:%d}日–{end:%m}月{end:%d}日",
                                           org=ORG.get(org, ""), extra=extra, data="\n\n".join(p for p in parts if p.strip())), max_tokens=32000, effort="low", retries=1,
                         system=memory.block(ask or "").strip() or None).strip()
     text = re.sub(r"^```(?:markdown)?\s*|\s*```$", "", text)

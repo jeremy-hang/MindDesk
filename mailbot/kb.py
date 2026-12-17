@@ -335,7 +335,7 @@ def ask(q):
                         "who": engine.cn_name(x.get("sender_name", "")), "time": x["time"], "files": read})
     if not docs:
         return {"answer": "资料里没有找到和这个问题相关的邮件或会议要点。可以换个说法，或者带上团队名、单号、文件名试试。", "sources": []}
-    ans = llm.complete(ai, ASK_PROMPT.format(name=engine.whoami(cfg), today=f"{dt.date.today():%Y年%m月%d日}", q=q,
+    ans = llm.complete(ai, ASK_PROMPT.format(name=engine.whoami(cfg), today=f"{dt.date.today():%Y}年{dt.date.today():%m}月{dt.date.today():%d}日", q=q,
                                              docs="\n\n".join(docs)), max_tokens=32000, effort="low", retries=1).strip()
     used = {int(x) for x in re.findall(r"\[(\d+)\]", ans)}
     return {"answer": ans, "sources": [s for s in sources if s["n"] in used] or sources[:3]}

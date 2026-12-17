@@ -53,7 +53,7 @@ def fill(demo, now=None):
     """按场景包里的 demo 造一批邮件。day 是几天前，at 是几点；正文里的 {+3} 换成三天后的日期。"""
     now = now or dt.datetime.now()
     who = {p["name"]: p for p in demo["people"]}
-    day = lambda n: (now + dt.timedelta(days=int(n))).strftime("%m月%d日").replace("月0", "月").lstrip("0")
+    day = lambda n: (lambda d: f"{d.month}月{d.day}日")(now + dt.timedelta(days=int(n)))
     with _Box() as d:
         d.update(mails={}, drafts={}, sent={}, events={}, n=1000)
         for m in demo["mails"]:

@@ -602,7 +602,7 @@ def tips_line(force=False):
         lines.append(f"T{i}. {t['title']}（{due or '没有截止'}{f'，收到 {age} 天' if age else ''}{'，' + who if who else ''}）：{sm}")
     lines += [f"- {m['text']}" for m in tp["more"] if "穿插" not in m["text"]]
     td = _tips_data(tp.get("area"), cfg)
-    raw = llm.complete(ai, TIPS_LINE_PROMPT.format(name=engine.whoami(cfg), today=f"{now:%m月%d日}",
+    raw = llm.complete(ai, TIPS_LINE_PROMPT.format(name=engine.whoami(cfg), today=f"{now:%m}月{now:%d}日",
                                                     items="\n".join(lines) or "（没有待办）", **td), max_tokens=16000, effort="low", retries=1)
     try:
         js = llm.parse_json(raw)

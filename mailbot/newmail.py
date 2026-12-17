@@ -147,7 +147,7 @@ def turn(history, draft):
     sys = NEW_SYS.format(pick_rule=splitrules.PICK_RULE, name=engine.whoami(cfg), me=cfg.get("account", ""), groups=groups,
                          directory=contacts.for_prompt(cfg)) + engine.style_hint()
     sys += writer.extra(" ".join(writer.said(history, 6)) + " " + (draft or {}).get("subject", ""), cfg)
-    ctx = (f"今天是 {engine.now():%Y年%m月%d日}（周{'一二三四五六日'[engine.now().weekday()]}），截止时间按这个推算年份。\n"
+    ctx = (f"今天是 {engine.now():%Y}年{engine.now():%m}月{engine.now():%d}日（周{'一二三四五六日'[engine.now().weekday()]}），截止时间按这个推算年份。\n"
            f"已添加的附件：{'、'.join(f.get('name', '') for f in (draft or {}).get('files') or []) or '没有（正文不要提附件）'}\n"
            + _files_text(draft)
            + (f"【要拆分的表】（当前按「{(draft or {}).get('split_col_name') or '自动选的列'}」拆）\n{table_summary(draft['split_file'])}\n\n" if _split_mode(draft) else "")

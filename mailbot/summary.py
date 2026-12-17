@@ -109,7 +109,7 @@ def ai_write(cfg, d, mails, now):
                       "subject": m["subject"], "summary": m.get("summary", "")[:80],
                       "type": CAT_LABEL.get(m["category"], "")} for m in mails if m["category"] != "low"][:60],
                     ensure_ascii=False)
-    prompt = PROMPT.format(name=engine.whoami(cfg), today=f"{now:%Y年%m月%d日} 周{WEEK[now.weekday()]}",
+    prompt = PROMPT.format(name=engine.whoami(cfg), today=f"{now:%Y}年{now:%m}月{now:%d}日 周{WEEK[now.weekday()]}",
                            groups="、".join(p["name"] for p in cfg["groups"]),
                            stats=json.dumps(d["stats"], ensure_ascii=False), alerts=tl(d["alerts"]),
                            meetings=json.dumps([{"time": f"{m['start'][11:16]}-{m['end'][11:16]}", "subject": m["subject"],
@@ -173,7 +173,7 @@ def render(cfg, d, mails, now, w, model="", web=False):
     # 标题栏
     out.append(f"<tr><td style='background:{C['brand']};background-image:linear-gradient(135deg,{C['brand']},{C['brand2']});"
                f"padding:28px 28px 24px;color:#ffffff'>"
-               f"<div style='{FONT}font-size:13px;opacity:.85;letter-spacing:1px'>每日总结 · {now:%Y年%m月%d日} 周{WEEK[now.weekday()]}</div>"
+               f"<div style='{FONT}font-size:13px;opacity:.85;letter-spacing:1px'>每日总结 · {now:%Y}年{now:%m}月{now:%d}日 周{WEEK[now.weekday()]}</div>"
                f"<div style='{FONT}font-size:22px;font-weight:700;line-height:1.5;margin-top:8px'>{E(w.get('headline', ''))}</div>"
                f"<div style='{FONT}font-size:12px;opacity:.75;margin-top:10px'>{E(cfg.get('my_name', ''))}的工作台"
                f"{(' · 由 ' + E(model) + ' 生成') if model else ' · 规则生成'}</div></td></tr>")
@@ -315,12 +315,12 @@ def generate(save_draft=False, send_mail=False):
     mail_html = rec["mail_html"]
     if save_draft:
         s = d["stats"]
-        subject = f"每日总结 {now:%m月%d日}：" + (w.get("headline") or f"逾期{s['overdue']} · 待转发{s['forward']}")[:40]
+        subject = f"每日总结 {now:%m}月{now:%d}日：" + (w.get("headline") or f"逾期{s['overdue']} · 待转发{s['forward']}")[:40]
         rec["draft_id"] = mail.create_draft(subject, mail_html, [cfg["account"]], account=cfg["account"])
         engine.log(f"已生成每日总结草稿（未发送）：{subject}")
     if send_mail:
         from . import mailer
-        subject = f"每日总结 {now:%m月%d日}：" + (w.get("headline") or "")[:40]
+        subject = f"每日总结 {now:%m}月{now:%d}日：" + (w.get("headline") or "")[:40]
         try:
             mailer.deliver(cfg, subject, mail_html)
             rec["sent"] = now.isoformat(timespec="seconds")
@@ -360,7 +360,7 @@ def save_as_draft():
     st, d, mails, now = collect(cfg)
     w = rec["content"]
     mail_html = render(cfg, d, mails, now, w, rec.get("model", ""), web=False)
-    subject = f"每日总结 {now:%m月%d日}：" + (w.get("headline") or "")[:40]
+    subject = f"每日总结 {now:%m}月{now:%d}日：" + (w.get("headline") or "")[:40]
     did = mail.create_draft(subject, mail_html, [cfg["account"]], account=cfg["account"])
     engine.log(f"已生成每日总结草稿（未发送）：{subject}")
     with engine._lock:
@@ -491,7 +491,7 @@ def generate_week(save_draft=False, send_mail=False):
     if llm.ready(ai):
         try:
             tl = lambda lst: json.dumps([_todo_line(t, now) for t in lst[:20]], ensure_ascii=False)
-            prompt = WEEK_PROMPT.format(name=engine.whoami(cfg), period=f"{start:%m月%d日}–{now:%m月%d日}",
+            prompt = WEEK_PROMPT.format(name=engine.whoami(cfg), period=f"{start:%m}月{start:%d}日–{now:%m}月{now:%d}日",
                                         stats=json.dumps(stats, ensure_ascii=False),
                                         done=json.dumps([t["title"] for t in done][:30], ensure_ascii=False),
                                         open=tl(d["alerts"] + d["forwards"] + d["mine"]),
@@ -559,7 +559,7 @@ def send_existing(date=None):
     w = rec["content"]
     when = dt.datetime.fromisoformat(rec["time"])
     mail_html = rec.get("mail_html") or render(cfg, d, mails, when, w, rec.get("model", ""), web=False)
-    subject = (f"每周总结 {rec.get('period', '')}：" if rec.get("type") == "week" else f"每日总结 {when:%m月%d日}：") + (w.get("headline") or "")[:40]
+    subject = (f"每周总结 {rec.get('period', '')}：" if rec.get("type") == "week" else f"每日总结 {when:%m}月{when:%d}日：") + (w.get("headline") or "")[:40]
     r = mailer.deliver(cfg, subject, mail_html)
     with engine._lock:
         st = engine.load_state()

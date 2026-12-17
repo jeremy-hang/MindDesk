@@ -215,7 +215,7 @@ def _ai_plan(item_text, cfg):
     if not llm.ready(ai):
         return None
     teams = team_desc(cfg)
-    d = llm.ask_json(ai, PLAN_PROMPT.format(name=engine.whoami(cfg), teams=teams, today=f"{dt.date.today():%m月%d日}",
+    d = llm.ask_json(ai, PLAN_PROMPT.format(name=engine.whoami(cfg), teams=teams, today=f"{dt.date.today():%m}月{dt.date.today():%d}日",
                                               item=item_text), max_tokens=1500, system=memory.block(item_text).strip() or None)
     steps = []
     for s in (d.get("steps") or [])[:5]:

@@ -589,6 +589,16 @@ class 后台写和停在原处(unittest.TestCase):
             if n.endswith(".js"):
                 self.assertEqual(re.findall(r'on(?:click|change|input)="[^"]*(?<!\\)\\n[^"]*"', core_read(n)), [], n)
 
+    def test_日期格式里不能直接写中文(self):
+        """Windows 上的旧版 Python 会报错：写成 f"{d:%m}月{d:%d}日"，不要写 f"{d:%m月%d日}" """
+        import re
+        d = os.path.dirname(engine.__file__)
+        for n in os.listdir(d):
+            if n.endswith(".py"):
+                with open(os.path.join(d, n), encoding="utf-8") as f:
+                    bad = [i for i, x in enumerate(f, 1) if re.search(r":%[^{}\"']*[^\x00-\x7f{}\"'][^{}\"']*\}|strftime\([^)]*[^\x00-\x7f]", x)]
+                self.assertEqual(bad, [], n)
+
     def test_当前版本在更新记录里有说明(self):
         from mailbot import __version__, update
         top = update.history()[0]
