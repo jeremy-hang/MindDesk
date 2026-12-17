@@ -39,12 +39,12 @@ You can add a role: `pm`, `teacher`, `sales`, `hr`, `service` or `freelancer`. O
 
 ## Getting started
 
-| System | Steps |
-|---|---|
-| Windows 10 / 11 | Download `MindDesk-windows.zip` from [Releases](https://github.com/jeremy-hang/MindDesk/releases), unzip it and double-click `启动MindDesk.bat`. Python is included. If there is no release yet, download the source, install Python 3.9 or later and double-click the same file |
-| macOS | Download the source and double-click `启动MindDesk.command` |
+| System | Download | Open |
+|---|---|---|
+| Windows 10 / 11 | [Download for Windows](https://github.com/jeremy-hang/MindDesk/releases/latest/download/MindDesk-windows.zip) | Unzip and double-click `启动MindDesk.bat`. Python is included |
+| macOS | [Download for Mac](https://github.com/jeremy-hang/MindDesk/releases/latest/download/MindDesk-mac.zip) | Unzip and double-click `启动MindDesk.command`. If macOS offers to install the command line developer tools, accept and double-click again when done |
 
-The packages are not code-signed. Windows may show "Windows protected your PC": choose More info, then Run anyway. On a Mac, right-click the file and choose Open.
+The packages are not code-signed. Windows may show "Windows protected your PC": choose More info, then Run anyway. On a Mac, go to System Settings > Privacy & Security and choose Open Anyway.
 
 Your browser opens <http://127.0.0.1:8765>. Follow the steps to connect a mailbox. Double-click again to stop MindDesk.
 

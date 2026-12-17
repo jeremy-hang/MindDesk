@@ -1,4 +1,4 @@
-# 推送 v1.2.0 这样的标签时，打包 Windows 免安装版（自带 Python），和源码一起放进 Release 草稿
+# 推送 v1.2.0 这样的标签时，打包 Windows 免安装版（自带 Python）和 Mac 版，一起放进 Release 草稿
 name: release
 on:
   push:
@@ -28,6 +28,8 @@ jobs:
           foreach ($i in 1..120) { Start-Sleep 1; try { $ok = (Invoke-WebRequest -UseBasicParsing http://127.0.0.1:8766/api/data).StatusCode -eq 200; if ($ok) { break } } catch {} }
           taskkill /T /F /PID $p.Id | Out-Null
           if (-not $ok) { throw "没有启动成功" }
-      - run: gh release create "${{ github.ref_name }}" MindDesk-windows.zip --draft --generate-notes
+      - name: 打包 Mac 版（源码包，双击就能用）
+        run: git -c core.autocrlf=false archive --format=zip --prefix=MindDesk/ -o MindDesk-mac.zip HEAD
+      - run: gh release create "${{ github.ref_name }}" MindDesk-windows.zip MindDesk-mac.zip --draft --generate-notes
         env:
           GH_TOKEN: ${{ github.token }}

@@ -37,12 +37,15 @@
 
 ## 开始使用
 
-| 系统 | 做法 |
-|---|---|
-| Windows 10 / 11 | 在 [Releases](https://github.com/jeremy-hang/MindDesk/releases) 下载 `MindDesk-windows.zip`，解压后双击「启动MindDesk.bat」，不用装 Python。没有 Releases 时下载源码，先装 Python 3.9 或更高版本，再双击同一个文件 |
-| macOS | 下载源码，双击「启动MindDesk.command」。第一次会自动安装读表格的组件 |
+| 系统 | 下载 | 打开 |
+|---|---|---|
+| Windows 10 / 11 | [下载 Windows 版](https://github.com/jeremy-hang/MindDesk/releases/latest/download/MindDesk-windows.zip) | 解压后双击「启动MindDesk.bat」，不用装 Python |
+| macOS | [下载 Mac 版](https://github.com/jeremy-hang/MindDesk/releases/latest/download/MindDesk-mac.zip) | 解压后双击「启动MindDesk.command」。第一次会自动安装组件；系统提示安装「命令行开发者工具」时点安装，装完再双击一次 |
 
-安装包没有付费签名，Windows 第一次打开可能提示「已保护你的电脑」，点「更多信息 → 仍要运行」；Mac 提示无法打开时，在文件上点右键选「打开」。
+安装包没有付费签名，第一次打开系统可能会拦一下：
+
+- **Windows** 提示「已保护你的电脑」：点「更多信息 → 仍要运行」
+- **Mac** 提示无法打开：到「系统设置 → 隐私与安全性」，在页面下方点「仍要打开」
 
 浏览器会打开 <http://127.0.0.1:8765>，按向导连接邮箱。运行中再双击一次就是关闭。
 
