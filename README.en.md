@@ -20,15 +20,15 @@ You can add a role: `pm`, `teacher`, `sales`, `hr`, `service` or `freelancer`. O
 
 - **Finds the work in your mail**: tasks, due dates, things to pass on and approvals, each with the reason it was picked
 - **Review one by one**: one item at a time, urgent ones already drafted, all from the keyboard
-- **Split and send**: splits a master sheet by team, class, customer, owner or any other column, so each person only gets their own rows
+- **Smart email handling**: works out whether an email needs a reply, a forward or a split, and prepares the draft. It splits a master sheet by team, class, customer, owner or any other column, so each person only gets their own rows
 - **Tracks replies**: who hasn't answered, what is overdue, and a one-click reminder draft
 - **Summaries and reports**: daily summary, weekly report, meeting prep and minutes
 - **Fits your job**: six role packs, plus your own categories and keywords that you can export and share
 - **Learns from you**: remembers your writing style, and stops turning a kind of email into a task after you dismiss it three times in a row. You can undo this at any time
 
-| Home | Split and send |
+| Home | Smart email handling |
 |---|---|
-| ![Home](docs/images/home-en.png) | ![Split and send](docs/images/split-en.png) |
+| ![Home](docs/images/home-en.png) | ![Smart email handling](docs/images/split-en.png) |
 
 ## Safety and privacy
 
@@ -53,12 +53,12 @@ Your browser opens <http://127.0.0.1:8765>. Follow the steps to connect a mailbo
 | Gmail, iCloud, QQ, NetEase, Tencent / Alibaba business mail and other IMAP mailboxes | macOS and Windows. Turn on IMAP and use an app password, not your login password |
 | Outlook.com, Microsoft 365, Exchange | Only on a Mac through classic Outlook for now |
 
-## Known limits
-
-- The local rules are written for Chinese email. For English email, turn on AI
-- Signing in directly to Microsoft mailboxes is not supported yet
-- The page works on a phone-sized screen, but there is no phone app
-
 ## More
 
 [Contributing](CONTRIBUTING.md) · [Changelog](CHANGELOG.md) (Chinese) · [MIT license](LICENSE)
+
+## Contact
+
+| WeChat official account | WeChat |
+|:---:|:---:|
+| <img src="mailbot/static/qr-gzh.png" width="180" alt="WeChat official account QR code"> | <img src="mailbot/static/qr-wechat.png" width="180" alt="WeChat QR code"> |

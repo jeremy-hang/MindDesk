@@ -1,4 +1,4 @@
-"""导出一份可以公开的干净副本：只含核心程序，不含你的数据、设置、行业插件、Git 历史和个人微信二维码。
+"""导出一份可以公开的干净副本：只含核心程序，不含你的数据、设置、行业插件和 Git 历史。
 
 用法：python3 tools/导出开源版.py 目标文件夹
 会拿你的通讯录、邮箱和分组名逐个比对，代码里还有真实姓名、邮箱或手机号就列出来，不导出。
@@ -12,7 +12,7 @@ import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FILES = ["run.py", "requirements.txt", "README.md", "README.en.md", "CHANGELOG.md", "CONTRIBUTING.md", "LICENSE", "使用说明.md", "启动MindDesk.command", "启动MindDesk.bat", "演示MindDesk.command", "演示MindDesk.bat", ".gitignore", ".gitattributes"]
-SKIP = {"__pycache__", "qr-wechat.png", ".DS_Store"}
+SKIP = {"__pycache__", ".DS_Store"}
 TEXT = (".py", ".js", ".css", ".html", ".md", ".txt", ".command", ".bat", ".json", ".yml")
 
 
