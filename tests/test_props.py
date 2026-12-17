@@ -15,7 +15,7 @@ import unittest
 from unittest import mock
 
 import test_core as core
-from mailbot import analyzer, boards, briefing, dates, defaults, engine, imapbox, learn, llm, mail, mailhtml, manual, osutil, outlook, quote, splitter, waits
+from mailbot import analyzer, boards, briefing, dates, defaults, engine, imapbox, learn, llm, mail, mailhtml, manual, osutil, outlook, outwin, quote, splitter, waits
 
 REF = dt.datetime(2026, 12, 16, 10)          # 周三
 TMP = core.TMP
@@ -488,10 +488,10 @@ class 两个系统(unittest.TestCase):
         for n in sorted(used):
             if n == "notify":
                 continue
-            a, b = getattr(outlook, n, None), getattr(imapbox, n, None)
-            self.assertTrue(a and b, f"{n} 有一种邮箱没有实现")
-            pa, pb = ([p.name for p in inspect.signature(f).parameters.values() if p.default is p.empty and p.kind != p.VAR_KEYWORD] for f in (a, b))
-            self.assertEqual(len(pa), len(pb), f"{n} 的必填参数不一致")
+            a, b, w = (getattr(x, n, None) for x in (outlook, imapbox, outwin))
+            self.assertTrue(a and b and w, f"{n} 有一种邮箱没有实现")
+            pa, pb, pw = ([p.name for p in inspect.signature(f).parameters.values() if p.default is p.empty and p.kind != p.VAR_KEYWORD] for f in (a, b, w))
+            self.assertTrue(len(pa) == len(pb) == len(pw), f"{n} 的必填参数不一致")
 
     def test_文件读写都写明编码(self):
         """Windows 默认编码不是 UTF-8，漏写就会乱码或报错。"""
@@ -508,7 +508,7 @@ class 两个系统(unittest.TestCase):
 
     def test_只在Mac有的命令不会在Windows上跑(self):
         with mock.patch.object(osutil, "MAC", False), mock.patch.object(osutil, "WIN", True):
-            self.assertEqual(mail.kind({"mail": {"kind": "outlook"}}), "imap")
+            self.assertEqual(mail.backend({"mail": {"kind": "outlook"}}).__name__, "mailbot.outwin")
             self.assertEqual(mail.kind({}), "imap")
 
 

@@ -33,7 +33,7 @@ def main():
             f.write("\nLib\\site-packages\nimport site\n")
         subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "--target", site, "pip", "-r", os.path.join(ROOT, "requirements.txt")])
         shutil.copy2(os.path.join(ROOT, "requirements.txt"), os.path.join(rt, "installed.txt"))
-        subprocess.check_call([os.path.join(rt, "python.exe"), "-c", "import openpyxl, xlrd, pypdf, tzdata"])
+        subprocess.check_call([os.path.join(rt, "python.exe"), "-c", "import openpyxl, xlrd, pypdf, dateutil, tzdata, pythoncom, win32com.client.dynamic as d; d.Dispatch('Scripting.FileSystemObject')"])
         with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
             for base, _, fs in os.walk(app):
                 for n in fs:

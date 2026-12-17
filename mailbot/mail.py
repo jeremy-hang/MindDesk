@@ -1,6 +1,6 @@
 """邮箱统一入口：其他模块只调用这里，由设置决定实际走哪一种。
 
-- outlook：Mac 上的旧版 Outlook（outlook.py，AppleScript）
+- outlook：本机的 Outlook。Mac 上是旧版（outlook.py，AppleScript），Windows 上是经典版（outwin.py，COM）
 - imap：QQ、网易、企业邮箱、Gmail 等（imapbox.py），Mac 和 Windows 都能用
 - demo：虚构邮箱（demobox.py），演示和测试用
 各模块的函数名和返回格式一致；要支持新的邮箱，照着写一个同样的模块，登记到 KINDS 即可（tests 会核对函数齐不齐）。
@@ -14,6 +14,11 @@ from .outlook import SafetyViolation  # noqa: F401
 
 KINDS = {"outlook": "outlook", "imap": "imapbox", "demo": "demobox"}          # 设置里的写法 → 模块
 _cache = {"sig": None, "kind": None}
+
+
+def can_outlook():
+    """这个系统能不能读本机的 Outlook。"""
+    return osutil.MAC or osutil.WIN
 
 
 def kind(cfg=None):
@@ -30,11 +35,12 @@ def kind(cfg=None):
         except (OSError, ValueError):
             cfg = {}
     k = (cfg.get("mail") or {}).get("kind")
-    return k if k in KINDS and not (k == "outlook" and not osutil.MAC) else "outlook" if osutil.MAC else "imap"
+    return k if k in KINDS and not (k == "outlook" and not can_outlook()) else "outlook" if osutil.MAC else "imap"
 
 
 def backend(cfg=None):
-    return importlib.import_module("." + KINDS[kind(cfg)], __package__)
+    k = kind(cfg)
+    return importlib.import_module("." + ("outwin" if k == "outlook" and osutil.WIN else KINDS[k]), __package__)
 
 
 def sent_expr(cfg):
@@ -46,7 +52,7 @@ def wording(text):
     """界面文字里的「Outlook」按实际邮箱改说法。只用在程序自己的文字上，不能用在邮件内容上。"""
     import re
     if kind() == "outlook":
-        return text
+        return text.replace("旧版 Outlook", "Outlook 经典版") if osutil.WIN else text
     for a, b in (("本机 Outlook 发给自己", "用当前邮箱发给自己"), ("在 Outlook 中打开", "用邮件软件打开"), ("在 Outlook 里打开", "用邮件软件打开"),
                  ("在 Outlook 打开", "用邮件软件打开"), ("旧版 Outlook", "旧版 _OL_"), ("新版 Outlook", "新版 _OL_")):
         text = text.replace(a, b)

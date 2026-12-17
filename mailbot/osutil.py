@@ -135,3 +135,13 @@ def write_json(path, data, **kw):
     with os.fdopen(fd, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, **kw)
     os.replace(path + ".tmp", path)
+
+
+def has_outlook():
+    """首次设置时要不要默认选「读取 Outlook」：Mac 看装没装；Windows 上经典版要装了并且开着，免得把它叫起来。"""
+    if MAC:
+        return os.path.isdir("/Applications/Microsoft Outlook.app")
+    if WIN:
+        from . import outwin
+        return outwin.installed() and outwin.outlook_running()
+    return False

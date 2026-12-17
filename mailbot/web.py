@@ -711,7 +711,7 @@ def api_data():
     tv = lambda lst: [_enrich(_todo_view(t, st, now, warn), t, st, cfg, dp) for t in lst]
     from . import waits
     return {
-        "now": now.isoformat(), "ui_ver": _ui_ver(), "stale": _code_ver() != CODE_VER, "mail_kind": mail.kind(cfg), "lang": cfg.get("lang") or "zh", "labels": scenes.labels(cfg), "tags": [t["name"] for t in scenes.scene(cfg).get("tags") or []], "update": _new_version(), "last_scan": st.get("last_scan"), "stats": d["stats"], "tips": _tips(st, d, now),
+        "now": now.isoformat(), "ui_ver": _ui_ver(), "stale": _code_ver() != CODE_VER, "mail_kind": mail.kind(cfg), "win": osutil.WIN, "lang": cfg.get("lang") or "zh", "labels": scenes.labels(cfg), "tags": [t["name"] for t in scenes.scene(cfg).get("tags") or []], "update": _new_version(), "last_scan": st.get("last_scan"), "stats": d["stats"], "tips": _tips(st, d, now),
         "alerts": tv(d["alerts"]), "forwards": tv(d["forwards"]), "mine": tv(d["mine"]),
         "approves": tv(d["approves"]), "suspected": tv(d["suspected"]), "snoozed": tv(d["snoozed"]),
         "late": [{k: r.get(k) for k in ("id", "time", "subject", "sender_name", "summary", "category")} for r in engine.late_list(st)],
@@ -1105,7 +1105,7 @@ def _p_wait_merge(body):
 @route("/api/setup")
 def _p_setup(body):
     cfg = engine.load_config()
-    kind = "imap" if body.get("kind") == "imap" or not osutil.MAC else "outlook"
+    kind = "imap" if body.get("kind") == "imap" or not mail.can_outlook() else "outlook"
     if mail.kind(cfg) == "demo":
         raise ValueError("演示模式不能连接真实邮箱。请关掉它，双击「启动MindDesk」正式使用")
     acc, m = (body.get("account") or "").strip(), {"kind": "outlook"}
@@ -1651,12 +1651,12 @@ class H(BaseHTTPRequestHandler):
             cfg = engine.load_config()
             from . import imapbox
             now_kind = mail.kind(cfg)
-            want = "demo" if now_kind == "demo" else "imap" if not osutil.MAC else "outlook" if "outlook=1" in self.path else now_kind if cfg.get("setup_done") \
-                else "outlook" if os.path.isdir("/Applications/Microsoft Outlook.app") else "imap"
+            want = "demo" if now_kind == "demo" else "imap" if not mail.can_outlook() else "outlook" if "outlook=1" in self.path else now_kind if cfg.get("setup_done") \
+                else "outlook" if osutil.has_outlook() else "imap"
             try:
-                from . import outlook
+                outlook = mail.backend({"mail": {"kind": "outlook"}}) if want == "outlook" else None
                 accounts = outlook.list_accounts() if want == "outlook" else []
-                err = "" if accounts or want != "outlook" else "Outlook 里没有找到邮箱账号：请先打开 Outlook 并登录公司邮箱"
+                err = "" if accounts or want != "outlook" else "Outlook 里没有找到邮箱账号：请先打开 Outlook 并登录邮箱"
             except Exception as e:
                 accounts, err = [], f"读取 Outlook 失败：{e}（请确认 Outlook 已打开）"
             signs = []
@@ -1667,7 +1667,7 @@ class H(BaseHTTPRequestHandler):
                     engine.log(f"读取 Outlook 签名失败：{e}")
             return self._send(200, {"done": bool(cfg.get("setup_done")), "accounts": accounts, "error": err,
                                     "account": cfg.get("account", ""), "my_name": cfg.get("my_name", ""),
-                                    "kind": want, "can_outlook": osutil.MAC,
+                                    "kind": want, "can_outlook": mail.can_outlook(), "win": osutil.WIN,
                                     "mail": {k: v for k, v in (cfg.get("mail") or {}).items() if k != "password"},
                                     "has_password": bool((cfg.get("mail") or {}).get("password")),
                                     "presets": [{"id": k, "name": v[0], "tip": v[5], "custom": not v[1]} for k, v in imapbox.PRESETS.items()],

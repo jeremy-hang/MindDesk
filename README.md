@@ -44,12 +44,12 @@
 
 安装包没有付费签名，Windows 第一次打开可能提示「已保护你的电脑」，点「更多信息 → 仍要运行」；Mac 提示无法打开时，在文件上点右键选「打开」。
 
-浏览器会打开 <http://127.0.0.1:8765>，按向导选邮箱、填授权码。运行中再双击一次就是关闭。
+浏览器会打开 <http://127.0.0.1:8765>，按向导连接邮箱。运行中再双击一次就是关闭。
 
 | 邮箱 | 支持情况 |
 |---|---|
 | QQ、网易 163 / 126、腾讯 / 网易 / 阿里企业邮箱、Gmail、iCloud、其他支持 IMAP 的邮箱 | Mac 和 Windows 都行。先在网页版里开启 IMAP，用授权码，不是登录密码 |
-| Outlook.com、Microsoft 365、Exchange | 目前只能在 Mac 上通过旧版 Outlook 读取，Windows 上暂不支持 |
+| Outlook.com、Microsoft 365、Exchange | 读取电脑上已登录的 Outlook，不用授权码。Windows 用 Outlook 经典版（classic），Mac 用旧版 Outlook |
 
 ## 更多
 

@@ -175,7 +175,8 @@ async function openSetup(q){const keep=SU&&!SU.loading&&q!==undefined?SU:null;SU
   SU.mail=Object.assign({preset:'qq',user:''},r.mail||{},{password:''});SU.sig=r.signature_text?'text':r.signature_name?'o:'+r.signature_name:'';SU.sigText=r.signature_text||'';
   if(keep){['name','role','custom','sigText'].forEach(k=>SU[k]=keep[k])}
   renderSetup()}
-/* 邮箱连接方式：直接连邮箱（IMAP，Mac 和 Windows 都行），或者读 Mac 上旧版 Outlook 里的账号 */
+/* 邮箱连接方式：直接连邮箱（IMAP，Mac 和 Windows 都行），或者读本机 Outlook 里的账号（Mac 是旧版，Windows 是经典版） */
+const olName=p=>p+((SU||D||{}).win||(D||{}).win?(p?' ':'')+'Outlook 经典版':'旧版 Outlook');
 const SU_DOM={'qq.com':'qq','vip.qq.com':'qq','foxmail.com':'qq','163.com':'163','126.com':'126','gmail.com':'gmail','icloud.com':'icloud','me.com':'icloud'};
 function suKind(k){if(SU.kind===k)return;if(k==='outlook')return openSetup('?outlook=1');SU.kind=k;SU.error='';renderSetup()}
 function suPreset(k){SU.mail.preset=k;SU.manual=true;renderSetup()}
@@ -187,7 +188,7 @@ function suMailHtml(){const m=SU.mail,p=(SU.presets||[]).find(x=>x.id===m.preset
       ${p.custom?`<input aria-label="收信服务器" placeholder="收信服务器（IMAP），比如 imap.example.com" value="${esc(m.imap_host||'')}" oninput="SU.mail.imap_host=this.value"><input aria-label="收信端口" type="number" placeholder="端口" value="${esc(m.imap_port||993)}" oninput="SU.mail.imap_port=this.value">
       <input aria-label="发信服务器" placeholder="发信服务器（SMTP），比如 smtp.example.com" value="${esc(m.smtp_host||'')}" oninput="SU.mail.smtp_host=this.value"><input aria-label="发信端口" type="number" placeholder="端口" value="${esc(m.smtp_port||465)}" oninput="SU.mail.smtp_port=this.value">
       <input aria-label="登录名" placeholder="登录名（和邮箱地址不同时才填）" value="${esc(m.login&&m.login!==m.user?m.login:'')}" oninput="SU.mail.login=this.value">`:''}</div>
-    <div class="su-d" style="margin-top:6px">${esc(p.tip||'')}。授权码只保存在这台电脑上。微软邮箱（Outlook.com、Microsoft 365）暂不支持这种方式。</div>`}
+    <div class="su-d" style="margin-top:6px">${esc(p.tip||'')}。授权码只保存在这台电脑上。微软邮箱（Outlook.com、Microsoft 365）请选「${olName('读取')}」。</div>`}
 function renderSetup(){const m=$('#suModal');
   if(SU.loading){m.innerHTML=`<div class="wbwait"><div class="spinner"></div>正在读取邮箱账号……</div>`;return}
   const accs=SU.accounts||[];
@@ -196,8 +197,8 @@ function renderSetup(){const m=$('#suModal');
     ${SU.error?`<div class="warn" style="margin:0 0 14px">${esc(SU.error)} <a class="lnk" onclick="openSetup(SU.kind==='outlook'?'?outlook=1':'')">重新读取</a></div>`:''}
     <div class="su-step">${SU.done?'':'<b>1</b>'}<div style="flex:1"><div class="su-t">${SU.done?'用哪个邮箱':'连接你的邮箱'}</div>
       <div class="su-d">只读取这个账号的收件箱、已发送和草稿箱；邮件存在这台电脑上，打开 AI 模式后相关内容才会发给你选的大模型。${SU.done?'换成别的账号时，现在这个账号的待办和记录会单独保存，换回来还在。':''}</div>
-      ${SU.can_outlook?`<div style="display:flex;gap:6px;margin-top:10px">${[['imap','直接连邮箱'],['outlook','读取旧版 Outlook']].map(([k,l])=>`<button type="button" class="btn sm ${SU.kind===k?'pri':''}" aria-pressed="${SU.kind===k}" onclick="suKind('${k}')">${l}</button>`).join('')}</div>`:''}
-      ${SU.kind==='imap'?suMailHtml():`<div style="display:flex;flex-direction:column;gap:6px;margin-top:8px">${accs.map(a=>`<label class="file" style="${a.supported?'':'opacity:.55'}"><input type="radio" name="su_acc" value="${esc(a.name)}" ${SU.acc===a.name?'checked':''} ${a.supported?'':'disabled'} onchange="SU.acc=this.value">${ic('mail')}<span>${esc(a.email||a.name)}</span><span class="how">${a.supported?'Exchange 账号':'暂不支持 '+esc(a.kind.toUpperCase())+' 账号'}</span></label>`).join('')||'<div class="su-d">没有读到账号</div>'}</div>`}</div></div>
+      ${SU.can_outlook?`<div style="display:flex;gap:6px;margin-top:10px">${[['imap','直接连邮箱'],['outlook',olName('读取')]].map(([k,l])=>`<button type="button" class="btn sm ${SU.kind===k?'pri':''}" aria-pressed="${SU.kind===k}" onclick="suKind('${k}')">${l}</button>`).join('')}</div>`:''}
+      ${SU.kind==='imap'?suMailHtml():`<div style="display:flex;flex-direction:column;gap:6px;margin-top:8px">${accs.map(a=>`<label class="file" style="${a.supported?'':'opacity:.55'}"><input type="radio" name="su_acc" value="${esc(a.name)}" ${SU.acc===a.name?'checked':''} ${a.supported?'':'disabled'} onchange="SU.acc=this.value">${ic('mail')}<span>${esc(a.email||a.name)}</span><span class="how">${a.supported?(a.kind==='exchange'?'Exchange 账号':'可以使用'):'暂不支持 '+esc(a.kind.toUpperCase())+' 账号'}</span></label>`).join('')||'<div class="su-d">没有读到账号</div>'}</div>`}</div></div>
     ${SU.done?'':`<div class="su-step"><b>2</b><div style="flex:1"><div class="su-t">你是谁</div>
       <div class="su-d">AI 写回复、做总结时会用到，让它知道站在谁的角度说话。</div>
       <div style="display:flex;gap:10px;margin-top:8px;flex-wrap:wrap"><input id="su_name" placeholder="姓名（必填）" value="${esc(SU.name)}" oninput="SU.name=this.value" style="width:180px">
@@ -611,12 +612,12 @@ async function settingsView(){
    <div class="row"><label for="s_name">姓名</label><input type="text" id="s_name" maxlength="30" autocomplete="off" value="${esc(c.my_name||'')}"></div>
    <div class="row"><label for="s_role">岗位</label><input type="text" id="s_role" maxlength="60" autocomplete="off" value="${esc(c.my_role||'')}" placeholder="比如：项目经理、班主任、HRBP" title="AI 写回复、做总结、给建议时，会按你的身份来写、判断轻重"></div>
    <div class="row"><label for="s_lang">语言</label><div><select class="sel" id="s_lang" data-raw onchange="event.stopPropagation();setLang(this.value)">${Object.entries(LANGS).map(([k,v])=>`<option value="${k}" ${k===curLang()?'selected':''}>${v}</option>`).join('')}</select></div></div>
-   <div class="row"><label>邮箱账号</label><div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap"><b>${esc(c.account)}</b><span style="color:var(--sub);font-size:12px">${(c.mail||{}).kind==='imap'?'直接连邮箱（IMAP）':(c.mail||{}).kind==='demo'?'演示用的虚构邮箱':'读取本机旧版 Outlook'}</span><button type="button" class="btn sm" onclick="openSetup()">更换邮箱或连接方式</button></div></div>
+   <div class="row"><label>邮箱账号</label><div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap"><b>${esc(c.account)}</b><span style="color:var(--sub);font-size:12px">${(c.mail||{}).kind==='imap'?'直接连邮箱（IMAP）':(c.mail||{}).kind==='demo'?'演示用的虚构邮箱':olName('读取本机')}</span><button type="button" class="btn sm" onclick="openSetup()">更换邮箱或连接方式</button></div></div>
    <div class="row wide" style="align-items:start"><label style="padding-top:9px">邮件签名</label><div id="sigBox" style="min-width:0"></div></div>
   </div></div>
   <div class="panel form"><div class="ph"><h2>收信与提醒</h2></div><div class="pb">
    <div class="row"><label>自动同步新邮件</label><div class="inl"><select class="sel" id="s_sync">${[[0,'关闭'],[15,'新邮件随到随读，每 15 分钟核对一次'],[30,'新邮件随到随读，每 30 分钟核对一次'],[60,'新邮件随到随读，每 1 小时核对一次'],[120,'新邮件随到随读，每 2 小时核对一次']].map(([v,n])=>`<option value="${v}" ${(c.sync_minutes??30)==v?'selected':''}>${n}</option>`).join('')}</select></div></div>
-   <div class="hint">${(c.mail||{}).kind==='imap'?'MindDesk 开机自动在后台运行，有新邮件几分钟内就会读进来，核对时还会更新回复、完成等状态。电脑睡眠时不会读取，醒来后继续。':'MindDesk 开机自动在后台运行，有新邮件一两分钟内就会读进来，核对时还会更新回复、完成等状态。Mac 不能处于睡眠状态，旧版 Outlook 需要开着；没开时每天提醒一次。'}</div>
+   <div class="hint">${(c.mail||{}).kind==='imap'?'MindDesk 开机自动在后台运行，有新邮件几分钟内就会读进来，核对时还会更新回复、完成等状态。电脑睡眠时不会读取，醒来后继续。':'MindDesk 开机自动在后台运行，有新邮件一两分钟内就会读进来，核对时还会更新回复、完成等状态。电脑不能处于睡眠状态，'+olName('')+(D.win?'':' ')+'需要开着；没开时每天提醒一次。'}</div>
    <div class="set2">
    <div class="row"><label>读取最近几天的邮件</label><input type="number" id="s_days" min="1" max="365" value="${c.scan_days}" title="只影响读取新邮件的范围；已生成的待办不受影响，完成前会一直保留"></div>
    <div class="row"><label>截止前几天预警</label><input type="number" id="s_warn" min="0" max="30" value="${c.deadline_warn_days}"></div>
@@ -764,7 +765,7 @@ function preset(el,k){const c=el.closest('.mcard'),v=PRESETS[k];if(!c.querySelec
 function readModel(c){return {id:c.dataset.id,name:c.querySelector('.m_name').value.trim()||c.querySelector('.m_model').value.trim(),api_type:c.querySelector('.m_type').value,base_url:c.querySelector('.m_url').value.trim(),api_key:c.querySelector('.m_key').value.trim(),model:c.querySelector('.m_model').value.trim(),timeout:60}}
 async function testModel(b){const c=b.closest('.mcard');const res=c.querySelector('.m_res');res.style.color='';res.textContent='测试中…';const r=await post('/api/ai_test',readModel(c));res.style.color=r.ok?'var(--green)':'var(--red)';res.textContent=r.ok?'连接正常':'失败：'+r.error;res.title=r.ok?'模型回复：'+r.reply:r.error}
 let smMethod='outlook';
-const smTip=()=>D.mail_kind==='imap'?'用当前连接的邮箱发给自己，不用再填授权码。':'用这台电脑上的旧版 Outlook 发给自己：不用授权码，需要电脑和 Outlook 都开着。';
+const smTip=()=>D.mail_kind==='imap'?'用当前连接的邮箱发给自己，不用再填授权码。':olName('用这台电脑上的')+' 发给自己：不用授权码，需要电脑和 Outlook 都开着。';
 /* 总结生成后怎么给我：none 只在报告页看 / draft 放草稿 / mail 发给自己。三选一，每日和每周都按这个来 */
 let smGive='none';
 function smDraw(){const pick=(a,v)=>document.querySelectorAll(`#v-settings [data-${a}]`).forEach(x=>{const on=x.dataset[a]===v;x.classList.toggle('on',on);x.setAttribute('aria-checked',on)});

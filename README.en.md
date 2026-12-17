@@ -51,7 +51,7 @@ Your browser opens <http://127.0.0.1:8765>. Follow the steps to connect a mailbo
 | Mailbox | Support |
 |---|---|
 | Gmail, iCloud, QQ, NetEase, Tencent / Alibaba business mail and other IMAP mailboxes | macOS and Windows. Turn on IMAP and use an app password, not your login password |
-| Outlook.com, Microsoft 365, Exchange | Only on a Mac through classic Outlook for now |
+| Outlook.com, Microsoft 365, Exchange | Reads the Outlook already signed in on your computer, no app password needed. Windows: Outlook (classic). Mac: legacy Outlook |
 
 ## More
 
