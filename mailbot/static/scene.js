@@ -13,7 +13,7 @@ const SC_W={todo:'要我处理',forward:'要转给别人',meeting:'会议',appro
 function sceneDraw(){const el=$('#scBox');if(!el)return;const s=SC.scene;
   const as=t=>`<select class="sel" aria-label="算哪一种" onchange="SCN.tags[${t}].as=this.value"><option value="">按内容判断</option>${Object.entries(SC.base).map(([k,v])=>`<option value="${k}" ${SCN.tags[t].as===k?'selected':''}>算「${esc(SCN.labels[k]||v)}」</option>`).join('')}</select>`;
   const cur=SC.packs.find(p=>p.id===s.id),own=cur&&cur.mine;
-  el.innerHTML=`<div class="scp">${SC.packs.map(p=>`<button type="button" class="${p.id===s.id?'on':''}" aria-pressed="${p.id===s.id}" onclick="sceneUse(${jsArg(p.id)})"><b>${esc(p.name)}</b><span>${esc(p.for||(p.mine?'自己建的':''))}</span></button>`).join('')}
+  el.innerHTML=`${SC.tip&&!SCF?`<div class="note sctip">${ic('spark')}<span>AI 已经开好了：点「AI 帮我识别」，让它读你的邮件，优化现在的分类和回复模板。</span><a class="lnk" onclick="sceneTipOff()">不用了</a></div>`:''}<div class="scp">${SC.packs.map(p=>`<button type="button" class="${p.id===s.id?'on':''}" aria-pressed="${p.id===s.id}" onclick="sceneUse(${jsArg(p.id)})"><b>${esc(p.name)}</b><span>${esc(p.for||(p.mine?'自己建的':''))}</span></button>`).join('')}
     <button type="button" class="new" onclick="sceneAi()" ${SC.ai?'':`disabled title="${SC.ai===false?'要先在「大模型」里打开 AI 模式':'重启 MindDesk 后可用'}"`}><b>${ic('spark')}AI 帮我识别</b><span>读最近的邮件，推荐场景和分类</span></button>
     <button type="button" class="new" ${SC.ai===undefined?'disabled title="重启 MindDesk 后可用"':''} onclick="SCF={name:'',for:'',copy:false};sceneDraw();$('#scNew').focus()"><b>${ic('plus')}新建场景</b><span>自己起名、自己定分类</span></button></div>
    ${sceneForm()}
@@ -47,7 +47,10 @@ function sceneNew(){if(!SCF.name.trim()){toast('先给场景起个名字');$('#s
 function sceneMerge(){const tags=JSON.parse(JSON.stringify(SCN.tags));
   scPick().forEach(t=>{const o=tags.find(x=>x.name.trim()===t.name);if(o)o.words=[...new Set([...scWords(o.words),...t.words])];else tags.push(t)});
   return sceneDo('/api/scene/edit',Object.assign({},SCN,{tags,add_templates:SCF.templates||[]}),'已加进现在的分类')}
-async function sceneAi(){const mine=SCF={busy:true};sceneDraw();const r=await post('/api/scene/suggest',{});if(SCF!==mine)return;   // 等的时候取消了、又开了别的
+/* 场景是手动选的、后来开了 AI：首页和这里各提示一次，让 AI 识别过或点了「不用了」就都不再出现 */
+async function sceneTipOff(){const r=await post('/api/scene/tip',{});if(!r.ok)return toast(r.error,5000);D.scene_ai_tip=false;if(SC)SC.tip=false;if(view==='home')render();if($('#scBox')&&SC)sceneDraw()}
+function sceneAiGo(){goSet('场景与分类');let n=0;const f=()=>{if(SC&&$('#scBox')&&SC.ai)sceneAi();else if(n++<40)setTimeout(f,150)};setTimeout(f,300)}
+async function sceneAi(){D.scene_ai_tip=false;if(SC)SC.tip=false;const mine=SCF={busy:true};sceneDraw();const r=await post('/api/scene/suggest',{});if(SCF!==mine)return;   // 等的时候取消了、又开了别的
   if(!r.ok){SCF=null;sceneDraw();return toast(r.error||'没有成功，请再试一次',6000)}
   const x=r.result;x.tags.forEach(t=>t.on=true);SCF=x;sceneDraw();if(view!=='settings')toastGo('AI 推荐好了适合你的场景和分类',()=>goSet('场景与分类'))}
 /* 新建、换、删、导入场景都走这里 */

@@ -8,7 +8,7 @@ let D=null,CFG=null,MAILS=null,view='home',q='',mailFilter='all',mailStat='unhan
 try{mailDays=+localStorage.getItem('mailDays')||30;mailMerge=localStorage.getItem('mailMerge')!=='0'}catch(e){}
 try{view=localStorage.getItem('view')||'home';if(view==='work')view='home';if(view==='done'){view='todos';TF='done'}}catch(e){}
 /* 网址带上当前页（#todos、#agenda…）：刷新还在这一页，也能收藏或直接打开某一页 */
-const TOPV=['home','todos','agenda','mail','contacts','kb','summary','about','settings'];
+const TOPV=['home','todos','agenda','mail','contacts','kb','summary','rules','about','settings'];
 const IS_MAC=/Mac|iPhone|iPad/.test(navigator.platform||navigator.userAgent),KEY=IS_MAC?'⌘':'Ctrl';
 /* 看板插件（plugins/ 文件夹，见 mailbot/plugins.py）登记在 PLUG[类型]；没装就是空的 */
 if(typeof PLUG==='undefined')window.PLUG={};
@@ -30,9 +30,10 @@ const VIEWS=[
  {id:'todos:all',name:'待办',icon:'list',hot:true},
  {id:'agenda',name:'日程',icon:'cal'},
  {id:'mail',name:'邮件',icon:'inbox'},
+ {id:'notices',name:'消息',icon:'bell'},
  {sep:1},
  {id:'contacts',name:'联系人',icon:'users'},
- {id:'kb',name:'资料',icon:'folder'},{id:'summary',name:'报告',icon:'text'},{boards:1},
+ {id:'kb',name:'资料',icon:'folder'},{id:'summary',name:'报告',icon:'text'},{id:'rules',name:'自动化',icon:'zap'},{boards:1},
  {sep:1},
  {id:'about',name:'关于',icon:'info'},
  {id:'settings',name:'设置',icon:'gear'},
@@ -321,11 +322,15 @@ function homeList(alertHtml,MAX=20){const k=homeTab();
   return `<div class="panel"><div class="ph">${ic(conf[1])}<h2>${conf[0]}</h2><span class="n">${arr.length} 项</span><span class="sp"></span>${rvBtn()}<a class="lnk" onclick="openTodos('${k}')">在待办页查看 ›</a></div>
     <div class="pb">${body}${k!=='alert'&&arr.length>MAX?`<button class="btn sm" onclick="openTodos('${k}')">查看全部 ${arr.length} 项</button>`:''}</div></div>`}
 function typeAll(k){return [...D.alerts.filter(t=>t.kind===k),...({todo:D.mine,forward:D.forwards,approve:D.approves}[k]||[])]}
-function counts(){return {'todos:all':D.stats.active,'todos:alert':D.alerts.length,'todos:forward':typeAll('forward').length,'todos:approve':typeAll('approve').length,'todos:suspected':D.suspected.length,waits:D.waits_open||0,alerts:D.alerts.length,forwards:typeAll('forward').length,mine:typeAll('todo').length,approves:typeAll('approve').length,suspected:D.suspected.length,done:0}}
+function counts(){return {notices:D.notices||0,'todos:all':D.stats.active,'todos:alert':D.alerts.length,'todos:forward':typeAll('forward').length,'todos:approve':typeAll('approve').length,'todos:suspected':D.suspected.length,waits:D.waits_open||0,alerts:D.alerts.length,forwards:typeAll('forward').length,mine:typeAll('todo').length,approves:typeAll('approve').length,suspected:D.suspected.length,done:0}}
+/* 有新版本：左侧「设置」和设置页里的「版本更新」都点上小红点，更新后自动消失 */
+function updDot(){const b=$('#updBox'),i=b?[...document.querySelectorAll('#v-settings>.panel')].indexOf(b.closest('.panel')):-1;
+  document.querySelectorAll('.setnav button').forEach((x,k)=>x.classList.toggle('upd',k===i&&!!(D&&D.update)))}
 function renderNav(){
   const c=D?counts():{};
   $('#nav').innerHTML=VIEWS.flatMap(v=>v.boards?boardList().map(b=>({id:boardView(b),name:esc(b.name),icon:(plugOf(b)||{}).icon||'chart'})):[v]).map(v=>v.sep?`<div class="navsep"></div>`:v.grp?`<div class="grp">${v.grp}</div>`:
-    `<a class="${(view===v.id||(v.id==='todos:all'&&view==='todos')||(v.id==='mail'&&view==='work'))?'on':''}" data-tip="${v.name}${c[v.id]?' '+c[v.id]:''}" onclick="${v.id.startsWith('todos:')?`navTodos('${v.id.slice(6)}')`:`NAV=[];go('${v.id}',true,true)`}">${ic(v.icon)}${v.name}${c[v.id]?`<em class="${v.hot&&D.stats.overdue?'hot':''}">${c[v.id]}</em>`:''}</a>`).join('');
+    `<a class="${(view===v.id||(v.id==='todos:all'&&view==='todos')||(v.id==='mail'&&view==='work'))?'on':''}" data-tip="${v.name}${c[v.id]?' '+c[v.id]:''}${v.id==='settings'&&D&&D.update?' · 有新版本':''}" data-nav="${v.id}" onclick="${v.id==='notices'?'ntOpen()':v.id.startsWith('todos:')?`navTodos('${v.id.slice(6)}')`:`NAV=[];go('${v.id}',true,true)`}">${ic(v.icon)}${v.name}${c[v.id]?`<em class="${(v.hot&&D.stats.overdue)||v.id==='notices'?'hot':''}">${c[v.id]}</em>`:''}${v.id==='settings'&&D&&D.update?`<i class="updot" role="img" aria-label="有新版本 ${esc(D.update)}"></i>`:''}</a>`).join('');
+  updDot();
   const nb=$('#btnNew');if(nb)nb.classList.toggle('on',view==='compose');
 }
 /* 侧栏和首页指标卡共用：打开待办页并选中某个筛选 */
@@ -570,16 +575,17 @@ async function hlReset(){if(!await uiConfirm('工作台恢复默认排法？\n�
 /* ---------- 新手引导：几步没做完时显示在最上面，做完自动消失，也可以直接关掉 ---------- */
 let GD_OFF=false;
 function guideOff(){if(GD_OFF)return;GD_OFF=true;post('/api/home',{key:'guide',on:false}).then(r=>{if(!r.ok)GD_OFF=false;else{D.home.guide=false;if(view==='home')render()}})}
-function goSet(t,focus){go('settings');let n=0;const f=()=>{const p=[...document.querySelectorAll('#v-settings>.panel')].find(x=>x.querySelector('h2').textContent===t);if(p){setNavOn([...document.querySelectorAll('#v-settings>.panel')].indexOf(p));setNav.lock=true;p.scrollIntoView({block:'start'});if(focus&&$(focus))$(focus).focus({preventScroll:true})}else if(n++<40)setTimeout(f,100)};setTimeout(f,60)}
+function goSet(t,focus){go('settings');let n=0;const f=()=>{const p=[...document.querySelectorAll('#v-settings>.panel')].find(x=>[t,trText(t)].includes(x.querySelector('h2').textContent));if(p){setNavOn([...document.querySelectorAll('#v-settings>.panel')].indexOf(p));setNav.lock=true;p.scrollIntoView({block:'start'});if(focus&&$(focus))$(focus).focus({preventScroll:true})}else if(n++<40)setTimeout(f,100)};setTimeout(f,60)}
 function guideCard(){const sc=D.scan||{};if((D.home||{}).guide===false||GD_OFF||D.setup_needed||D.my_role===undefined)return '';
   const st=[[!!D.last_scan,'读取邮件',sc.running?sc.msg||'正在读取……':sc.last_error?'没有读成功，再试一次。原因在左下角':'从最近的邮件里找出要办的事','开始读取',"$('#btnScan').click()",sc.running],
     [!!D.my_role,'填写岗位','AI 按你的岗位判断轻重、给建议','去填写',"goSet('基本','#s_role')"],
     [!!D.ai_enabled,'开启 AI','写邮件、做总结、给建议都靠它','去设置',"goSet('大模型')"],
+    [!!D.scene_name,'选工作场景',D.ai_enabled?'选最像你工作的一种，或者让 AI 读你的邮件推荐分类':'选最像你工作的一种，自动配好分类和回复模板','去选择',"goSet('场景与分类')",false,D.scene_name&&`已选「${D.scene_name}」`],
     [boardList().length>0,'添加你的数据','成绩、进度、业绩都行，没有可以跳过','添加','boardEdit()']];
   const left=st.filter(x=>!x[0]).length;if(!left){setTimeout(guideOff,0);return ''}
   const cur=st.findIndex(x=>!x[0]);
   return `<div class="panel gdcard"><div class="ph"><h2>开始使用</h2><span class="n">还剩 ${left} 步，做完这里会自动消失</span><span class="sp"></span><a class="lnk" onclick="guideOff()">不再显示</a></div>
-    <ol class="gds">${st.map(([ok,t,d,b,fn,busy],i)=>`<li class="${ok?'ok':i===cur?'cur':''}"><span class="gdn">${ok?ic('check'):i+1}</span><div><b>${t}</b><p>${ok?'已完成':esc(d)}</p>${ok?'':`<button class="btn sm ${i===cur?'pri':''}" ${busy?'disabled':''} onclick="${fn}">${b}</button>`}</div></li>`).join('')}</ol></div>`}
+    <ol class="gds" style="--n:${st.length}">${st.map(([ok,t,d,b,fn,busy,okText],i)=>`<li class="${ok?'ok':i===cur?'cur':''}"><span class="gdn">${ok?ic('check'):i+1}</span><div><b>${t}</b><p>${ok?esc(okText||'已完成'):esc(d)}</p>${ok?'':`<button class="btn sm ${i===cur?'pri':''}" ${busy?'disabled':''} onclick="${fn}">${b}</button>`}</div></li>`).join('')}</ol></div>`}
 
 /* ---------- 列表页 ---------- */
 /* ---------- 已完成待办：在「全部待办」页的最后一个筛选里；全部显示，按完成日期分组，数量多时分批显示 ---------- */
@@ -704,7 +710,7 @@ function setNav(){const vs=$('#v-settings'),ps=[...vs.querySelectorAll(':scope>.
   const nav=document.createElement('nav');nav.className='setnav';nav.setAttribute('aria-label','设置分区');
   ps.forEach((p,i)=>{const b=document.createElement('button');b.type='button';b.textContent=p.querySelector('h2').textContent;
     b.onclick=()=>{setNavOn(i);setNav.lock=true;p.scrollIntoView({block:'start'})};nav.appendChild(b)});
-  vs.prepend(nav);setNavOn(0)}
+  vs.prepend(nav);setNavOn(0);updDot()}
 function setNavOn(i){document.querySelectorAll('.setnav button').forEach((b,k)=>{b.classList.toggle('on',k===i);if(k===i)b.setAttribute('aria-current','true');else b.removeAttribute('aria-current')})}
 /* 点了哪一块就一直标着它，直到本人自己滚动（靠近页底的几块滚不到顶，按位置算会标错） */
 ['wheel','touchmove','keydown','pointerdown'].forEach(e=>window.addEventListener(e,()=>{setNav.lock=false},{passive:true,capture:true}));
@@ -735,10 +741,12 @@ function aboutView(){
     </section>
     <section class="abr">
       <div class="abk">开发者</div>
-      <h2>杭传龙</h2>
-      <p>专注 AI 协作与业务效率领域的产品设计与开发，作品包括识野 AI 团队空间、业务罗盘与 MindDesk。</p>
+      <h2>杰瑞米</h2>
+      <p>探索 AI 时代的组织形态与工作方式。让智能深入真实业务，连接信息、流程与人，驱动个人效能跃升与组织智能化转型。</p>
       <a class="absite" href="https://jeremyhang.online" target="_blank" rel="noopener"><span>个人网站</span><b>jeremyhang.online${ic('open')}</b></a>
-      <div class="abqrs">${qr('qr-gzh','微信公众号','识野 Insight')}${qr('qr-wechat','个人微信','Jeremy')}</div>
+      <div class="abfb"><div class="abk">交流与反馈</div>
+        <p>使用中遇到问题、有改进建议，或者想交流项目与合作，欢迎加我微信${D.repo?`，也可以在 <a href="https://github.com/${esc(D.repo)}/issues" target="_blank" rel="noopener">GitHub</a> 上提问题`:''}。关注公众号可以看到产品更新和使用技巧。</p>
+        <div class="abqrs">${qr('qr-gzh','公众号 · 产品更新','识野 Insight')}${qr('qr-wechat','个人微信 · 问题反馈','Jeremy')}</div></div>
     </section></div>`}
 const PRESETS={deepseek:['DeepSeek','openai','https://api.deepseek.com/v1','deepseek-chat'],qwen:['通义千问','openai','https://dashscope.aliyuncs.com/compatible-mode/v1','qwen-plus'],doubao:['豆包','openai','https://ark.cn-beijing.volces.com/api/v3',''],kimi:['Kimi','openai','https://api.moonshot.cn/v1','moonshot-v1-32k'],claude:['Claude','anthropic','https://api.anthropic.com','']};
 function modelHtml(m){const act=(CFG.ai||{}).active===m.id;
@@ -893,6 +901,7 @@ async function loadSplit(mid,reset){
   if(WB.mid!==mid)return;
   if(!r.ok){FP={error:r.error,msg_id:mid};renderWork();return}
   FP=r.result;FP.msg_id=mid;FP.sid=sid;FP.mode='split';FP.leaderOn=FP.leader_cc_on;FP.splitOpts=FP.split_opts||{};FP.chkOpen=FP.needs_review;FP.infoOpen=false;
+  if((FP.drafts||[]).length&&!reset){FP.done=FP.drafts;FP.doneNotes=[];FP.earlier=true;const fp=FP;post('/api/rules',{op:'find',msg_id:mid}).then(x=>{if(x.ok){fp.rule=x.result||null;if(FP===fp&&view==='work')renderWork()}})}   // 已经拆好的：直接看草稿、发送
   fwdCheckSplit();
   fpInit();
   FI=Math.max(0,FP.items.findIndex(x=>x.on));
@@ -1003,10 +1012,14 @@ async function _createForward(){syncForm();if(FPN.has(FP.sid))return toast('AI �
   if(!r.ok){if(pb)pb.disabled=false;return toast('失败：'+r.error,6000)}
   const res=r.result;load();post('/api/edit/put',{key:'fwd:'+fp.msg_id,data:null});if(FP===fp)clearTimeout(fwdSaveH);
   const by={};res.drafts.forEach(d=>{(by[d.draft_id]=by[d.draft_id]||{id:d.draft_id,provs:[],to:d.to,files:d.files}).provs.push(d.group)});
-  fp.done=Object.values(by);fp.doneNotes=[...res.warnings,...res.skipped];FPS.delete(fp.msg_id);if(FP===fp)renderWork();else toast(`已生成 ${fp.done.length} 封草稿，在草稿箱里`,4000);wbRefreshList();}
+  fp.done=Object.values(by);fp.doneNotes=[...res.warnings,...res.skipped];post('/api/rules',{op:'find',msg_id:fp.msg_id}).then(x=>{if(x.ok){fp.rule=x.result||null;if(FP===fp&&view==='work')renderWork()}});FPS.delete(fp.msg_id);if(FP===fp)renderWork();else toast(`已生成 ${fp.done.length} 封草稿，在草稿箱里`,4000);wbRefreshList();}
 function renderForwardDone(){renderWork()}
+async function ruleFromFwd(b){const fp=FP;b.disabled=true;const r=await post('/api/rules',{op:'add',action:'split',msg_id:fp.msg_id});if(!r.ok){b.disabled=false;return toast('没设成：'+r.error,5000)}
+  fp.rule=r.result;RU=r.rules;toast('已加到「自动化」：以后这类邮件一到就自动拆好，放进草稿箱等你发',5000);if(FP===fp)renderWork()}
 function fwdDoneHtml(){const list=FP.done;
-  return `<div class="note ok" style="margin:0 0 12px"><b>已生成 ${list.length} 封草稿</b>，都在 Outlook 草稿箱里。现在发送吗？</div>
+  const rk=FP.rule===undefined?'':FP.rule?`<div class="note" style="margin:0 0 12px">${ic('zap')} 这类邮件已经设了自动化：以后一到就自动拆好放进草稿箱。<a class="lnk" onclick="go('rules')">查看</a></div>`
+    :`<div class="note" style="margin:0 0 12px;display:flex;gap:10px;align-items:center;flex-wrap:wrap"><span style="flex:1;min-width:200px">以后同一个人发来的这类邮件，要不要一到就按这次的拆法自动拆好？只放进草稿箱，不会自动发送。</span><button class="btn sm" onclick="ruleFromFwd(this)">${ic('zap')}以后都自动拆好</button></div>`;
+  return `<div class="note ok" style="margin:0 0 12px"><b>${FP.earlier?'已经拆好':'已生成'} ${list.length} 封草稿</b>，都在${D.mail_kind==='outlook'?' Outlook ':''}草稿箱里。${list.every(x=>x.sent)?'都已发送。':'检查后可以在这里发送。'}${FP.earlier?` <a class="lnk" onclick="FP.done=null;FP.earlier=false;renderWork()">重新拆分</a>`:''}</div>${rk}
     ${FP.doneNotes.length?`<div class="note" style="margin-top:0">${FP.doneNotes.map(esc).join('<br>')}</div>`:''}
     ${list.map(x=>`<div class="item" style="align-items:center"><div class="body"><div class="tt">${esc(x.provs.join('、'))}</div>
       <div class="meta">收件人：${x.to.map(e=>esc((nameOf(e)?nameOf(e)+' ':'')+e)).join('、')}</div>
@@ -1548,7 +1561,8 @@ function wbActHtml(){
     <div class="wf">${split?fwdFootHtml():cpFootHtml()}</div>`}
 function wbCur(){return wbItems().find(x=>x.mid===WB.mid)}
 function wbNav(){const l=wbItems(),i=l.findIndex(x=>x.mid===WB.mid),cur=l[i];
-  return `<div class="wnav">${cur&&cur.todo?`<button class="btn sm" onclick="wbDone()" title="标记这条待办已完成，跳到下一封">${ic('check')}完成</button>`:''}
+  const ct=cur&&cur.todo&&findTodoAny(cur.todo);
+  return `<div class="wnav">${ct?starBtn(ct):''}${cur&&cur.todo?`<button class="btn sm" onclick="wbDone()" title="标记这条待办已完成，跳到下一封">${ic('check')}完成</button>`:`<button class="btn sm" onclick="mkTodo(${jsArg(CP.id)})" title="这封要你处理：加到待办，以后同一个人的同类邮件也会算待办">${ic('plus')}加入待办</button>`}
     <button class="ibtn" title="在 Outlook 打开" onclick="openMsg(${jsArg(CP.id)})">${ic('open')}</button>
     <button class="ibtn" title="上一封（⌥↑）" ${i>0?'':'disabled'} onclick="wbStep(-1)">${ic('up')}</button>
     <button class="ibtn" title="下一封（⌥↓）" ${i>=0&&i<l.length-1?'':'disabled'} onclick="wbStep(1)">${ic('down')}</button></div>`}
@@ -1580,6 +1594,14 @@ const CATS=[['todo','需要我处理'],['forward','需要转发'],['meeting','�
 async function markAllHandled(ids){ids=ids.split(',').filter(Boolean);
   if(!await uiConfirm(`把这 ${ids.length} 封邮件标为不需要回复？它们会移到「已处理」，对应的待办会一起完成。完成后 8 秒内可以撤销。`))return;
   const r=await post('/api/msg/mark_handled',{ids});if(!r.ok)return toast('失败：'+r.error);toastUndo(`已标为不需要回复：${r.n} 封`,r.undo,8000);await loadMails();load()}
+/* 没识别成待办的邮件，手动加进待办；可以撤销（同时忘掉刚学到的规律） */
+async function mkTodo(id){const r=await post('/api/msg/category',{msg_id:id,category:'todo'});if(!r.ok)return toast('没加上：'+r.error,5000);
+  const {old,opened,learned}=r.result,td=()=>findTodoAny(opened);await loadMails();await load();const t=td();
+  const msg=`已加入待办${t&&t.deadline?'，截止 '+fmtTime(t.deadline):''}${learned?'。以后这个人的同类邮件也会算待办':''}`,el=$('#toast');
+  el.innerHTML=`<span>${esc(msg)}</span><button class="tu">撤销</button>`;el.classList.add('show','act');clearTimeout(el._h);
+  el.querySelector('.tu').onclick=async()=>{clearTimeout(el._h);el.classList.remove('show','act');
+    const u=await post('/api/msg/category',{msg_id:id,category:old||'fyi',learn:false,unlearn:true});toast(u.ok?'已撤销':'没撤销成功：'+(u.error||''),4000);await loadMails();load()};
+  el._h=setTimeout(()=>el.classList.remove('show','act'),8000)}
 async function setCat(id,cat){const r=await post('/api/msg/category',{msg_id:id,category:cat});if(!r.ok)return toast('失败：'+r.error,5000);
   toast(`已改为「${(CATS.find(c=>c[0]===cat)||[])[1]}」，以后这个发件人的同类邮件会照这样分`,4500);await loadMails();load()}
 /* ---------- 待办：所有要我处理的事，一个页面，顶部筛选 ---------- */
@@ -1603,7 +1625,9 @@ function tdDueText(t){if(!t.deadline)return '';if(isSnz(t)&&!t.moved)return '';c
   if(t.deadline<nowIso())return k===0?'今天已过点':`逾期 ${-k} 天`;
   const hm=(d.getHours()===18||d.getHours()===0)&&d.getMinutes()===0?'':` ${pad(d.getHours())}:${pad(d.getMinutes())}`;
   return (k===0?'今天':k===1?'明天':k===2?'后天':k<=7?`周${WD[d.getDay()]} ${d.getMonth()+1}/${d.getDate()}`:`${d.getMonth()+1}/${d.getDate()}`)+hm}
-function tdGroups(arr){const g=TD.group;
+function tdGroups(arr){const st=arr.filter(t=>t.star&&t.status!=='done');if(!st.length||TD.type==='star'||st.length===arr.length)return tdGroups0(arr);   // 标了重点的单独放最上面一组
+  return [{k:'star',label:'重点',items:[...st].sort((a,b)=>String(a.deadline||'9').localeCompare(String(b.deadline||'9')))},...tdGroups0(arr.filter(t=>!st.includes(t)))]}
+function tdGroups0(arr){const g=TD.group;
   if(g==='none')return [{k:'all',label:'',items:[...arr].sort((a,b)=>String(b.last_time).localeCompare(String(a.last_time)))}];
   if(g==='team'){const m=new Map();arr.forEach(t=>{const ts=(t.tags||[]).filter(x=>(D.groups||[]).includes(x));const tt=ts.length?ts:(t.teams||[]);const k=tt.length>2?'多个团队':tt[0]||'';if(!m.has(k))m.set(k,[]);m.get(k).push(t)});
     const ks=[...m.keys()].sort((a,b)=>(a?0:1)-(b?0:1)||(a==='多个团队'?1:0)-(b==='多个团队'?1:0)||(D.groups||[]).indexOf(a)-(D.groups||[]).indexOf(b));
@@ -1613,15 +1637,15 @@ function tdGroups(arr){const g=TD.group;
   const n=new Date(),tm=new Date(n.getTime()+86400000);
   const B=[['over','已逾期',true,''],['today','今天',true,md(n)],['tomorrow','明天',false,md(tm)],['week',`${warnDays()} 天内`,false,''],['later','更晚',false,''],['none','没有截止时间',false,'']];
   return B.map(([k,l,red,sub])=>({k,label:l,sub,red,items:arr.filter(t=>tdDueBucket(t)===k).sort((a,b)=>String(a.deadline||'').localeCompare(String(b.deadline||''))||String(b.last_time).localeCompare(String(a.last_time)))})).filter(x=>x.items.length)}
-const TD_TYPES=[['all','全部'],['todo','需要我处理'],['forward','需要转发'],['approve','审批提醒']];
+const TD_TYPES=[['all','全部'],['star','重点'],['todo','需要我处理'],['forward','需要转发'],['approve','审批提醒']];
 function tdSync(){const m={todo:'todo',mine:'todo',forward:'forward',approve:'approve'};if(TF==='done'||TF==='waits'){TD.status=TF;TF='all'}
   else if(TF==='suspected'){TD.susp=true;TF='all'}else if(m[TF]){TD.type=m[TF];TF='all'}else if(TF!=='all'){TF='all'}
   if(TSEL){TD.sel=TSEL;TSEL=null;const p=tdPools();if(p.snoozed.some(t=>t.id===TD.sel))TD.status='snoozed';else if(p.open.some(t=>t.id===TD.sel))TD.status='open'}}
 function todosView(){tdSync();const P=tdPools();
   if(TD.status==='done'&&!DONE){loadDone().then(()=>{if(view==='todos')render()})}
   const FU=TD.status==='waits',base=(P[TD.status]||[]).filter(match);
-  const tc=k=>k==='all'?base.length:base.filter(t=>t.kind===k).length;
-  const arr=TD.type==='all'?base:base.filter(t=>t.kind===TD.type);
+  const tk=(t,k)=>k==='star'?t.star:t.kind===k,tc=k=>k==='all'?base.length:base.filter(t=>tk(t,k)).length;
+  const arr=TD.type==='all'?base:base.filter(t=>tk(t,TD.type));
   if(TD.sel&&![...P.open,...P.snoozed,...P.done,...D.suspected].some(t=>t.id===TD.sel))TD.sel=null;
   if(!TD.sel&&arr.length&&TD.status!=='done'&&!FU)TD.sel=(tdGroups(arr)[0]||{items:[arr[0]]}).items[0].id;
   const gname=(TD_GROUPS.find(g=>g[0]===TD.group)||TD_GROUPS[0])[1];
@@ -1630,7 +1654,7 @@ function todosView(){tdSync();const P=tdPools();
     <button class="btn sm" onclick="TD.susp=!TD.susp;render()">${TD.susp?'收起':'逐个看'}</button><button class="btn sm pri" onclick="confirmAll()">都标为完成</button></div>
     ${TD.susp?`<div class="panel" style="margin-bottom:10px">${sus.map(t=>`<div class="tr"><div class="bd"><div class="l1"><span class="tt">${esc(t.title)}</span></div><div class="l2">${esc(t.suspect_reason||'')}</div></div><div class="ra" style="opacity:1"><button class="btn sm pri" onclick="setS(this,${jsArg(t.id)},'done')">确认完成</button><button class="btn sm" onclick="setS(this,${jsArg(t.id)},'open')">还没完成</button></div></div>`).join('')}</div>`:''}`:'';
   const seg=[['open','进行中',P.open.length],['waits',LABEL.waits,(D.waits_open||0)+sus.length],['snoozed','已推迟',P.snoozed.length],['done','已完成',D.done_total||0]].map(([k,l,n])=>`<span class="${TD.status===k?'on':''}" onclick="TD.status='${k}';TD.sel=null;render()">${l}<em>${n}</em></span>`).join('');
-  const types=TD_TYPES.filter(([k])=>k==='all'||tc(k)||TD.type===k).map(([k,l])=>`<span class="tchip ${TD.type===k?'on':''}" onclick="TD.type='${k}';render()">${l}<em>${tc(k)}</em></span>`).join('');
+  const types=TD_TYPES.filter(([k])=>k==='all'||tc(k)||TD.type===k).map(([k,l])=>`<span class="tchip ${TD.type===k?'on':''}" onclick="TD.type='${k}';render()">${k==='star'?ic('star'):''}${l}<em>${tc(k)}</em></span>`).join('');
   let body='';
   if(FU)body=waitsBody();
   else if(TD.status==='done')body=`<div style="padding:4px 16px 12px">${doneBody()}</div>`;
@@ -1651,6 +1675,11 @@ function tdSrc(t){if(t.manual)return `手动添加 · ${fmtTime(t.created)} 记`
 function tdTeams(t){const ts=[...new Set([...(t.tags||[]),...((t.tags||[]).some(x=>(D.groups||[]).includes(x))?[]:(t.teams||[]))])];return ts.slice(0,2).map(x=>`<span class="tg pv2">${esc(x)}</span>`).join('')+(ts.length>2?`<span class="tg" title="${esc(ts.slice(2).join('、'))}">+${ts.length-2}</span>`:'')}   // 行里最多显示 2 个团队，其余收成 +N
 function tdKindTag(t){const w=t.kind==='forward'?'转发':t.kind==='approve'?'审批':'';if(!w||(w==='转发'?/^转[发达]/:/^待?审批/).test(t.title||''))return '';   // 标题已经以「转发」开头就不重复标
   return `<span class="kt ${t.kind==='forward'?'f':'a'}">${w}</span>`}
+/* 星标重点：点一下标上、再点取消。标了的排在最前，首页「今日工作建议」也先排它 */
+function starBtn(t){return `<button class="ibtn star ${t.star?'on':''}" title="${t.star?'取消重点':'标为重点'}" aria-pressed="${!!t.star}" onclick="event.stopPropagation();tdStar(${jsArg(t.id)},${!t.star})">${ic('star')}</button>`}
+async function tdStar(id,on){const t=findTodoAny(id);if(t)t.star=on;render();
+  const r=await post('/api/todo/manual/update',{id,fields:{star:on}});if(!r.ok){if(t)t.star=!on;render();return toast('没改成：'+(r.error||''),5000)}
+  toast(on?'已标为重点，排到最前面':'已取消重点');load()}
 function tdRow(t){const done=t.status==='done';const due=tdDueText(t);const b=tdDueBucket(t);
   const check=SEL.on&&!done?`<label class="selbox"><input type="checkbox" ${SEL.ids.has(t.id)?'checked':''} onclick="event.stopPropagation()" onchange="selToggle(${jsArg(t.id)},this.checked)"></label>`
     :`<button class="chk ${done?'done':''}" title="${done?'恢复为待办':'标记完成'}" onclick="event.stopPropagation();setS(this,${jsArg(t.id)},'${done?'open':'done'}')">${ic('check')}</button>`;
@@ -1664,7 +1693,7 @@ function tdRow(t){const done=t.status==='done';const due=tdDueText(t);const b=td
     <div class="l1">${tdKindTag(t)}${(t.msgs||[]).length?`<span class="tt lk" title="打开这封邮件" onclick="tdOpenMail(event,this)">${esc(t.title)}</span>`:`<span class="tt">${esc(t.title)}</span>`}${dp?'<span class="tg a">可能重复</span>':''}${isSnz(t)?`<span class="tg">${ic('alarm')}推迟到 ${fmtTime(t.snooze_until)}</span>`:''}${done&&due?dueChip:''}</div>
     <div class="l2">${tdSrc(t)}${tdTeams(t)}</div>
     ${hint&&!done?`<div class="ai">${ic('spark')}<span>${hint}</span></div>`:''}
-  </div>${done?'':`<div class="ra"><span class="rd">${dueChip}</span></div><div class="rh"><span class="rb">${pri}</span><span class="rs">${t.status==='open'?`<button class="btn sm ghost" title="推迟" onclick="event.stopPropagation();snoozeMenu(this,${jsArg(t.id)})">${ic('alarm')}</button>`:''}</span></div>`}</div>`}
+  </div>${done?'':`<div class="ra">${starBtn(t)}<span class="rd">${dueChip}</span></div><div class="rh"><span class="rb">${pri}</span><span class="rs">${t.status==='open'?`<button class="btn sm ghost" title="推迟" onclick="event.stopPropagation();snoozeMenu(this,${jsArg(t.id)})">${ic('alarm')}</button>`:''}</span></div>`}</div>`}
 /* 点标题直接去邮件页处理这一封（要转发的打开拆分分发）；点这一行的其它地方是在右边看详情。多选时不跳 */
 function tdOpenMail(e,el){if(SEL.on)return;e.stopPropagation();const t=findTodoAny(el.closest('.tr').dataset.id);if(t)openWork(t.forward_msg||t.msg_id,t.kind==='forward'?'split':'reply')}
 function tdPick(id){if(SEL.on)return;TD.sel=id;document.querySelectorAll('.tdl .tr').forEach(r=>r.classList.toggle('on',r.dataset.id===id));tdDrawDetail()}
@@ -2602,8 +2631,8 @@ function header(){
   // 首页：问候语后面跟日期（同一行，灰色小字）；其它页只显示页面名称。标题下面不再放概况句
   const dateTxt=`${n.getMonth()+1}月${n.getDate()}日 周${WD[n.getDay()]}`;
   if(view==='home')$('#hello').innerHTML=`${esc(g+(name?'，'+name:''))}<span class="hdate">${dateTxt}</span>`;
-  else $('#hello').innerHTML=esc(view==='todos'?(TF==='soon'?soonLabel():(LABEL[TF]||LABEL.all)):(TITLES[view]||{mail:'邮件',work:'邮件',agenda:'日程',settings:'设置',summary:'报告',kb:'资料',contacts:'联系人',about:'关于'}[view]||(boardOf(view)||{}).name||''))+webOpenBtn();
-  const TOP=['home','todos','agenda','mail','work','contacts','kb','summary','about','settings'];const bb=$('#backbtn');if(bb)bb.style.display=NAV.length&&!TOP.includes(view)&&!isBoard(view)?'grid':'none';
+  else $('#hello').innerHTML=esc(view==='todos'?(TF==='soon'?soonLabel():(LABEL[TF]||LABEL.all)):(TITLES[view]||{mail:'邮件',work:'邮件',agenda:'日程',settings:'设置',summary:'报告',kb:'资料',contacts:'联系人',about:'关于',rules:'自动化'}[view]||(boardOf(view)||{}).name||''))+webOpenBtn();
+  const TOP=['home','todos','agenda','mail','work','contacts','kb','summary','rules','about','settings'];const bb=$('#backbtn');if(bb)bb.style.display=NAV.length&&!TOP.includes(view)&&!isBoard(view)?'grid':'none';
   $('#subhello').textContent='';
 }
 function renderScan(){
@@ -2628,6 +2657,7 @@ function _render(){
   if(view==='home'){$('#v-home').classList.add('on');if(!(HL&&HL.drag))homeDraw()}
   else if(view==='mail'){if(MBOX!=='inbox')return showBox();if(enterMail())return;$('#v-mail').innerHTML=`<div class="wbwait"><div class="spinner"></div>正在读取邮件……</div>`;$('#v-mail').classList.add('on');if(!MAILS)loadMails().then(()=>{if(view==='mail')render()})}
   else if(view==='settings'){$('#v-settings').classList.add('on')}
+  else if(view==='rules'){$('#v-rules').classList.add('on');rulesDraw()}
   else if(view==='about'){const va=$('#v-about');if(!va.innerHTML)va.innerHTML=aboutView();$('#v-about').classList.add('on')}
   else if(view==='contacts'){$('#v-contacts').classList.add('on');if(!$('#v-contacts').dataset.loaded)contactsView()}
   else if(view==='summary'){$('#v-summary').classList.add('on');if(!$('#v-summary').dataset.loaded)reportView()}
@@ -3342,7 +3372,7 @@ async function memSettings(r){if(!$('#memBox'))return;MEM=r||await getJ('/api/me
      <select class="sel" id="mem_k" aria-label="类型">${Object.entries(m.kinds).map(([k,v])=>`<option value="${k}">${v}</option>`).join('')}</select><button class="btn pri" onclick="memAdd()">记住</button></div>
    <div class="memlist">${m.items.map(x=>`<div class="memi ${x.on?'':'off'}"><span class="memk">${esc(m.kinds[x.kind])}</span><div class="memt"><span>${esc(x.text)}</span><small>${x.source==='user'?'你写的':'自动学到'}${x.uses?`，用过 ${x.uses} 次`:''}${x.on?'':'，已停用'}</small></div>
      <button class="btn sm ghost" onclick="memOp({op:'update',id:'${x.id}',on:${!x.on}})">${x.on?'停用':'启用'}</button><button class="btn sm ghost" onclick="memEdit('${x.id}')">编辑</button><button class="btn sm ghost" onclick="memDel('${x.id}')">删除</button></div>`).join('')||`<div class="empty">还没有记忆。可以在上面写一条，或者对 AI 助理说「记住……」</div>`}</div>
-   ${m.rules.length?`<details class="memrules"><summary>从你的操作里学到的邮件分类（${m.rules.length} 条）</summary>${m.rules.map(x=>`<div class="memi"><span class="memk">${esc({todo:'需要处理',forward:'需要转发',meeting:'会议',fyi:'仅供知悉',low:'低优先级'}[x.category]||x.category)}</span><div class="memt"><span>${esc(x.example)}</span><small>${esc(x.sender)}${x.auto?' · 你几次说不用管':' · 你改过分类'}</small></div><button class="btn sm ghost" onclick="memOp({op:'rule',i:${x.i},example:${jsArg(x.example)}},'已删除')">删除</button></div>`).join('')}</details>`:''}
+   ${m.rules.length?`<div class="tipline" style="margin:10px 0">从你的操作里学到的邮件分类（${m.rules.length} 条）在 <a class="lnk" onclick="go('rules')">自动化</a> 里查看和管理。</div>`:''}
    ${(m.sent_to||[]).length?`<details class="memrules"><summary>这类邮件上次转给了谁（${m.sent_to.length} 条）</summary>${m.sent_to.map(x=>`<div class="memi"><span class="memk">转发</span><div class="memt"><span>${esc(x.example)}</span><small>转给 ${esc(x.to.map(e=>nameOf(e)||e).join('、'))}</small></div><button class="btn sm ghost" onclick="post('/api/flow/forget',{key:${jsArg(x.key)}}).then(r=>memSettings(r.memory))">删除</button></div>`).join('')}</details>`:''}
    <div class="memfoot"><button class="btn sm" ${aiOn&&m.signals&&m.on?'':'disabled'} onclick="memLearn(this)">${ic('spark')}现在整理</button><span class="tipline">${!aiOn?'打开 AI 模式后才能自动学习。':m.signals?`攒了 ${m.signals} 条线索，每天自动整理一次。`:'还没有新的线索。'}${m.learned_at?'上次整理：'+fmtTime(m.learned_at)+'。':''}用到的记忆会随请求发给你选的大模型。</span><span class="sp"></span>${m.items.length||m.signals?'<button class="btn sm ghost" onclick="memClear()">全部清空</button>':''}</div>`}
 async function memOp(b,ok){const r=await post('/api/memory',b);if(!r.ok){toast(r.error,5000);memSettings();return null}if(ok)toast(ok);memSettings(r.memory);return r}
@@ -3359,16 +3389,18 @@ let UPD=null;
 async function updSettings(r){if(!$('#updBox'))return;UPD=r||await getJ('/api/update');const el=$('#updBox'),u=UPD;if(!el)return;if(!u||!u.version){el.innerHTML='<div class="tipline">重启 MindDesk 后可用</div>';return}
   const i=u.info;
   el.innerHTML=`<div class="row"><label>当前版本</label><div class="updv"><b>${esc(u.version)}</b>${i?(i.new?`<span class="updn">有新版本 ${esc(i.latest)}</span>`:'<span class="tipline">已是最新版本</span>'):''}<button class="btn sm" ${u.repo?'':'disabled'} onclick="updCheck(this)">${ic('refresh')}检查更新</button></div></div>
-   ${i&&i.new?`<div class="updbox"><div><b>${esc(i.latest)}</b> <span class="tipline">${esc(i.date)}</span></div><pre>${esc(i.notes||'作者没有写更新说明')}</pre><div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><button class="btn pri sm" onclick="updInstall(this)">更新到 ${esc(i.latest)}</button><a class="lnk" href="${esc(i.url)}" target="_blank" rel="noopener">在网页上查看</a></div></div>`:''}
+   ${i&&i.new?`<div class="updbox"><div><b>${esc(i.latest)}</b> <span class="tipline">${esc(i.date)}</span></div>${(i.items||[]).length?updItems(i):`<pre>${esc((i.notes||'作者没有写更新说明').replace(/\*\*|`|^#+\s*/gm,''))}</pre>`}<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><button class="btn pri sm" onclick="updInstall(this)">更新到 ${esc(i.latest)}</button><a class="lnk" href="${esc(i.url)}" target="_blank" rel="noopener">在网页上查看</a></div></div>`:''}
    ${updLog(u.log||[])}
-   <div class="row"><label>每天自动检查</label><div><label class="sw"><input type="checkbox" ${u.auto?'checked':''} aria-label="每天自动检查更新" onchange="updSave({auto:this.checked})"><i></i></label> <span class="tipline">有新版本时提醒一次，要你点了才会安装</span></div></div>
+   <div class="row"><label>自动检查更新</label><div><label class="sw"><input type="checkbox" ${u.auto?'checked':''} aria-label="自动检查新版本" onchange="updSave({auto:this.checked})"><i></i></label> <span class="tipline">有新版本时，左侧「设置」会亮小红点；要你点了才会安装</span></div></div>
    <div class="row"><label for="upd_repo">更新地址</label><div style="display:flex;gap:8px"><input type="text" id="upd_repo" value="${esc(u.repo?'https://github.com/'+u.repo:'')}" placeholder="https://github.com/用户名/仓库名" style="flex:1;min-width:0"><button class="btn" onclick="updSave({repo:$('#upd_repo').value},'更新地址已保存')">保存</button></div></div>
    <div class="hint">${u.repo?'':'还没有更新地址，填好后才能检查。'}更新只替换程序文件，邮件、待办、记忆和设置不动；旧程序会先备份。只填你信任的地址。</div>`}
 /* 这一版更新了什么：只列要点，以前的版本收起来 */
-function updLog(l){if(!l.length)return '';const ul=v=>`<ul class="updl">${v.items.slice(0,6).map(x=>`<li>${esc(x)}</li>`).join('')}</ul>`;
-  return `<div class="row" style="align-items:start"><label>这一版更新了</label><div style="min-width:0">${ul(l[0])}${l.length>1?`<details class="memrules"><summary>以前的版本</summary>${l.slice(1).map(v=>`<div class="updh"><b>${esc(v.version)}</b> <span class="tipline">${esc(v.date)}</span></div>${ul(v)}`).join('')}</details>`:''}</div></div>`}
+/* 一版的说明：只列主要更新，小的改进和修复合成最后一条 */
+function updItems(v){return `<ul class="updl">${[...(v.items||[]).slice(0,5),...(v.minor&&v.minor.length?['优化使用体验，修复已知问题']:[])].map(x=>`<li>${esc(x)}</li>`).join('')}</ul>`}
+function updLog(l){if(!l.length)return '';const ul=updItems;
+  return `<div class="row" style="align-items:start"><label>这一版更新了</label><div style="min-width:0;display:block">${ul(l[0])}${l.length>1?`<details class="memrules"><summary>以前的版本</summary>${l.slice(1).map(v=>`<div class="updh"><b>${esc(v.version)}</b> <span class="tipline">${esc(v.date)}</span></div>${ul(v)}`).join('')}</details>`:''}</div></div>`}
 async function updSave(b,ok){const r=await post('/api/update/save',b);if(!r.ok)return toast(r.error,5000);if(ok)toast(ok);updSettings(r.update)}
-async function updCheck(b){b.disabled=true;b.textContent='正在检查…';const r=await post('/api/update/check',{});if(!r.ok)toast(r.error,5000);updSettings(r.ok?r.update:UPD)}
+async function updCheck(b){b.disabled=true;b.textContent='正在检查…';const r=await post('/api/update/check',{});if(!r.ok)toast(r.error,5000);else if(D){const i=r.update.info;D.update=i&&i.new?i.latest:null;renderNav()}updSettings(r.ok?r.update:UPD)}
 async function updInstall(b){const i=UPD.info;if(!await uiConfirm(`更新到 ${i.latest}？\n来源：github.com/${i.repo}\n旧程序会先备份，更新后自动重启，大约一分钟。`))return;
   b.disabled=true;b.textContent='正在下载和安装…';const r=await post('/api/update/install',{tag:i.tag});if(!r.ok){toast('没有更新：'+r.error,8000);return updSettings(UPD)}
   b.textContent='正在重启…';if(!await waitBk())toast('还没重启成功，请双击「启动MindDesk」',8000)}
@@ -3467,3 +3499,114 @@ async function saveBE(){syncBE();const k=$('#bd_ok');k.disabled=true;const {tool
   if(!body.show&&body.ai!==false&&body.home!==false&&D.ai_enabled&&pk&&!pk.metrics&&pk.sets.length&&(pk.sets.length>1||pk.sets[0].headers.length>4))   // 列多的数据，后台让 AI 先挑一版，不满意随时改
     post('/api/boards/suggest',{id:r.id,apply:true}).then(x=>{if(x.ok){load();toastGo(`「${body.name}」的卡片内容 AI 先帮你挑好了`,()=>boardEdit(r.id,'show'))}});
   if(view==='settings')boardSettings()}
+
+/* ---------- 自动化：「当 谁 发来 什么邮件 → 就 做什么」，你设的和自动学到的在一个列表里 ---------- */
+let RU=null;
+const RU_ACTS=[['split','自动拆好，放进草稿箱'],['forward_to','转发给某人，放进草稿箱'],['star','加进待办，标为重点'],['todo','加进待办'],['fyi','不提醒（归到仅供知悉）'],['low','归到低优先级']];
+function ruWho(x){return x.who||x.sender?`<b>${esc(x.who||x.sender)}</b> 发来`:'任何人发来'}
+function ruLine(x){return `<span class="auw">当</span>${ruWho(x)}主题含「<b>${esc(x.kw||x.example)}</b>」的邮件 <span class="auw">就</span><b>${esc(x.label)}</b>`}
+function ruLabel(x){return RU.actions[x.action].replace('{to}',(x.to||[]).map(e=>nameOf(e)||e).join('、'))}
+function ruCur(){const u=RU;if(!u)return null;const sg=u.suggest.map(x=>({...x,sg:true,id:'sg:'+x.sid,label:ruLabel(x),on:true}));return [...sg,...u.items].find(x=>x.id===u.sel)||null}
+async function rulesDraw(r){const el=$('#v-rules');if(!el)return;const keep=RU&&RU.sel,hist=(RU&&RU.hist)||{};if(r)RU=r;
+  else{if(!RU)el.innerHTML='<div class="wbwait"><div class="spinner"></div>正在读取……</div>';await loadDir();const x=await post('/api/rules',{op:'get'});if(!x.ok){el.innerHTML=`<div class="wbwait">${esc(x.error||'重启 MindDesk 后可用')}</div>`;return}RU=x.rules}
+  if(view!=='rules')return;const u=RU;u.hist=hist;u.sel=keep;
+  const all=[...u.suggest.map(x=>({...x,id:'sg:'+x.sid})),...u.items];if(!all.some(x=>x.id===u.sel))u.sel=(all[0]||{}).id;
+  const src={learned:'自动学到',edit:'你改过分类',user:''};
+  const meta=x=>[x.src!=='user'?src[x.src]:'',x.last?`上次 ${fmtTime(x.last.time)}`:'',x.runs?`共 ${x.runs} 次`:'',x.on?'':'已暂停'].filter(Boolean).join(' · ');
+  const row=(x,sg)=>`<div class="aui ${x.on===false?'off':''} ${u.sel===x.id?'on':''}" onclick="ruSel('${x.id}')"><div class="aut"><div>${ruLine({...x,label:sg?ruLabel(x):x.label})}</div>${sg?`<small>${x.ai?'AI：':''}${esc(x.why)}</small>`:meta(x)?`<small>${esc(meta(x))}</small>`:''}</div>
+      ${sg?`<button class="btn sm pri" onclick="event.stopPropagation();ruOp({op:'accept',sid:'${x.sid}'},'已设好，以后自动处理')">设为自动</button><button class="btn sm ghost" onclick="event.stopPropagation();ruOp({op:'ignore',sid:'${x.sid}'})">忽略</button>`
+        :`<label class="sw" onclick="event.stopPropagation()" title="${x.on?'暂停':'打开'}"><input type="checkbox" ${x.on?'checked':''} aria-label="开关这条自动化" onchange="ruOp({op:'update',id:'${x.id}',on:this.checked},this.checked?'已打开':'已暂停')"><i></i></label>`}</div>`;
+  el.innerHTML=`<div class="aubox"><div style="min-width:0">
+   ${u.suggest.length?`<div class="panel ausg"><div class="ph"><h2>${ic('spark')}从你的邮件里发现的规律</h2><span class="n">${u.suggest.some(x=>x.ai)?'AI 已帮你挑过':'按你最近怎么处理统计'}</span></div>${u.suggest.map(x=>row({...x,id:'sg:'+x.sid},true)).join('')}</div>`:''}
+   <div class="panel aulist"><div class="ph"><h2>我的自动化</h2><span class="n">${u.items.length||''}</span><span class="sp"></span><button class="btn sm pri" onclick="ruNew()">${ic('plus')}新建</button></div>${u.items.length?u.items.map(x=>row(x)).join(''):`<div class="auempty">还没有自动化。点右上角「新建」，或者等上面出现建议。</div>`}</div></div>
+   <div class="panel audtl" id="auDtl">${ruDetail()}</div></div>`;ruLoadHist()}
+function ruSel(id){RU.sel=id;document.querySelectorAll('#v-rules .aui').forEach(e=>e.classList.toggle('on',e.getAttribute('onclick')===`ruSel('${id}')`));$('#auDtl').innerHTML=ruDetail();ruLoadHist()}
+function ruDetail(){const x=ruCur();if(!x)return `<div class="auempty">${ic('zap')}<br>点左边一条，在这里看它管哪些邮件、做了什么、有哪些草稿等你发</div>`;
+  const acts=RU_ACTS.some(a=>a[0]===x.action)?RU_ACTS:[...RU_ACTS,[x.action,x.label]];
+  const h=RU.hist[x.id],st=h&&h.stats,wait='<div class="wbwait"><div class="spinner sm"></div></div>';
+  const who=e=>esc(nameOf(e)||e),cut=(t,n)=>t.length>n?t.slice(0,n)+'…':t;
+  const draft=d=>`<div class="aud ${d.sent?'sent':''}" data-d="${esc(d.id)}"><div class="aud1"><b>${esc(d.groups.join('、')||d.kind||'草稿')}</b>
+      <span>发给 ${d.to.map(who).join('、')||'（未填）'}${d.cc.length?`，抄送 ${d.cc.map(who).join('、')}`:''}</span></div>
+      ${d.files.length?`<div class="att">${ic('clip')}${d.files.map(esc).join('、')}</div>`:''}
+      <div class="aud2">${d.sent?'<span class="chip c-ok">已发送</span>':`<a class="lnk" onclick="ruPeek(this)">预览正文</a>${D.allow_send?`<a class="lnk" onclick="ruSend(['${esc(d.id)}'])">发送</a>`:''}`}</div>
+      <div class="audb" hidden></div></div>`;
+  const stat=st?`<div class="aust">
+      <div><b>${st.n}</b><span>这一类来过</span></div><div><b>${st.handled}</b><span>你处理过</span></div>
+      <div><b>${x.sg?'—':st.auto}</b><span>自动处理</span></div><div><b>${st.sent}</b><span>已发出</span></div></div>
+      <div class="ausub">${[st.first?`最早一封 ${fmtTime(st.first)}`:'',!x.sg&&st.created?`设于 ${fmtTime(st.created)}`:'',st.last?`上次自动处理 ${fmtTime(st.last.time)}`:''].filter(Boolean).join(' · ')}</div>`:wait;
+  const pend=h?h.pending:[];
+  return `<div class="hd"><div class="aut">${ruLine({...x,label:x.sg?ruLabel(x):x.label})}</div>${x.sg?`<div class="tipline" style="margin-top:4px">${x.ai?'AI：':''}${esc(x.why)}</div>`:''}</div>
+   ${stat}
+   ${x.sg?`<div class="aubtn" style="padding:4px 18px 12px"><button class="btn pri" onclick="ruAcceptEdit('${x.sid}')">设为自动</button><button class="btn ghost" onclick="ruOp({op:'ignore',sid:'${x.sid}'})">忽略</button></div>`:''}
+   <div class="audtlb">
+   ${pend.length?`<div class="ausec"><div class="auhh">等你发送<em>${pend.length} 封草稿</em><span class="sp"></span>${D.allow_send?`<button class="btn sm pri" onclick='ruSend(${esc(JSON.stringify(pend.map(d=>d.id)))})'>${ic('send')}一键发送</button>`:`<a class="lnk" onclick="goSet('安全')">开启发送</a>`}</div>
+     <div class="auhl">${[...new Set(pend.map(d=>d.mid))].map(mid=>{const ds=pend.filter(d=>d.mid===mid);return `<div class="audm"><a class="lnk" onclick="openWork(${jsArg(mid)},'split')">${esc(cut(ds[0].subject,40))}</a> · <span>${fmtTime(ds[0].mtime)}</span></div>${ds.map(draft).join('')}`}).join('')}</div></div>`:''}
+   <div class="ausec"><div class="auhh">这一类以前的邮件${h?`<em>${h.mails.length}</em>`:''}</div>
+   <div class="auhl">${!h?wait:h.mails.length?h.mails.map(m=>`<div class="auh">
+      <div class="auh0" onclick="this.parentNode.classList.toggle('open')"><div class="auh1"><span class="auhd">${fmtTime(m.time)}</span><span class="auhs">${esc(m.subject)}</span>${m.auto?'<span class="chip c-auto">自动</span>':''}</div>
+      <div class="auh2">${m.did?`<span>${esc(m.did)}</span>`:'<span class="mut">没有在 MindDesk 里处理</span>'}${m.state?`<span class="chip ${m.state==='已发送'?'c-ok':''}">${m.state}</span>`:''}</div></div>
+      <div class="auhx">${m.drafts.map(draft).join('')}<a class="lnk" onclick="openWork(${jsArg(m.id)},${jsArg(m.drafts.some(d=>d.kind==='拆分')?'split':'reply')})">打开这封邮件 →</a></div></div>`).join('')
+      :'<div class="auempty" style="padding:20px">最近还没有这一类的邮件。改一下「主题里有」试试</div>'}</div></div>
+   <details class="ausec auedit"><summary class="auhh">修改这条</summary><div class="aufm">
+    <div class="f"><label>发件人</label><div class="auro">${x.who||x.sender?`${esc(x.who||'')} <span>${esc(x.sender||'')}</span>`:'任何人'}</div></div>
+    <div class="f"><label>主题里有</label><input id="au_kw" value="${esc(x.kw||x.example)}" oninput="ruDirty()"><div class="tipline">主题里有这几个字就算这一类</div></div>
+    <div class="f"><label>就</label><select id="au_act" onchange="ruDirty()">${acts.map(([k,l])=>`<option value="${k}" ${k===x.action?'selected':''}>${l}</option>`).join('')}</select></div>
+    <div class="f" id="au_tow" style="${x.action==='forward_to'?'':'display:none'}"><label>转发给</label><input id="au_to" value="${esc((x.to||[]).join(', '))}" placeholder="邮箱，多个用逗号隔开" oninput="ruDirty()"></div>
+    ${x.sg?'':`<div class="aubtn"><button class="btn pri" id="au_save" disabled onclick="ruEdit('${x.id}')">保存修改</button><span class="sp"></span><a class="lnk danger" onclick="ruDel('${x.id}')">删除这条</a></div>`}
+   </div></details></div>`}
+async function ruLoadHist(force){const x=ruCur();if(!x||(RU.hist[x.id]&&!force))return;const id=x.id;
+  const r=await post('/api/rules',x.sg?{op:'history',sender:x.sender,keyword:x.kw||x.key}:{op:'history',id});RU.hist[id]=r.ok?r.result:{mails:[],pending:[],stats:null};
+  if(RU.sel===id&&$('#auDtl')){const ed=$('#auDtl .auedit'),open=ed&&ed.open;$('#auDtl').innerHTML=ruDetail();if(open)$('#auDtl .auedit').open=true}}
+async function ruPeek(a){const el=a.closest('.aud').querySelector('.audb');if(!el.hidden){el.hidden=true;a.textContent='预览正文';return}
+  el.hidden=false;a.textContent='收起';el.textContent='正在读取……';const r=await post('/api/box/draft_text',{id:a.closest('.aud').dataset.d});el.textContent=r.ok?(r.result.body||'（正文是空的）'):('读不到：'+r.error)}
+async function ruSend(ids){await loadDir();const ok=await sendDrafts(ids);if(ok)await ruLoadHist(true)}
+function ruDirty(){const a=$('#au_act');if(a)$('#au_tow').style.display=a.value==='forward_to'?'':'none';const b=$('#au_save');if(b)b.disabled=false}
+async function ruEdit(id){const to=($('#au_to').value||'').split(/[,，;；\s]+/).filter(Boolean);const b=$('#au_save');b.disabled=true;
+  const r=await post('/api/rules',{op:'edit',id,keyword:$('#au_kw').value.trim(),action:$('#au_act').value,to});if(!r.ok){b.disabled=false;return toast(r.error,5000)}
+  toast('已保存');RU.sel=r.result.id;RU.hist={};rulesDraw(r.rules)}
+async function ruAcceptEdit(sid){const to=($('#au_to').value||'').split(/[,，;；\s]+/).filter(Boolean),x=ruCur();
+  const r=await post('/api/rules',{op:'add',action:$('#au_act').value,sender:x.sender,keyword:$('#au_kw').value.trim(),to:to.length?to:x.to});if(!r.ok)return toast(r.error,5000);
+  toast('已设好，以后自动处理');RU.sel=r.result.id;RU.hist={};rulesDraw(r.rules)}
+async function ruOp(b,ok){const r=await post('/api/rules',b);if(!r.ok){toast(r.error,5000);return null}if(ok)toast(ok);if(b.op==='update'&&b.delete)RU.sel=null;rulesDraw(r.rules);return r}
+async function ruDel(id){const x=RU.items.find(r=>r.id===id);if(!x||!await uiConfirm(`删除这条自动化？\n主题含「${x.kw||x.example}」的邮件以后不再这样处理，改回由 AI 判断。`))return;ruOp({op:'update',id,delete:true},'已删除')}
+/* 新建：自己填，或者从最近的邮件里点一封 */
+async function ruNew(){if(!MAILS)await loadMails();await loadDir();const ms=(MAILS||[]).slice(0,40);
+  const ppl=[...new Map(ms.filter(m=>m.from).map(m=>[m.from,m.sender||''])).entries()];
+  const m=document.createElement('div');m.className='mask on';m.id='ruNew';
+  m.innerHTML=`<div class="modal" style="width:min(560px,100%)" role="dialog" aria-label="新建自动化"><div class="mh"><h3>新建自动化</h3><button class="x" onclick="$('#ruNew').remove()" aria-label="关闭">×</button></div>
+   <div class="mmain aunew">
+    <div class="f"><label>当谁发来（可以不填，不填就是任何人）</label><input id="ru_s" list="ru_sl" placeholder="发件人邮箱"><datalist id="ru_sl">${ppl.map(([e,n])=>`<option value="${esc(e)}">${esc(cnName(n))}</option>`).join('')}</datalist></div>
+    <div class="f"><label>邮件主题里有</label><input id="ru_k" placeholder="比如：周报数据（日期、编号不用写）"></div>
+    <div class="f"><label>就</label><select id="ru_a" onchange="$('#ru_tow').style.display=this.value==='forward_to'?'':'none'">${RU_ACTS.map(([k,l])=>`<option value="${k}">${l}</option>`).join('')}</select></div>
+    <div class="f" id="ru_tow" style="display:none"><label>转发给</label><input id="ru_to" list="ru_tl" placeholder="邮箱，多个用逗号隔开"><datalist id="ru_tl">${(DIR||[]).slice(0,300).map(c=>`<option value="${esc(c.email||'')}">${esc(c.name||'')}</option>`).join('')}</datalist></div>
+    ${ms.length?`<details class="aupick"><summary>从最近的邮件里选一封，自动填好</summary><div>${ms.slice(0,12).map((x,i)=>`<div class="aupi" onclick="ruPick(${i})"><b>${esc(shortName(x.sender||x.from))}</b><span>${esc(x.subject)}</span></div>`).join('')}</div></details>`:''}
+   </div><div class="dlg-f"><span class="tipline">只会放进草稿箱，不会自动发送</span><span class="sp"></span><button class="btn" onclick="$('#ruNew').remove()">取消</button><button class="btn pri" onclick="ruSave(this)">保存</button></div></div>`;
+  m.onclick=e=>{if(e.target===m)m.remove()};document.body.appendChild(m);RU_MS=ms;$('#ru_s').focus()}
+let RU_MS=[];
+function ruPick(i){const x=RU_MS[i];if(!x)return;$('#ru_s').value=x.from||'';
+  $('#ru_k').value=String(x.subject||'').replace(/^((回复|转发|答复|RE|FW|FWD)\s*[:：]\s*)+/i,'').replace(/[（(]?第?[\d一二三四五六七八九十]+[轮期批次周][)）]?/g,'').replace(/\d{1,4}[年/\-.月]\d{1,2}[日号]?|\d+/g,'').replace(/[\s【】\[\]（）()]+$/,'').trim();
+  $('.aupick').open=false;$('#ru_k').focus()}
+async function ruSave(b){const action=$('#ru_a').value,to=($('#ru_to').value||'').split(/[,，;；\s]+/).filter(Boolean);b.disabled=true;
+  const r=await post('/api/rules',{op:'add',action,sender:$('#ru_s').value.trim(),keyword:$('#ru_k').value.trim(),to});b.disabled=false;if(!r.ok)return toast(r.error,5000);
+  $('#ruNew').remove();toast('已保存，以后新邮件到了就自动处理');RU.sel=r.result.id;rulesDraw(r.rules)}
+
+/* ---------- 消息：替你做了什么、要提醒你什么，都留一条 ---------- */
+let NT=null;
+async function ntOpen(){if($('#ntDr'))return ntClose();const d=document.createElement('div');d.id='ntDr';d.className='ntdr';d.setAttribute('role','dialog');d.setAttribute('aria-label','消息');
+  d.innerHTML='<div class="wbwait"><div class="spinner"></div></div>';document.body.appendChild(d);const nr=($('#nav')||document.body).getBoundingClientRect();if(innerWidth>860)d.style.left=Math.round(nr.right+12)+'px';setTimeout(()=>document.addEventListener('click',ntOut,true),0);
+  const r=await post('/api/notices',{op:'get'});if(!$('#ntDr'))return;if(!r.ok){d.innerHTML=`<div class="wbwait">${esc(r.error||'重启 MindDesk 后可用')}</div>`;return}
+  NT={...r.result,f:(NT&&NT.f)||'all'};ntDraw()}
+function ntOut(e){const d=$('#ntDr');if(!d)return document.removeEventListener('click',ntOut,true);if(d.contains(e.target)||e.target.closest('[data-nav="notices"]')||e.target.closest('.mask'))return;ntClose()}
+function ntClose(){const d=$('#ntDr');if(d)d.remove();document.removeEventListener('click',ntOut,true)}
+function ntDraw(){const d=$('#ntDr');if(!d||!NT)return;const f=NT.f,l=NT.items.filter(n=>f==='all'||n.kind===f),un=k=>NT.items.filter(n=>!n.read&&(k==='all'||n.kind===k)).length;
+  const kic={confirm:'send',remind:'alarm',system:'info'};
+  d.innerHTML=`<div class="nth"><b>消息</b><span class="sp"></span>${un('all')?`<a class="lnk" onclick="ntRead()">全部已读</a>`:''}<button class="ibtn" onclick="ntClose()" aria-label="关闭" title="关闭">×</button></div>
+    <div class="ntf">${[['all','全部'],...Object.entries(NT.kinds)].map(([k,v])=>`<span class="fchip ${f===k?'on':''}" onclick="NT.f='${k}';ntDraw()">${v}${un(k)?`<em>${un(k)}</em>`:''}</span>`).join('')}</div>
+    <div class="ntl">${l.length?l.map(n=>`<div class="nti ${n.read?'':'new'} ${Object.keys(n.go||{}).length?'lk':''}" onclick="ntGo('${n.id}')"><span class="ntk k-${n.kind}">${ic(kic[n.kind]||'info')}</span><div class="ntb"><div class="ntt">${esc(n.text)}</div><small>${esc(NT.kinds[n.kind]||'')} · ${fmtTime(n.time)}</small></div></div>`).join('')
+      :`<div class="empty" style="padding:50px 10px">${f==='all'?'还没有消息。自动拆好的草稿、快到期的提醒、新版本这些都会记在这里':'这一类没有消息'}</div>`}</div>
+    <div class="ntfoot">只保留最近 30 天 · <a class="lnk" onclick="ntClose();go('rules')">自动化</a></div>`}
+function ntGo(id){const n=NT.items.find(x=>x.id===id);if(!n)return;
+  if(!n.read){n.read=true;D.notices=Math.max(0,(D.notices||1)-1);post('/api/notices',{op:'read',ids:[id]});renderNav()}
+  const g=n.go||{};if(!Object.keys(g).length)return ntDraw();ntClose();
+  if(g.mid)openWork(g.mid,g.tab||'reply');else if(g.todo){TSEL=g.todo;NAV=[];go('todos')}else if(g.set)goSet(g.set);else if(g.view){NAV=[];go(g.view)}}
+async function ntRead(){const r=await post('/api/notices',{op:'read'});if(!r.ok)return toast(r.error);NT={...r.result,f:NT.f};D.notices=0;renderNav();ntDraw()}

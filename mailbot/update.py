@@ -1,6 +1,6 @@
 """检测和安装新版本。更新来源是 GitHub 仓库的 Releases。
 
-- 每天最多自动查一次（可以关）；查询只访问 api.github.com，不带任何个人信息；
+- 每 6 小时自动查一次（可以关）；查询只访问 api.github.com，不带任何个人信息；
 - 只有你点「更新」才会下载安装；只替换程序文件，data/（邮件、待办、记忆）和 config.json 不动；
 - 更新前把旧程序备份到 data/backup/程序-<版本号>/，新程序有语法错误或安装中途出错就换回旧的。
 """
@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 import urllib.error
 import urllib.request
 import zipfile
@@ -23,7 +24,7 @@ API = "https://api.github.com"
 WEB = "https://github.com"
 MAX_ZIP = 60_000_000
 KEEP = {"data", "config.json", ".git", ".venv"}          # 更新时绝不碰的
-_state = {"info": None, "checked": None, "day": None}
+_state = {"info": None, "checked": None, "next": 0}
 _lock = threading.Lock()
 
 
@@ -61,14 +62,31 @@ def check():
     tag = str(j.get("tag_name") or "")
     if not re.fullmatch(r"[\w.\-+]{1,60}", tag):
         raise ValueError("最新版本的编号不对，请联系作者")
-    info = {"latest": tag.lstrip("vV"), "tag": tag, "new": _ver(tag) > _ver(__version__), "notes": str(j.get("body") or "")[:4000],
+    info = {"latest": tag.lstrip("vV"), "tag": tag, "new": _ver(tag) > _ver(__version__), "notes": str(j.get("body") or "")[:4000], **notes(str(j.get("body") or "")[:4000]),
             "date": str(j.get("published_at") or "")[:10], "repo": rp, "url": f"{WEB}/{rp}/releases/tag/{tag}"}
     _state.update(info=info, checked=dt.datetime.now().isoformat(timespec="seconds"))
     return info
 
 
+def notes(text):
+    """一版的更新说明分两部分：主要更新（「### 改进和修复」之前的）和改进和修复。界面上只列主要更新，其余只说有几处。"""
+    parts = re.split(r"^###\s*改进和修复\s*$", text or "", maxsplit=1, flags=re.M)
+    main, rest = parts[0], (parts[1] if len(parts) > 1 else "")
+    pick = lambda t: [re.sub(r"\*\*|`", "", x).split("；")[0].strip(" 。") for x in re.findall(r"^[-*] (.+)", t, flags=re.M)]
+    return {"items": pick(main), "minor": pick(rest)}
+
+
+def section(version, path=None):
+    """CHANGELOG 里某一版的原文（发布到 GitHub 时用作说明）。"""
+    with open(path or os.path.join(engine.ROOT, "CHANGELOG.md"), encoding="utf-8") as f:
+        for p in re.split(r"^## ", f.read(), flags=re.M)[1:]:
+            if p.startswith(version.lstrip("vV")):
+                return p.split("\n", 1)[1].strip() if "\n" in p else ""
+    return ""
+
+
 def history(n=6):
-    """更新记录里最近几个版本，每条只取第一句。"""
+    """更新记录里最近几个版本：主要更新逐条列出，改进和修复只给条数。"""
     try:
         with open(os.path.join(engine.ROOT, "CHANGELOG.md"), encoding="utf-8") as f:
             parts = re.split(r"^## ", f.read(), flags=re.M)[1:n + 1]
@@ -78,7 +96,7 @@ def history(n=6):
     for p in parts:
         m = re.match(r"([\d.]+)(?:（([\d-]+)）)?", p)
         if m:
-            out.append({"version": m.group(1), "date": m.group(2) or "", "items": [x.split("；")[0].strip(" 。") for x in re.findall(r"^- (.+)", p, flags=re.M)]})
+            out.append({"version": m.group(1), "date": m.group(2) or "", **notes(p.split("\n", 1)[-1])})
     return out
 
 
@@ -105,11 +123,10 @@ def save(body):
 
 
 def daily():
-    """后台每天查一次；有新版本弹一次通知。"""
-    today = f"{dt.date.today()}"
-    if _state["day"] == today:
+    """后台每隔几小时查一次，页面上会亮小红点；每个新版本只弹一次通知。没连上网的一小时后再试。"""
+    if time.time() < _state["next"]:
         return
-    _state["day"] = today
+    _state["next"] = time.time() + 3600
     cfg = engine.load_config()
     if not (cfg.get("update") or {}).get("auto", True) or not repo(cfg):
         return
@@ -117,8 +134,11 @@ def daily():
         i = check()
     except ValueError:
         return
+    _state["next"] = time.time() + 6 * 3600
     if i["new"] and (cfg.get("update") or {}).get("told") != i["tag"]:
         osutil.notify("MindDesk", f"有新版本 {i['latest']}，到「设置 → 版本更新」里查看")
+        from . import notices
+        notices.safe("system", f"有新版本 {i['latest']}，到「设置 → 版本更新」里点一下就能更新", {"set": "版本更新"}, key=f"ver:{i['tag']}")
         with engine._lock:
             cfg = engine.load_config()
             cfg.setdefault("update", {})["told"] = i["tag"]

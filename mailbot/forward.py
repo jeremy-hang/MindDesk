@@ -932,7 +932,8 @@ def create(msg_id, items):
             break
         out["drafts"].append({"group": p, "draft_id": did, "to": to, "files": [os.path.basename(x) for x in paths]})
         engine.record_action(msg_id, {"type": "relay", "to": to, "cc": it.get("cc", []), "draft_id": str(did),
-                                      "groups": [p], "subject": it.get("subject", ""), "track": bool(it.get("track"))})
+                                      "groups": [p], "subject": it.get("subject", ""), "track": bool(it.get("track")),
+                                      "files": [os.path.basename(x) for x in paths]})
         engine.log(f"已生成草稿（未发送）：{it.get('subject')} -> {to}")
     with engine._lock:
         st = engine.load_state()

@@ -8,7 +8,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from . import __version__, boards, engine, flow, mail, osutil, briefing, forward, assistant, llm, mailer, manual, memory, plugins, scenes
+from . import REPO, __version__, boards, engine, flow, mail, osutil, briefing, forward, assistant, llm, mailer, manual, memory, plugins, scenes
 from .analyzer import real_attachments
 
 STATIC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
@@ -105,9 +105,14 @@ def _scene_save(change):
     return dict(_scene_view(), tagged=n)
 
 
+def _scene_ai_tip(cfg):
+    """场景是手动选的、后来开了 AI：提示一次可以让 AI 读邮件再优化。让 AI 识别过、或者点了「不用了」就不再提示。"""
+    return bool((cfg.get("scene") or {}).get("id") and not cfg.get("scene_ai") and llm.ready(engine.ai_conf(cfg)))
+
+
 def _scene_view():
     cfg = engine.load_config()
-    return {"scene": cfg["scene"], "base": scenes.LABEL, "ai": llm.ready(engine.ai_conf(cfg)),
+    return {"scene": cfg["scene"], "base": scenes.LABEL, "ai": llm.ready(engine.ai_conf(cfg)), "tip": _scene_ai_tip(cfg),
             "packs": [{k: x[k] for k in ("id", "name", "for", "tags", "mine", "changed")} for x in scenes.packs()]}
 
 
@@ -139,7 +144,22 @@ def _scene_delete(body):
 
 @route("/api/scene/suggest")
 def _scene_suggest(body):
-    return {"result": scenes.suggest(engine.load_config(), list(engine.load_state()["messages"].values()))}
+    r = scenes.suggest(engine.load_config(), list(engine.load_state()["messages"].values()))
+    _scene_tip_off("done")                     # 让 AI 识别过了，不用再提示
+    return {"result": r}
+
+
+def _scene_tip_off(how):
+    with engine._lock:
+        cfg = engine.load_config()
+        cfg["scene_ai"] = how
+        engine.save_config(cfg)
+
+
+@route("/api/scene/tip")
+def _scene_tip(body):
+    _scene_tip_off("off")
+    return {}
 
 
 @route("/api/scene/templates")
@@ -164,6 +184,45 @@ def _scene_export(body):
 @route("/api/scene/off")
 def _scene_off(body):
     return _scene_save(scenes.off)
+
+
+@route("/api/notices")
+def _p_notices(body):
+    from . import notices
+    op = body.get("op")
+    if op == "read":
+        notices.read(body.get("ids"))
+    elif op == "delete":
+        notices.remove(body.get("ids"))
+    elif op != "get":
+        raise ValueError("不支持这个操作")
+    return {"result": notices.view()}
+
+
+@route("/api/rules")
+def _p_rules(body):
+    from . import autorules
+    op = body.get("op")
+    if op == "add":
+        r = autorules.add(str(body.get("action") or ""), str(body.get("msg_id") or "") or None, body.get("sender") or "",
+                          body.get("keyword") or "", body.get("to") or [])
+    elif op == "update":
+        r = autorules.update(str(body.get("id") or ""), body.get("on"), bool(body.get("delete")))
+    elif op == "find":
+        r = autorules.find(str(body.get("msg_id") or ""))
+    elif op == "edit":
+        r = autorules.edit(str(body.get("id") or ""), body.get("keyword"), body.get("action"), body.get("to"))
+    elif op == "history":
+        r = autorules.detail(str(body.get("id") or "") or None, str(body.get("sender") or ""), str(body.get("keyword") or ""))
+    elif op == "accept":
+        r = autorules.accept(str(body.get("sid") or ""))
+    elif op == "ignore":
+        r = autorules.ignore(str(body.get("sid") or ""))
+    elif op == "get":
+        r = None
+    else:
+        raise ValueError("不支持这个操作")
+    return {"result": r, "rules": autorules.view()}
 
 
 @route("/api/flow/forget")
@@ -195,7 +254,7 @@ def _todo_view(t, st, now, warn=None):
         "forward_msg": t.get("forward_msg"), "forward_groups": t.get("forward_groups") or [],
         "draft_groups": t.get("draft_groups") or [], "draft_notes": t.get("draft_notes") or [],
         "has_event": bool(t.get("event_id")),
-        "manual": bool(t.get("manual")), "priority": t.get("priority", 2), "raw_deadline": t.get("deadline"),
+        "manual": bool(t.get("manual")), "priority": t.get("priority", 2), "star": bool(t.get("star")), "raw_deadline": t.get("deadline"),
         "tags": t.get("tags") or [], "people": t.get("people") or [],
         "repeat": t.get("repeat"), "repeat_label": manual.repeat_label(t.get("repeat")),
         "note": t.get("detail") or "", "created": t.get("created", ""), "meeting": t.get("meeting") or "",
@@ -342,14 +401,17 @@ def _tips(st, d, now):
                 "due": (lab.replace("已逾期 ", "逾期 ").replace(" 天后到期", "天后截止").replace("天后到期", "天后截止") + (f" · {md}" if md else "")) or (f"已等 {briefing.age_days(t, now)} 天" if briefing.age_days(t, now) else ("待转达" if t["kind"] == "forward" else ("今天记的" if t.get("manual") else "今天收到"))),
                 "has_due": bool(lab), "age": briefing.age_days(t, now),
                 "who": "手动添加" if t.get("manual") else engine.cn_name(t.get("sender_name", "")),
-                "manual": bool(t.get("manual")),
+                "manual": bool(t.get("manual")), "star": bool(t.get("star")),
                 "reason": short_reason(t, (why or "").replace("AI：", "")), "why": why or reason(t),
                 "id": t["id"], "msg_id": str(t["msg_ids"][-1]) if t["msg_ids"] else "", "kind": t["kind"],
                 "btn": button(t, text),
                 "email_id": mid(t), "tab": "split" if t["kind"] == "forward" else "reply"}
 
-    # 1) 今天的 3 件事
+    # 1) 今天的 3 件事：你标了重点的排最前（截止早的先），再是 AI 选的
     top = []
+    for t in sorted((t for t in active if t.get("star") and t["id"] not in used), key=lambda t: (not t.get("deadline"), t.get("deadline") or "")):
+        if len(top) < 3:
+            top.append(card(t, why="你标了重点"))
     for f in content.get("focus") or []:
         t = isinstance(f, dict) and todo_of(f.get("email_id"))
         if t and t["id"] not in used and len(top) < 3:
@@ -694,6 +756,14 @@ def _check_code():
                 raise ValueError(f"新版本的 {os.path.basename(p)} 第 {e.lineno} 行有语法错误，先不重启") from e
 
 
+def _unread():
+    from . import notices
+    try:
+        return notices.unread()
+    except Exception:
+        return 0
+
+
 def _new_version():
     from . import update
     i = update._state["info"]
@@ -711,7 +781,7 @@ def api_data():
     tv = lambda lst: [_enrich(_todo_view(t, st, now, warn), t, st, cfg, dp) for t in lst]
     from . import waits
     return {
-        "now": now.isoformat(), "ui_ver": _ui_ver(), "stale": _code_ver() != CODE_VER, "mail_kind": mail.kind(cfg), "win": osutil.WIN, "lang": cfg.get("lang") or "zh", "labels": scenes.labels(cfg), "tags": [t["name"] for t in scenes.scene(cfg).get("tags") or []], "update": _new_version(), "last_scan": st.get("last_scan"), "stats": d["stats"], "tips": _tips(st, d, now),
+        "now": now.isoformat(), "ui_ver": _ui_ver(), "stale": _code_ver() != CODE_VER, "mail_kind": mail.kind(cfg), "win": osutil.WIN, "lang": cfg.get("lang") or "zh", "labels": scenes.labels(cfg), "tags": [t["name"] for t in scenes.scene(cfg).get("tags") or []], "update": _new_version(), "notices": _unread(), "last_scan": st.get("last_scan"), "stats": d["stats"], "tips": _tips(st, d, now),
         "alerts": tv(d["alerts"]), "forwards": tv(d["forwards"]), "mine": tv(d["mine"]),
         "approves": tv(d["approves"]), "suspected": tv(d["suspected"]), "snoozed": tv(d["snoozed"]),
         "late": [{k: r.get(k) for k in ("id", "time", "subject", "sender_name", "summary", "category")} for r in engine.late_list(st)],
@@ -724,13 +794,13 @@ def api_data():
                "models": [{"id": m["id"], "name": m.get("name") or m.get("model")} for m in cfg["ai"].get("models", [])]},
         "home": cfg["home"], "home_v": 3,
         "boards": [boards.view(b) for b in boards.enabled(cfg)],
-        "my_name": cfg.get("my_name", ""), "my_role": cfg.get("my_role", ""),
+        "my_name": cfg.get("my_name", ""), "my_role": cfg.get("my_role", ""), "scene_name": (cfg.get("scene") or {}).get("name") or "", "scene_ai_tip": _scene_ai_tip(cfg),
         "my_email": cfg.get("account", ""),
         "setup_needed": not cfg.get("setup_done"),
         # 和「等待回复」页同一口径：还开着、并且至少有一个已发出、没回复、没忽略的人
         "waits_open": sum(1 for w in waits.view(st) if w["status"] == "open" and w["waiting"] > 0),
         "allow_send": bool(cfg.get("allow_send_after_confirm")),
-        "templates": cfg.get("reply_templates") or [], "version": __version__,
+        "templates": cfg.get("reply_templates") or [], "version": __version__, "repo": REPO or "",
         "briefing_time": cfg.get("schedule", {}).get("briefing_time", "09:00"),
         "mail_ready": mailer.ready(cfg),
         "open_all": tv(sorted([t for t in st["todos"].values() if t["status"] == "open"],
@@ -757,7 +827,7 @@ def api_messages(days=7):
     for m in st["messages"].values():
         if m["time"] < cut:
             continue
-        out.append({"id": m["id"], "time": m["time"], "subject": m["subject"], "sender": m.get("sender_name", ""),
+        out.append({"id": m["id"], "time": m["time"], "subject": m["subject"], "sender": m.get("sender_name", ""), "from": (m.get("sender") or "").lower(),
                     "summary": m.get("summary", ""), "category": m["category"],
                     "cat_label": names.get(m["category"], ""), "tag": m.get("tag") or "", "todo_id": m.get("todo_id"),
                     "attachments": real_attachments(m.get("attachments", [])), "to_me": m.get("to_me"),
@@ -942,7 +1012,7 @@ def _p_msg_mark_handled(body):
 @route("/api/msg/category")
 def _p_msg_category(body):
     return {"result": engine.set_category(str(body["msg_id"]), body["category"],
-                                                                      body.get("learn", True))}
+                                                                      body.get("learn", True), bool(body.get("unlearn")))}
 
 
 @route("/api/scan")
@@ -1237,8 +1307,8 @@ def _p_boards_delete(body):
 def _p_config(body):
     with engine._lock:          # 读最新值和保存放在同一把锁里
         cur = engine.load_config()
-        for k in ("directory", "groups", "all_regions", "group_merge", "relay_cc_default", "split_memory",
-                  "setup_done", "allow_send_after_confirm", "learned_rules", "boards", "home", "sent_folder_id", "calendar_id", "account", "mail", "switch_from", "update", "scene", "tpl_by_scene", "lang", "signature_name", "signature_text"):
+        from .defaults import SERVER_KEYS
+        for k in SERVER_KEYS:                   # 程序在别处写的：用服务器上最新的，不让页面上的旧数据盖回去
             if k in cur:
                 body[k] = cur[k]
         if cur.get("my_name") and not str(body.get("my_name") or "").strip():
@@ -1301,7 +1371,12 @@ def _p_ai_mode(body):
 
 @route("/api/forward/preview")
 def _p_forward_preview(body):
-    return {"result": forward.prepare(body["msg_id"], body.get("groups") or None, body.get("split_opts") or None)}
+    r = forward.prepare(body["msg_id"], body.get("groups") or None, body.get("split_opts") or None)
+    # 已经拆好放进草稿箱的（自动化或你之前生成的）：页面直接显示这些草稿，免得再生成一份重复的
+    rec = engine.load_state()["messages"].get(str(body["msg_id"])) or {}
+    r["drafts"] = [{"id": str(a["draft_id"]), "provs": a.get("groups") or [], "to": a.get("to") or [], "files": a.get("files") or [], "sent": a.get("state") == "sent", "time": a.get("time")}
+                   for a in rec.get("actions") or [] if a.get("type") in ("forward", "relay") and a.get("draft_id") and a.get("state") in ("draft", "sent")]
+    return {"result": r}
 
 
 @route("/api/forward/plan")
@@ -1917,6 +1992,8 @@ def _auto_sync():
                     engine.log("到点生成每日总结")
                     engine.mark_attempt("brief")
                     engine.make_briefing()
+                    from . import notices
+                    notices.safe("system", "今天的每日总结写好了", {"view": "summary"}, key=f"brief:{dt.date.today()}")
                 if engine.weekly_due(cfg, st):
                     from . import summary, mailer
                     engine.log("到点生成每周总结")
@@ -1926,7 +2003,10 @@ def _auto_sync():
             engine.log(f"定时生成总结出错：{e}")
         try:
             for r in mail.due_reminders():
-                mail.notify("MindDesk", r["subject"], f"{dt.datetime.fromisoformat(r['start']):%m-%d %H:%M}")
+                when = dt.datetime.fromisoformat(r['start'])
+                mail.notify("MindDesk", r["subject"], f"{when:%m-%d %H:%M}")
+                from . import notices
+                notices.safe("remind", f"日程 {when.hour:02d}:{when.minute:02d} 开始：{r['subject'][:40]}", {"view": "agenda"}, key=f"cal:{r['subject']}|{r['start']}")
         except Exception as e:
             engine.log(f"日程提醒出错：{e}")
         try:
@@ -1962,6 +2042,8 @@ def _auto_sync():
                     _OUTLOOK_WARNED["day"] = today
                     engine.log("自动同步：Outlook 没有打开，本次跳过")
                     mail.notify("MindDesk", "Outlook 没有打开，自动扫描暂停了。打开 Outlook 后会自动继续。", "自动扫描已暂停")
+                    from . import notices
+                    notices.safe("system", "Outlook 没有打开，自动同步暂停了。打开 Outlook 后会自动继续", key=f"olpause:{today}")
                 continue
             _OUTLOOK_WARNED["day"] = None                   # Outlook 打开过，下次再关掉时重新提醒
             _kb_backfill()

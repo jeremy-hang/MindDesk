@@ -1,6 +1,15 @@
 """默认配置（新用户第一次运行时用；老配置缺的项也从这里补）。这里不放任何个人或公司信息。"""
 import copy
 
+# 设置页点「保存」时整份配置一起交上来。下面这些是程序在别处写的（自动化、场景、记忆、看板……），
+# 保存设置时一律用服务器上最新的值，免得页面上开着的旧数据把它们盖回去。
+# 新加一个由程序写入的配置项，要放进这里；设置页自己编辑的放进 SETTINGS_KEYS。检查会核对两边都没漏。
+SERVER_KEYS = ("directory", "groups", "all_regions", "group_merge", "relay_cc_default", "split_memory",
+               "setup_done", "allow_send_after_confirm", "learned_rules", "boards", "home", "sent_folder_id", "calendar_id", "account",
+               "mail", "switch_from", "update", "scene", "tpl_by_scene", "lang", "signature_name", "signature_text",
+               "auto_rules", "auto_ignored", "scene_ai")
+SETTINGS_KEYS = ("ai", "my_role", "reply_templates", "low_priority_subjects", "summary_mail")
+
 DEFAULT_CONFIG = {
     "setup_done": False,          # 首次使用向导是否完成
     "account": "",                # Outlook 里的邮箱账号（向导里选）

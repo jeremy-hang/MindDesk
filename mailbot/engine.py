@@ -455,6 +455,10 @@ def notify_new(created_ids):
     if urgent:
         lines = "；".join(t["title"][:24] for t in urgent[:3])
         mail.notify("MindDesk", lines + ("……" if len(urgent) > 3 else ""), f"{len(urgent)} 件紧急事项需要处理")
+    from . import notices
+    for t in urgent[:10]:
+        due = "已逾期" if t.get("deadline") and t["deadline"] < n.isoformat() else "今天到期" if t.get("deadline") else "重要"
+        notices.safe("remind", f"{due}：{t['title'][:40]}", {"todo": t["id"]}, key=f"urgent:{t['id']}")
 
 
 def daily_backup(keep=7):
@@ -767,7 +771,7 @@ def _scan(full, progress, dry_run=False):
     log(f"开始扫描：最近 {days:.0f} 天")
     SCAN_STATUS.update(stage="read", pct=2, msg="正在读取最新邮件……")
 
-    created_ids, auto_forward, follow = [], [], []
+    created_ids, auto_forward, follow, starred = [], [], [], []
     fetched = new_count = 0
     from . import llm
     ai_on = llm.ready(ai_conf(cfg))
@@ -836,12 +840,18 @@ def _scan(full, progress, dry_run=False):
                         if first_run and m["time"] < old_cut:
                             td["status"] = "suspected"
                             td["suspect_reason"] = "首次导入的历史邮件（超过 7 天），请确认是否已经处理"
+                    from . import autorules
+                    rule = None if first_run else autorules.match(cfg, m)
+                    if rule and rule.get("action") == "star" and is_new:
+                        td["star"] = True                       # 你设的自动化：这类邮件一来就标重点
+                        starred.append((rule["id"], td["id"], td["title"], m["id"]))
                     if res["category"] == "forward":
                         td["forward_msg"] = m["id"]
                         td["forward_groups"] = res["forward"]["groups"]
-                        if (cfg.get("auto_create_forward_drafts") and not first_run and m["time"] >= recent_cut
+                        frule = rule if rule and rule.get("action", "split") in ("split", "forward_to") else None
+                        if ((cfg.get("auto_create_forward_drafts") or frule) and not first_run and m["time"] >= recent_cut
                                 and not m.get("forwarded")):
-                            auto_forward.append(m["id"])
+                            auto_forward.append((m["id"], frule, m["subject"]))
             save_state(st)
         oldest = dt.datetime.fromisoformat(min(m["time"] for m in batch))
         covered = (now() - oldest).total_seconds() / 86400
@@ -983,13 +993,28 @@ def _scan(full, progress, dry_run=False):
             manual._calendar_follow(st["todos"][tid], cfg, True)
 
     drafts = 0
-    for mid in auto_forward:
+    from . import autorules, notices
+    from .analyzer import clean_subject as _cs
+    for rid, tid, title, smid in starred:                  # 存好待办以后再记，免得和上面写入的数据互相覆盖
+        autorules.ran(rid, 0, smid)
+        notices.safe("remind", f"按你设的自动化，把「{title[:30]}」加进待办并标为重点", {"todo": tid}, key=f"star:{tid}")
+    for mid, rule, subj in auto_forward:
+        rid = rule and rule["id"]
+        why = "按你设的自动化" if rid else "按「要转发的邮件自动写好草稿」"
         try:
             SCAN_STATUS["msg"] = "正在生成转发草稿……"
-            r = make_forward_drafts(mid)
+            r = autorules.forward_to(mid, rule) if rule and rule.get("action") == "forward_to" else make_forward_drafts(mid)
+            n = len({d.get("draft_id") for d in r.get("drafts", [])})
             drafts += len(r.get("drafts", []))
+            if rid:
+                autorules.ran(rid, n, mid)
+            if n:
+                notices.safe("confirm", f"{why}拆好了「{_cs(subj)[:30]}」：{n} 封草稿在草稿箱，检查后再发送", {"mid": mid, "tab": "split"}, key=f"fwd:{mid}", popup=True)
+            else:
+                notices.safe("system", f"{why}处理「{_cs(subj)[:30]}」时没拆出能发的草稿，请打开看看", {"mid": mid, "tab": "split"}, key=f"fwd:{mid}")
         except Exception as e:
             log(f"生成转达草稿失败 {mid}：{e}")
+            notices.safe("system", f"{why}自动拆分「{_cs(subj)[:30]}」没成功：{str(e)[:60]}", {"mid": mid, "tab": "split"}, key=f"fwd:{mid}")
 
     if not dry_run:
         try:
@@ -1195,7 +1220,7 @@ def mark_handled(ids):
     return n, {"msgs": [m for m in ids if m in st["messages"]], "todos": [{"id": i, "prev": p} for i, p in todo_ids]}
 
 
-def set_category(msg_id, category, learn_it=True):
+def set_category(msg_id, category, learn_it=True, unlearn=False):
     """你手动改邮件分类：改分类、相应地关闭或生成待办，并记住这类邮件以后怎么分。"""
     from . import learn
     from .analyzer import clean_subject as _cs
@@ -1221,7 +1246,12 @@ def set_category(msg_id, category, learn_it=True):
             kind = "forward" if category == "forward" else "todo"
             title = ("转达：" if kind == "forward" else "") + _cs(rec["subject"])
             msg = _msg_of(rec)
-            res = {"category": category, "priority": 2, "todo": {"title": title, "deadline": None, "deadline_text": "", "kind": kind}}
+            from . import dates
+            try:
+                when, frag = dates.find_deadline(f"{rec['subject']}\n{rec.get('snippet') or ''}", dt.datetime.fromisoformat(rec["time"][:19]))
+            except Exception:
+                when, frag = None, None
+            res = {"category": category, "priority": 2, "todo": {"title": title, "deadline": when.isoformat(timespec="minutes") if when else None, "deadline_text": frag or "", "kind": kind}}
             ntd, _ = upsert_todo(st, msg, res)
             ntd["status"] = "open"
             if kind == "forward":
@@ -1237,12 +1267,14 @@ def set_category(msg_id, category, learn_it=True):
         library.set_category(msg_id, category)
     except Exception as e:
         log(f"资料库同步分类失败：{e}")
-    if learn_it and old != category:
+    learned = False
+    if (learn_it and old != category) or unlearn:
         with _lock:
             c2 = load_config()
-            if learn.remember(c2, rec.get("sender"), rec["subject"], category):
+            if learn.forget_rule(c2, rec.get("sender"), rec["subject"]) if unlearn else learn.remember(c2, rec.get("sender"), rec["subject"], category):
                 save_config(c2)
-    return {"closed": close_tid, "opened": open_tid}
+                learned = not unlearn
+    return {"closed": close_tid, "opened": open_tid, "old": old, "learned": learned}
 
 
 def dismiss_forward(todo_id):

@@ -136,7 +136,7 @@ def analyze_rules(msg: dict, cfg: dict) -> dict:
     is_forward = False
     if fwd and (atts or p_hits) and (to_me or cc_me):
         is_forward = True
-        res["reason"] = "命中转达关键词: " + "、".join(fwd[:3])
+        res["reason"] = "命中转发关键词: " + "、".join(fwd[:3])
     elif to_me and "拆分版" in " ".join(atts):
         is_forward = True
         res["reason"] = "附件为「拆分版」"
@@ -183,7 +183,7 @@ def analyze_rules(msg: dict, cfg: dict) -> dict:
         ev.append("你在抄送里")
     if res["category"] == "forward":
         if fwd:
-            ev.append("命中转达类词语：" + "、".join(f"「{w}」" for w in fwd[:4]))
+            ev.append("命中转发类词语：" + "、".join(f"「{w}」" for w in fwd[:4]))
             sent = _first_sentence_with(body, fwd, 120)
             if sent:
                 ev.append(f"原文：「{sent}」")

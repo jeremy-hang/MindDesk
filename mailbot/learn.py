@@ -17,15 +17,33 @@ def subject_key(subject):
     return s[:16]
 
 
+def same_kind(k, rk, short=False):
+    """同一类：主题规律一样；或者一个包含另一个、且短的那个至少 4 个字（「待修复问题清单」和「待修复问题清单第三轮」）。
+    short=True（限定了发件人、你自己设的）：主题里有这 2 个字以上的关键词就算。"""
+    if not k or not rk:
+        return False
+    if short:
+        return k == rk or (len(rk) >= 2 and rk in k)                 # 新邮件主题里要有这个关键词
+    return k == rk or (min(len(k), len(rk)) >= 4 and (rk in k or k in rk))
+
+
 def find(cfg, sender, subject):
+    """这封邮件该按哪条规律分：先找一字不差的，再找同一类的。关掉的不算；你自己设的、不限发件人的也算。"""
     k = subject_key(subject)
     if not k:
         return None
     s = (sender or "").lower()
-    for r in reversed(cfg.get("learned_rules") or []):
-        if r.get("sender") == s and r.get("key") == k:
-            return r
-    return None
+    rules = [r for r in reversed(cfg.get("learned_rules") or []) if not r.get("off") and (r.get("sender") == s or (not r.get("sender") and r.get("src") == "user"))]
+    return next((r for r in rules if r.get("key") == k), None) or \
+        next((r for r in rules if same_kind(k, r.get("key"), bool(r.get("sender")) and r.get("src") == "user")), None)
+
+
+def forget_rule(cfg, sender, subject):
+    """撤销刚才那次手动改分类时学到的规律。"""
+    k, s = subject_key(subject), (sender or "").lower()
+    old = cfg.get("learned_rules") or []
+    cfg["learned_rules"] = [r for r in old if not (r.get("sender") == s and r.get("key") == k)]
+    return len(old) != len(cfg["learned_rules"])
 
 
 def remember(cfg, sender, subject, category, auto=False):

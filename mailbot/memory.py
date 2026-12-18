@@ -317,6 +317,8 @@ def learn(force=False):
             _save(cur)
         if n:
             engine.log(f"记忆库新学到 {n} 条")
+            from . import notices
+            notices.safe("system", f"AI 从你的修改里新记住了 {n} 条写邮件的习惯", {"set": "AI 记忆"}, key=f"mem:{engine.now().isoformat(timespec='minutes')}")
         return n
     finally:
         _learning.release()

@@ -30,7 +30,7 @@ python3 run.py check
 
 ## 发布新版本
 
-1. 改 `mailbot/__init__.py` 的 `__version__`，在 `CHANGELOG.md` 写明变化
+1. 改 `mailbot/__init__.py` 的 `__version__`，在 `CHANGELOG.md` 写明变化：先写 1～5 条主要更新（新功能、重大变化，每条一句话），小的改进和 bug 修复写在 `### 改进和修复` 下面。设置页只显示主要更新，小的改进和修复合成一条「优化使用体验，修复已知问题」；GitHub 发布说明也从这里取
 2. 推送 `v1.2.0` 这样的标签，GitHub 会自动检查、打包 Windows 免安装版，并建一个 Release 草稿
 3. 看过草稿没问题再公开
 

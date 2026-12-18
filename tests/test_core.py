@@ -626,11 +626,81 @@ class 后台写和停在原处(unittest.TestCase):
                     bad = [i for i, x in enumerate(f, 1) if re.search(r":%[^{}\"']*[^\x00-\x7f{}\"'][^{}\"']*\}|strftime\([^)]*[^\x00-\x7f]", x)]
                 self.assertEqual(bad, [], n)
 
+    def test_有新版本会亮小红点_每个版本只弹一次通知(self):
+        from mailbot import osutil, update
+        cfg, told, n = {"update": {}}, [], []
+
+        def check(ok=True):
+            n.append(1)
+            if not ok:
+                raise ValueError("没网")
+            return {"new": True, "tag": "v9.9", "latest": "9.9"}
+        clock = [1000.0]
+        with mock.patch.object(update, "check", check), mock.patch.object(update, "repo", lambda *a: "a/b"), mock.patch.object(engine, "load_config", lambda: cfg), \
+                mock.patch.object(engine, "save_config", lambda c: None), mock.patch.object(osutil, "notify", lambda *a: told.append(a)), \
+                mock.patch.object(update.time, "time", lambda: clock[0]), mock.patch.dict(update._state, {"next": 0}):
+            update.daily()
+            update.daily()
+            self.assertEqual((len(n), len(told)), (1, 1))
+            clock[0] += 6 * 3600
+            update.daily()
+            self.assertEqual((len(n), len(told)), (2, 1))
+            clock[0] += 6 * 3600
+            with mock.patch.object(update, "check", lambda: check(False)):
+                update.daily()
+            clock[0] += 3600
+            update.daily()
+            self.assertEqual(len(n), 4)
+        self.assertIn("D.update", self.js[self.js.index("function renderNav("):][:1500])
+
+    def test_程序写的配置_保存设置时不会被页面上的旧数据盖掉(self):
+        import re
+        from mailbot.defaults import SERVER_KEYS, SETTINGS_KEYS
+        wrote = set()
+        for f in glob.glob(os.path.join(ROOT, "mailbot", "*.py")) + glob.glob(os.path.join(ROOT, "plugins", "*", "*.py")):
+            src = open(f, encoding="utf-8").read()
+            wrote |= set(re.findall(r'\b(?:cfg|c2)\["([a-z_]+)"\]\s*=(?!=)', src))
+            wrote |= set(re.findall(r'\b(?:cfg|c2)\.setdefault\("([a-z_]+)"', src))
+            wrote |= set(re.findall(r'\b(?:cfg|c2)\["([a-z_]+)"\]\.(?:append|update|extend|insert)', src))
+        self.assertEqual(wrote - set(SERVER_KEYS) - set(SETTINGS_KEYS) - {"rescued"}, set(),
+                         "新写入的配置项要在 defaults.SERVER_KEYS（程序写的）或 SETTINGS_KEYS（设置页编辑的）里登记")
+        self.assertIn("for k in SERVER_KEYS", self.web if hasattr(self, "web") else open(os.path.join(ROOT, "mailbot", "web.py"), encoding="utf-8").read())
+
+    def test_手动选了场景后开了AI_提示一次可以让AI优化(self):
+        from unittest import mock
+        from mailbot import web, llm
+        cfg = {"scene": {"id": "pm", "name": "项目经理"}, "ai": {}}
+        with mock.patch.object(llm, "ready", return_value=True):
+            self.assertTrue(web._scene_ai_tip(cfg))
+            self.assertFalse(web._scene_ai_tip(dict(cfg, scene={})))            # 还没选场景：引导里那一步会提醒
+            self.assertFalse(web._scene_ai_tip(dict(cfg, scene_ai="done")))     # 让 AI 识别过
+            self.assertFalse(web._scene_ai_tip(dict(cfg, scene_ai="off")))      # 点了「不用了」
+        with mock.patch.object(llm, "ready", return_value=False):
+            self.assertFalse(web._scene_ai_tip(cfg))                             # 没开 AI 不提
+        from mailbot.defaults import SERVER_KEYS
+        self.assertIn("scene_ai", SERVER_KEYS)                                    # 保存设置时不会被盖回去
+        self.assertIn("D.scene_ai_tip", open(os.path.join(ROOT, "mailbot", "static", "review.js"), encoding="utf-8").read())
+
+    def test_新手引导有选场景这一步_选了就算完成(self):
+        g = self.part("function guideCard(", "/* ---------- 列表页")
+        self.assertIn("goSet('场景与分类')", g)
+        self.assertIn("D.scene_name", g)
+        self.assertIn('--n:${st.length}', g)                           # 加了步骤，栏数跟着变，不会挤到下一行
+        web = open(os.path.join(ROOT, "mailbot", "web.py"), encoding="utf-8").read()
+        self.assertIn('"scene_name": (cfg.get("scene") or {}).get("name")', web)
+
     def test_当前版本在更新记录里有说明(self):
         from mailbot import __version__, update
         top = update.history()[0]
         self.assertEqual(top["version"], __version__)
-        self.assertTrue(top["items"] and all(len(x) < 90 for x in top["items"]), top["items"])
+        # 每一版只列几条主要更新、每条一句话；小的改进和修复放进「### 改进和修复」，界面上只说有几处
+        for v in update.history(20):
+            self.assertTrue(1 <= len(v["items"]) <= 5 and all(len(x) <= 45 for x in v["items"]), (v["version"], v["items"]))
+        self.assertTrue(update.section(__version__).startswith("- "))      # 发布到 GitHub 的说明也从这里取
+        self.assertIn("release_notes.py", open(os.path.join(ROOT, ".github", "workflows", "release.yml"), encoding="utf-8").read())
+        n = update.notes("- 新功能 A\n\n### 改进和修复\n\n- 小修 1\n- 小修 2")
+        self.assertEqual((n["items"], len(n["minor"])), (["新功能 A"], 2))
+        self.assertIn("优化使用体验，修复已知问题", self.part("function updItems(", "function updLog("))   # 小修小补合成一条，不报条数
 
     def test_设置里同一件事只有一个地方填(self):
         import re
@@ -680,6 +750,199 @@ class 智能处理(unittest.TestCase):
         self.assertEqual(self.go({"action": "split"})[0]["switch"], "split")
         # 说理由时提到「3 封」之类的字眼，不能被当成要拆分
         self.assertNotIn("switch", self.go({"action": "reply", "body": "好"}, say="对方催了 3 封，已写好回复")[0])
+
+
+def _src(p):
+    with open(os.path.join(ROOT, p), encoding="utf-8") as f:
+        return f.read()
+
+
+class 待办和自动规则(unittest.TestCase):
+    """手动加待办、星标重点、自动转发规则、消息：都只用临时数据。"""
+    def setUp(self):
+        self.cfg = json.loads(json.dumps(CFG))
+        m = {"id": "m1", "sender": "Su@Test.cn", "sender_name": "苏晴", "time": "2026-12-16T10:00:00", "subject": "周报数据1216",
+             "snippet": "请大家12月19日前反馈", "category": "fyi", "conversation": "c1", "attachments": []}
+        engine.save_state({"messages": {"m1": m}, "todos": {}})
+        ps = [mock.patch.object(engine, "load_config", lambda *a, **k: self.cfg), mock.patch.object(engine, "save_config", lambda c: self.cfg.update(c))]
+        for x in ps:
+            x.start()
+            self.addCleanup(x.stop)
+
+    def test_没识别的邮件能加进待办_截止时间自己找_撤销会忘掉规律(self):
+        r = engine.set_category("m1", "todo")
+        t = engine.load_state()["todos"][r["opened"]]
+        self.assertEqual((t["status"], t["deadline"][:10], r["old"], r["learned"]), ("open", "2026-12-19", "fyi", True))
+        self.assertTrue(self.cfg["learned_rules"])
+        engine.set_category("m1", r["old"], False, True)
+        self.assertFalse(self.cfg["learned_rules"])
+        self.assertNotEqual(engine.load_state()["todos"][r["opened"]]["status"], "open")
+        js = _src("mailbot/static/app.js")
+        self.assertIn("mkTodo(", js[js.index("function wbNav("):][:1500])     # 邮件页上一定要有入口
+
+    def test_邮件待办也能标重点_首页先排它(self):
+        from mailbot import manual
+        tid = engine.set_category("m1", "todo")["opened"]
+        self.assertTrue(manual.update(tid, {"star": True, "status": "done"})["star"])
+        self.assertEqual(engine.load_state()["todos"][tid]["status"], "open")    # 邮件待办只能改允许的字段
+        web = _src("mailbot/web.py")
+        tips = web[web.index("# 1) 今天的 3 件事"):][:600]
+        self.assertLess(tips.index('t.get("star")'), tips.index('content.get("focus")'))
+
+    def test_自动转发规则_只认同一个人的同一类_关了就不再触发(self):
+        from mailbot import autorules, learn
+        r = autorules.add("split", "m1")
+        self.assertEqual(self.cfg["learned_rules"][-1]["category"], "forward")
+        same = {"sender": "su@test.cn", "subject": "回复：周报数据1223"}
+        self.assertEqual(autorules.match(self.cfg, same)["id"], r["id"])
+        self.assertIsNone(autorules.match(self.cfg, dict(same, sender="other@test.cn")))
+        self.assertIsNone(autorules.match(self.cfg, dict(same, subject="请假申请")))
+        self.assertEqual(autorules.match(self.cfg, dict(same, subject="周报数据（第三轮）"))["id"], r["id"])    # 多了「第几轮」也算同一类
+        self.assertIsNone(autorules.match(self.cfg, dict(same, subject="周报")))                              # 太短的不算
+        autorules.ran(r["id"], 3)
+        self.assertEqual((self.cfg["auto_rules"][0]["runs"], self.cfg["auto_rules"][0]["last"]["drafts"]), (1, 3))
+        st = engine.load_state()
+        st["messages"]["m2"] = dict(st["messages"]["m1"], id="m2", subject="周报数据（第三轮）")
+        engine.save_state(st)
+        self.assertEqual(autorules.find("m2")["id"], r["id"])          # 页面上判断「设没设过」和触发用同一套规则
+        autorules.update(r["id"], on=False)                            # 暂停：自动拆分和分类都停
+        self.assertIsNone(autorules.match(self.cfg, same))
+        self.assertIsNone(learn.find(self.cfg, same["sender"], same["subject"]))
+        v = autorules.view()["items"]
+        self.assertEqual([(x["id"], x["on"]) for x in v], [(r["id"], False)])    # 跟着它的分类规律不重复显示
+        autorules.update(r["id"], delete=True)
+        self.assertEqual((self.cfg["auto_rules"], self.cfg["learned_rules"]), ([], []))
+        # 规则只能生成草稿：扫描里走的是 make_forward_drafts / forward_to（只存草稿箱），不碰发送
+        eng = _src("mailbot/engine.py")
+        block = eng[eng.index("for mid, rule, subj in auto_forward:"):][:1500]
+        self.assertIn("make_forward_drafts(mid)", block)
+        self.assertNotIn("send", block.replace("notices", ""))
+        self.assertNotIn("send", _src("mailbot/autorules.py").replace("sender", ""))
+
+    def test_自己新建_按关键词_不限发件人要写够字(self):
+        from mailbot import autorules, learn
+        with self.assertRaises(ValueError):
+            autorules.add("fyi", keyword="周报")                   # 不限发件人又太短：会误伤
+        with self.assertRaises(ValueError):
+            autorules.add("forward_to", sender="su@test.cn", keyword="周报数据")      # 转给谁没写
+        autorules.add("fyi", keyword="系统通知邮件")
+        self.assertEqual(learn.find(self.cfg, "any@x.cn", "【系统通知邮件】1216")["category"], "fyi")
+        r = autorules.add("forward_to", sender="su@test.cn", keyword="周报数据", to=["wang@test.cn", "坏地址"])
+        self.assertEqual(next(x for x in self.cfg["auto_rules"] if x["id"] == r["id"])["to"], ["wang@test.cn"])
+        autorules.add("star", sender="su@test.cn", keyword="周报数据")             # 同一类再设一次：替换，不叠两条
+        self.assertEqual([x["action"] for x in self.cfg["auto_rules"]], ["star"])
+        self.assertEqual(learn.find(self.cfg, "su@test.cn", "周报数据1223")["category"], "todo")
+
+    def test_建议_从邮件和操作里找规律_忽略了不再提(self):
+        from mailbot import autorules
+        st = engine.load_state()
+        for i, subj in enumerate(["周报数据（第二轮）", "周报数据1213", "回复：周报数据"]):
+            st["messages"][f"r{i}"] = dict(st["messages"]["m1"], id=f"r{i}", subject=subj, time=f"2026-12-1{i}T10:00:00",
+                                            actions=[{"type": "relay", "draft_id": f"d{i}", "state": "draft", "to": ["a@test.cn"]}])
+        for i, subj in enumerate(["11月库存收集", "12月库存收集", "10月库存收集"]):      # 「月」挨着会变的数字，不算不变的部分
+            st["messages"][f"c{i}"] = dict(st["messages"]["m1"], id=f"c{i}", sender="crm@test.cn", sender_name="CRM", subject=subj,
+                                            time=f"2026-12-0{i + 1}T10:00:00", actions=[])
+        st["messages"]["c9"] = dict(st["messages"]["c0"], id="c9", subject="请假申请")     # 同一个人别的邮件不算进来
+        st["habits"] = {"skip": {"crm@test.cn|库存收集": ["c0", "c1"]}}
+        engine.save_state(st)
+        sg = autorules.suggest()
+        self.assertEqual([(x["action"], x["sender"], x["kw"]) for x in sg], [("split", "su@test.cn", "周报数据"), ("fyi", "crm@test.cn", "库存收集")])
+        self.assertEqual(sg[0]["why"], "最近 4 封里，你拆分了 3 封")
+        autorules.ignore(sg[1]["sid"])
+        autorules.accept(sg[0]["sid"])
+        self.assertEqual(autorules.suggest(), [])                  # 设好的、忽略的都不再建议
+
+    def test_开了AI_由AI挑规律写理由_不值得的不提(self):
+        from unittest import mock
+        import time
+        from mailbot import autorules, llm
+        st = engine.load_state()
+        for i, subj in enumerate(["周报数据1209", "周报数据1213"]):
+            st["messages"][f"r{i}"] = dict(st["messages"]["m1"], id=f"r{i}", subject=subj, time=f"2026-12-1{i}T10:00:00",
+                                            actions=[{"type": "relay", "draft_id": f"d{i}", "state": "draft"}])
+        engine.save_state(st)
+        autorules._ai.update(time=0, sig="", ok="", items=[])
+        ans = {"items": [{"i": 0, "action": "star", "keyword": "周报", "why": "每周都要拆，设了省事"}]}
+        with mock.patch.object(llm, "ready", return_value=True), mock.patch.object(llm, "ask_json", return_value=ans) as ask:
+            autorules.suggest()
+            for _ in range(50):
+                if not autorules._ai["busy"] and autorules._ai["ok"]:
+                    break
+                time.sleep(0.02)
+            sg = autorules.suggest()
+            self.assertEqual([(x["action"], x["kw"], x["why"], x["ai"]) for x in sg], [("star", "周报", "每周都要拆，设了省事", True)])
+            self.assertIn("周报数据", ask.call_args[0][1])            # 给 AI 的是统计出来的规律
+            ans["items"] = []
+            autorules._ai.update(time=0, sig="")
+            autorules.suggest()
+            for _ in range(50):
+                if not autorules._ai["busy"] and autorules._ai["time"]:
+                    break
+                time.sleep(0.02)
+            self.assertEqual(autorules.suggest(), [])               # AI 觉得不值得：不提
+        autorules._ai.update(time=0, sig="", ok="", items=[])
+
+    def test_不变的部分是比出来的_不是写死的格式(self):
+        from mailbot import autorules, learn
+        fam = lambda subs: [f["kw"] for f in autorules.families([{"id": str(i), "subject": x} for i, x in enumerate(subs)]) if len(f["ids"]) > 1]
+        self.assertEqual(fam(["月度报表（1-12月 + 明细）- 张三", "月度报表（1-11月 + 明细）- 李四", "请假申请"]), ["月度报表"])
+        self.assertEqual(fam(["Q4项目进展跟进—1209", "Q4项目进展跟进—1216"]), ["Q4项目进展跟进"])
+        self.assertEqual(fam(["会议纪要1209", "会议纪要1216"]), ["会议纪要"])          # 「要」后面的数字没变，不能误删
+        self.assertEqual(fam(["Weekly sync notes 12/09", "Weekly sync notes 12/16", "Budget review"]), ["Weekly sync notes"])   # 不限中文
+        # 以前的规则存的是整个主题：打开页面时按你的邮件比出不变的部分，范围不扩大
+        st = engine.load_state()
+        for i, subj in enumerate(["月度报表（1-11月 + 明细）- 李四", "月度报表（1-10月 + 明细）- 王五"]):
+            st["messages"][f"o{i}"] = dict(st["messages"]["m1"], id=f"o{i}", subject=subj, time=f"2026-12-0{i + 1}T10:00:00")
+        engine.save_state(st)
+        self.cfg["auto_rules"] = [{"id": "old1", "action": "split", "sender": "su@test.cn", "key": learn.subject_key("月度报表"),
+                                   "example": "月度报表（1-12月 + 明细）- 张三", "on": True}]
+        autorules.view()
+        self.assertEqual(self.cfg["auto_rules"][0]["kw"], "月度报表")
+        self.assertTrue(autorules.match(self.cfg, {"sender": "su@test.cn", "subject": "月度报表（1-1月 + 明细）- 赵六"}))
+        # 限定了发件人：两个字的关键词也行，但新邮件主题里要真的有这几个字
+        autorules.add("todo", sender="su@test.cn", keyword="周报")
+        self.assertEqual(learn.find(self.cfg, "su@test.cn", "第51周周报")["category"], "todo")
+        self.assertIsNone(learn.find(self.cfg, "su@test.cn", "周会纪要"))
+
+    def test_详情里看历史_能改关键词(self):
+        from mailbot import autorules
+        st = engine.load_state()
+        st["messages"]["h1"] = dict(st["messages"]["m1"], id="h1", subject="周报数据1209", time="2026-12-09T10:00:00",
+                                    actions=[{"type": "relay", "draft_id": "d1", "state": "sent", "groups": ["一组", "二组"], "to": ["a@test.cn"]}])
+        st["messages"]["h2"] = dict(st["messages"]["m1"], id="h2", subject="请假申请", time="2026-12-10T10:00:00")
+        engine.save_state(st)
+        r = autorules.add("split", "m1")
+        h = autorules.history(r["id"])
+        self.assertEqual([x["id"] for x in h], ["m1", "h1"])          # 新的在前；别的主题不算
+        self.assertEqual((h[1]["did"], h[1]["state"]), ("拆分给 一组、二组", "已发送"))
+        st = engine.load_state()                                   # 自动拆的一封，草稿还没发
+        st["messages"]["m1"]["actions"] = [{"type": "relay", "draft_id": "d2", "state": "draft", "groups": ["一组"], "to": ["a@test.cn"], "files": ["一组.xlsx"]}]
+        engine.save_state(st)
+        autorules.ran(r["id"], 1, "m1")
+        d = autorules.detail(r["id"])
+        self.assertEqual([(x["id"], x["mid"], x["files"]) for x in d["pending"]], [("d2", "m1", ["一组.xlsx"])])   # 详情里等你发的草稿
+        self.assertEqual({k: d["stats"][k] for k in ("n", "handled", "auto", "sent", "runs")}, {"n": 2, "handled": 2, "auto": 1, "sent": 1, "runs": 1})
+        self.assertTrue(d["mails"][0]["auto"])
+        n = autorules.edit(r["id"], keyword="周报", action="star")
+        self.assertEqual([(x["id"], x["action"], x["kw"], x["runs"]) for x in self.cfg["auto_rules"]], [(n["id"], "star", "周报", 1)])   # 执行记录带过去
+        self.assertEqual(len([x for x in self.cfg["learned_rules"] if x.get("by")]), 1)              # 旧的跟随规律一起删了
+
+    def test_消息同一件事只记一次_已读_30天前的清掉(self):
+        from mailbot import notices
+        with mock.patch("mailbot.osutil.notify") as pop:
+            self.assertTrue(notices.push("confirm", "拆好了", {"mid": "m1"}, key="fwd:m1", popup=True))
+            self.assertIsNone(notices.push("confirm", "拆好了", key="fwd:m1"))
+            self.assertEqual(pop.call_count, 1)
+        notices.push("system", "有新版本")
+        self.assertEqual(notices.unread(), 2)
+        notices.read([notices.view()["items"][0]["id"]])
+        self.assertEqual(notices.unread(), 1)
+        st = engine.load_state()
+        st["notices"][0]["time"] = "2000-01-01T00:00:00"
+        engine.save_state(st)
+        notices.push("remind", "快到期")
+        self.assertEqual([n["text"] for n in notices.view()["items"]], ["快到期", "有新版本"])
+        self.assertIsNone(notices.push("bad", "x"))
 
 
 class 历史对话(unittest.TestCase):

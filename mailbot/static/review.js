@@ -80,5 +80,7 @@ document.addEventListener('keydown',e=>{const m=$('#rvMask');if(!m||!m.classList
 /* 首页顶上的提示：补收的邮件、从备份恢复 */
 function homeNotes(){const l=D.late||[],r=D.rescued;return (r?`<div class="abar"><span class="ic amber">${ic('info')}</span><div class="t">数据文件坏了，已自动换回 ${esc(r.day)} 的备份<br><small>那天之后的邮件会重新读取；你手动做的修改可能要再做一次</small></div><button class="btn sm" onclick="post('/api/rescued_ok').then(load)">知道了</button></div>`:'')
   +(l.length?`<div class="abar"><span class="ic amber">${ic('inbox')}</span><div class="t">补收：以前漏掉的 ${l.length} 封邮件看起来要处理<br><small>${l.slice(0,3).map(m=>esc(m.subject)).join(' · ')}${l.length>3?' 等':''}</small></div>
-    <button class="btn sm" onclick="lateAll(false)">都不用管</button><button class="btn sm" onclick="lateAll(true)">都加入待办</button><button class="btn sm pri" onclick="RV=null;openReview()">逐个看</button></div>`:'')}
+    <button class="btn sm" onclick="lateAll(false)">都不用管</button><button class="btn sm" onclick="lateAll(true)">都加入待办</button><button class="btn sm pri" onclick="RV=null;openReview()">逐个看</button></div>`:'')
+  +(D.scene_ai_tip?`<div class="abar"><span class="ic">${ic('spark')}</span><div class="t">AI 已经开好了，可以让它读你的邮件，优化「${esc(D.scene_name)}」的分类和回复模板<br><small>你选好后才会生效</small></div>
+    <button class="btn sm" onclick="sceneTipOff()">不用了</button><button class="btn sm pri" onclick="sceneAiGo()">让 AI 看看</button></div>`:'')}
 async function lateAll(add){const l=D.late||[];if(!await uiConfirm(add?`把这 ${l.length} 封都加入待办？`:`这 ${l.length} 封都不用管？\n邮件还在，只是不再提醒。`))return;const r=await post('/api/late',{ids:l.map(m=>m.id),add});toast(r.ok?(add?`已加入 ${r.n} 条待办`:'好的'):r.error);load()}

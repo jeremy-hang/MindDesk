@@ -324,6 +324,8 @@ def _clean_fields(f, cfg):
         out["deadline_text"] = str(f.get("deadline_text") or "")[:60]
     if "priority" in f:
         out["priority"] = 1 if int(f.get("priority") or 2) == 1 else 2
+    if "star" in f:
+        out["star"] = bool(f.get("star"))      # 你自己标的重点：排最前，AI 重新整理也不动它
     if "tags" in f:
         out["tags"] = [str(x)[:20] for x in (f.get("tags") or []) if str(x).strip()][:8]
     if "people" in f:
@@ -412,7 +414,7 @@ def update(todo_id, fields):
         td = st["todos"].get(todo_id)
         if not td:
             raise ValueError("找不到这条待办")
-        allow = None if td.get("manual") else {"title", "deadline", "detail", "priority", "tags", "people"}
+        allow = None if td.get("manual") else {"title", "deadline", "detail", "priority", "tags", "people", "star"}
         f = _clean_fields({k: v for k, v in fields.items() if allow is None or k in allow}, cfg)
         moved = "deadline" in f and f["deadline"] != td.get("deadline")
         if moved:

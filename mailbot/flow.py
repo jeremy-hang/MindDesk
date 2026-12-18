@@ -73,6 +73,9 @@ def prepare(limit=BATCH):
             if t and t["status"] == "open":
                 keep(st, t, mark, r["draft"] if r and not r.get("switch") else None)
             engine.save_state(st)
+        if r and t and mark.get("act") != "skip":
+            from . import notices
+            notices.safe("confirm", f"AI 提前备好了「{t['title'][:30]}」的处理草稿，打开看看合不合适", {"mid": mid}, key=f"prep:{mid}")
         n += 1
     if n:
         engine.log(f"提前备好 {n} 封处理草稿（只在本机，没有存草稿箱）")
@@ -125,6 +128,9 @@ def dismissed(recs):
             engine.save_config(cfg)
     if new:
         engine.log("学到：以后不再提醒 " + "、".join(new))
+        from . import notices
+        for x in new:
+            notices.safe("system", f"学到一条规律：「{x[:30]}」这类邮件你连续几次都不用管，以后自动归到「仅供知悉」", {"view": "rules"}, key=f"skip:{x}")
     return new
 
 
