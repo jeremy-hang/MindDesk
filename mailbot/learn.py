@@ -6,7 +6,7 @@
 """
 import re
 
-from .analyzer import clean_subject
+from .analyzer import clean_subject, forward_title
 from .scenes import LABEL
 
 
@@ -74,6 +74,6 @@ def apply(res, rule, msg, cfg):
             res["todo"] = {"title": subj, "deadline": None, "deadline_text": "", "kind": "todo"}
     elif cat == "forward":
         res["forward"] = res.get("forward") or {"groups": [p["name"] for p in cfg.get("groups", [])], "note": ""}
-        res["todo"] = {"title": "转达：" + subj, "deadline": (res.get("todo") or {}).get("deadline"),
+        res["todo"] = {"title": forward_title(subj), "deadline": (res.get("todo") or {}).get("deadline"),
                        "deadline_text": (res.get("todo") or {}).get("deadline_text", ""), "kind": "forward"}
     return res

@@ -1842,10 +1842,10 @@ body.collapsed .aijobs em{display:block;position:absolute;top:2px;right:6px;font
 .tr .ibtn.star,.wnav .ibtn.star{border:0;background:none}
 
 /* 自动化页：左边一句话一条，右边详情和历史 */
-.aubox{display:grid;grid-template-columns:minmax(0,1fr) 420px;gap:14px;align-items:start}
+.aubox{display:grid;grid-template-columns:minmax(300px,360px) minmax(0,1fr);gap:14px;align-items:start}
 .aulist,.ausg{padding:2px 0}.ausg{margin-bottom:14px;border-color:color-mix(in srgb,var(--brand) 30%,var(--line))}
 .ausg .ph h2{display:flex;align-items:center;gap:6px}.ausg .ph h2 svg{width:15px;height:15px;color:var(--brand)}
-.aui{display:flex;align-items:center;gap:10px;padding:12px 18px;border-top:1px solid var(--line);cursor:pointer}.aulist .aui:first-child{border-top:0}
+.aui{display:flex;align-items:center;gap:10px;padding:9px 16px;border-top:1px solid var(--line);cursor:pointer}.aulist .aui:first-child{border-top:0}
 .aui:hover{background:var(--panel2)}.aui.on{background:var(--brandSoft)}
 .aut{flex:1;min-width:0;font-size:14px;line-height:1.6;overflow-wrap:anywhere}.aut small{display:block;color:var(--sub);font-size:12px}
 .auw{color:var(--sub);margin-right:6px}.aut div>.auw:not(:first-child){margin-left:6px}.aut b{font-weight:600}
@@ -1861,9 +1861,8 @@ body.collapsed .aijobs em{display:block;position:absolute;top:2px;right:6px;font
 .auhh{display:flex;align-items:center;gap:6px;padding:10px 18px 6px;font-size:13px;font-weight:600;color:var(--ink2)}.auhh em{font-style:normal;font-weight:400;color:var(--sub)}.auhh .sp{flex:1}
 details.auedit>summary{cursor:pointer;list-style:none}details.auedit>summary::before{content:'▸';color:var(--sub);margin-right:2px}details.auedit[open]>summary::before{content:'▾'}
 .auhl{padding:0 8px 10px}
-.aust{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;padding:6px 18px 4px}
-.aust>div{background:var(--panel2);border-radius:10px;padding:8px 10px;display:flex;flex-direction:column}.aust b{font-size:18px;font-variant-numeric:tabular-nums}.aust span{font-size:12px;color:var(--sub)}
-.ausub{padding:4px 18px 12px;font-size:12px;color:var(--sub)}
+.aust{display:flex;flex-wrap:wrap;gap:4px 16px;padding:2px 18px 0;font-size:12px;color:var(--sub)}.aust b{color:var(--ink);font-size:13px;font-variant-numeric:tabular-nums;margin-left:2px}
+.ausub{padding:2px 18px 12px;font-size:12px;color:var(--sub)}
 .auh{border-radius:8px}.auh0{padding:8px 10px;border-radius:8px;cursor:pointer}.auh0:hover{background:var(--panel2)}
 .auh1{display:flex;gap:8px;align-items:center;font-size:13px;min-width:0}.auhd{flex:none;color:var(--sub);font-variant-numeric:tabular-nums}.auhs{min-width:0;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .auh2{display:flex;gap:8px;align-items:center;font-size:12px;color:var(--ink2);margin-top:2px}.auh2 .mut{color:var(--sub)}
@@ -1876,7 +1875,26 @@ details.auedit>summary{cursor:pointer;list-style:none}details.auedit>summary::be
 .aulist .ph .sp{flex:1}
 .aupick summary{cursor:pointer;color:var(--brand);font-size:13px;margin:4px 0 8px}
 .aupi{display:flex;gap:10px;padding:7px 8px;border-radius:8px;cursor:pointer;font-size:13px}.aupi:hover{background:var(--panel2)}.aupi b{flex:none;font-weight:600}.aupi span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--ink2)}
+.chip.c-wait{display:inline-block;margin-top:4px;background:var(--amberSoft,#fff4e0);color:var(--amberInk,#a15c00)}
+.auflow{padding:4px 18px 8px}
+.aupipe{display:flex;align-items:stretch;gap:4px;margin:4px 0 10px}
+.aup{flex:1;min-width:0;display:flex;gap:7px;align-items:flex-start;background:var(--panel2);border-radius:10px;padding:8px 10px}
+.aup>i{flex:none;width:18px;height:18px;margin-top:1px;border-radius:50%;background:var(--brandSoft);color:var(--brand);font-style:normal;font-size:11px;font-weight:600;line-height:18px;text-align:center}
+.aup>div{min-width:0;font-size:12px;line-height:1.5}.aup b{display:block;font-size:13px;font-weight:600;overflow-wrap:anywhere}.aup span{display:block;color:var(--sub);overflow-wrap:anywhere}
+.aup.hot{background:var(--brandSoft)}.aup.hot>i{background:var(--brand);color:#fff}.aup.hot span{color:var(--brand);font-weight:600}
+.aua{flex:none;align-self:center;color:var(--chk);font-size:16px}
+.augt{border:1px solid var(--line);border-radius:8px;overflow:hidden;font-size:12px}
+.augh,.augr{display:grid;grid-template-columns:minmax(64px,.7fr) 1.3fr 1fr 1.3fr 28px;gap:10px;padding:6px 10px;align-items:baseline}
+.augh{background:var(--panel2);color:var(--sub)}.augr{border-top:1px solid var(--line)}.augr b{font-weight:600;font-size:13px}
+.augr span{min-width:0;overflow-wrap:anywhere}.augr em{font-style:normal;color:var(--sub)}.augr em.bad{color:var(--redInk)}
+.auflow>.tipline{font-size:12px;line-height:1.6;margin-top:6px}.auflow .tipline .lnk{margin:0 3px}
+.auai{border:1px solid color-mix(in srgb,var(--brand) 30%,var(--line));background:var(--brandSoft);border-radius:10px;padding:10px 12px;margin-bottom:14px}
+.auai>label{display:flex;align-items:center;gap:6px;font-size:13px;font-weight:600;color:var(--brand);margin-bottom:6px}.auai svg{width:14px;height:14px;vertical-align:-2px}
+.auai-in{display:flex;gap:8px;align-items:stretch}.auai-in textarea{flex:1;resize:vertical;min-height:44px;padding:8px 10px;border:1px solid var(--line);border-radius:8px;background:var(--panel);color:var(--ink);font:inherit;font-size:13px}
+.auai-r{display:flex;flex-direction:column;gap:2px;margin-top:8px;font-size:12px;line-height:1.6;color:var(--ink2)}.auai-r .bad{color:var(--redInk)}.auai-r .mut{color:var(--sub)}.auai-r .spinner{display:inline-block;margin-right:6px;vertical-align:-2px}
+.auai .tipline{font-size:12px;line-height:1.7}
 @media(max-width:1100px){.aubox{grid-template-columns:1fr}.audtl{position:static;max-height:none}}
+@media(max-width:700px){.aupipe{display:grid;grid-template-columns:1fr 1fr}.aua{display:none}.augh{display:none}.augr{grid-template-columns:1fr}}
 /* 消息抽屉 */
 .ntdr{position:fixed;top:12px;bottom:12px;width:380px;max-width:calc(100vw - 24px);z-index:var(--z-pop,60);display:flex;flex-direction:column;background:var(--panel);border:1px solid var(--line);border-radius:14px;box-shadow:0 18px 50px rgba(16,24,64,.22);overflow:hidden}
 .nth{display:flex;align-items:center;gap:10px;padding:14px 16px 8px}.nth b{font-size:16px}.nth .ibtn{width:28px;height:28px;font-size:18px;border:0}
@@ -1891,3 +1909,22 @@ details.auedit>summary{cursor:pointer;list-style:none}details.auedit>summary::be
 .ntfoot{padding:8px 16px;border-top:1px solid var(--line);font-size:12px;color:var(--sub)}
 @media(max-width:860px){.ntdr{left:12px;right:12px;width:auto}}
 .sctip{display:flex;gap:8px;align-items:center;margin:0 0 10px}.sctip svg{width:15px;height:15px;color:var(--brand);flex:none}.sctip span{flex:1}
+
+/* 自动化列表：一条两行，第一行是哪一类（主题关键词），第二行谁发来 › 做什么 */
+.aun{display:flex;align-items:center;gap:8px;min-width:0}.aun b{font-size:14px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.aun .chip{flex:none;margin:0}
+.aum{display:flex;align-items:center;gap:5px;font-size:12px;color:var(--sub);min-width:0}.aum span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.aum span:last-child{color:var(--ink2,var(--ink))}.aum i{font-style:normal;color:var(--chk)}
+.aui .aut small{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.audtl .hd{display:flex;align-items:flex-start;gap:10px}.audtl .hd .aut{flex:1}.auhdb{flex:none}
+.augr.off{color:var(--sub)}.augr.off b{text-decoration:line-through}
+.auown{font-style:normal;font-weight:500;font-size:11px;color:var(--brand);background:var(--brandSoft);border-radius:6px;padding:0 5px;margin-left:5px}
+.auedr{row-gap:8px;background:var(--panel2);align-items:center}.auedr input{width:100%;min-width:0;height:30px;font-size:12px;padding:4px 8px}
+.auedb{grid-column:1/-1;display:flex;align-items:center;gap:10px}.auedb .sp{flex:1}.auedb .ck{display:flex;gap:5px;align-items:center;color:var(--sub);white-space:nowrap}
+
+/* 修改这条：标签在左、内容在右，一行一项，不再整行大输入框 */
+.aufm .f{display:grid;grid-template-columns:72px minmax(0,520px);gap:12px;align-items:start;margin-bottom:10px}.aufm .f>label{padding-top:7px;color:var(--sub);font-size:13px}
+.aufm input,.aufm select{height:34px;font-size:13px}.aufm .auro{padding-top:6px}
+.aufm .aubtn{padding-left:84px;max-width:604px}
+.auaim{display:flex;gap:6px;align-items:flex-start;font-size:12px;color:var(--sub);line-height:1.5}.auaim input{height:auto;margin-top:2px}
+.auai-e{margin:2px 0 14px}.auai-r ul{margin:4px 0 6px 18px;padding:0}.auai-r li{margin:2px 0}.auai-r .bad,#au_kwp .bad{color:var(--redInk)}
+.auai-e .auai-in{align-items:center}.auai-e .auai-in>.i{flex:none;color:var(--brand)}.auai-e .auai-in input{flex:1;min-width:0;height:34px;background:var(--panel)}

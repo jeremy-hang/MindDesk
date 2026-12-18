@@ -987,7 +987,7 @@ def _learn_created(prep, out):
         engine.save_config(cfg)
 
 
-def auto(msg_id):
+def auto(msg_id, route=None):
     """定时扫描时自动生成（使用默认正文和默认附件）。怎么拆由 AI 分析；AI 没开、失败或拆不出能发的，就按规则来。"""
     def pick(prep):
         return [{"group": it["group"], "to": it["to"], "cc": it["cc"], "subject": it["subject"],
@@ -1007,6 +1007,9 @@ def auto(msg_id):
         except Exception as e:
             engine.log(f"AI 分析怎么拆失败，按规则拆：{e}")
             prepare(msg_id)
+    if route:                                             # 自动化里单独改过某几份发给谁
+        from .autorules import apply_route
+        items = apply_route(items, route)
     return create(msg_id, items)
 
 

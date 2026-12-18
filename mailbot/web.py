@@ -9,7 +9,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from . import REPO, __version__, boards, engine, flow, mail, osutil, briefing, forward, assistant, llm, mailer, manual, memory, plugins, scenes
-from .analyzer import real_attachments
+from .analyzer import forward_title, real_attachments
 
 STATIC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 
@@ -48,7 +48,6 @@ def route(path):
     return add
 
 
-FWD_PRE = re.compile(r"^(转达(省区)?|转发)[:：]\s*")          # 存的标题有「转达：」「转发：」两种写法，显示时统一成「转发：」
 
 
 @route("/api/late")
@@ -205,15 +204,31 @@ def _p_rules(body):
     op = body.get("op")
     if op == "add":
         r = autorules.add(str(body.get("action") or ""), str(body.get("msg_id") or "") or None, body.get("sender") or "",
-                          body.get("keyword") or "", body.get("to") or [])
+                          body.get("keyword") or "", body.get("to") or [], cc=body.get("cc") or [])
     elif op == "update":
         r = autorules.update(str(body.get("id") or ""), body.get("on"), bool(body.get("delete")))
     elif op == "find":
         r = autorules.find(str(body.get("msg_id") or ""))
     elif op == "edit":
-        r = autorules.edit(str(body.get("id") or ""), body.get("keyword"), body.get("action"), body.get("to"))
+        r = autorules.edit(str(body.get("id") or ""), body.get("keyword"), body.get("action"), body.get("to"), body.get("cc"))
     elif op == "history":
-        r = autorules.detail(str(body.get("id") or "") or None, str(body.get("sender") or ""), str(body.get("keyword") or ""))
+        r = autorules.detail(str(body.get("id") or "") or None, str(body.get("sender") or ""), str(body.get("keyword") or ""),
+                             str(body.get("action") or ""), body.get("to") or [], body.get("cc") or [])
+    elif op == "route":
+        r = autorules.set_route(str(body.get("id") or ""), body.get("group"), body.get("to") or [], body.get("cc") or [],
+                                bool(body.get("off")), bool(body.get("reset")))
+    elif op == "ai_match":
+        r = autorules.set_ai_match(str(body.get("id") or ""), bool(body.get("on")))
+    elif op == "ai_edit":
+        r = autorules.ai_edit(str(body.get("id") or ""), body.get("text") or "")
+    elif op == "apply":
+        r = autorules.apply(str(body.get("id") or ""), body.get("changes") or {})
+    elif op == "preview":
+        r = autorules.match_preview(body.get("sender") or "", body.get("keyword") or "")
+    elif op == "pattern":
+        r = autorules.pattern(str(body.get("msg_id") or ""))
+    elif op == "ai":
+        r = autorules.ai_draft(body.get("text") or "")
     elif op == "accept":
         r = autorules.accept(str(body.get("sid") or ""))
     elif op == "ignore":
@@ -239,7 +254,7 @@ def _todo_view(t, st, now, warn=None):
     last = max(msgs, key=lambda m: m["time"]) if msgs else None
     return {
         "id": t["id"], "kind": t["kind"], "kind_label": "手动添加" if t.get("manual") else briefing.KIND_LABEL.get(t["kind"], ""),
-        "title": (("转发：" + FWD_PRE.sub("", t["title"])) if t["kind"] == "forward" else t["title"]),
+        "title": forward_title(t["title"]) if t["kind"] == "forward" else t["title"],
         # 合并了多封邮件的：说明直接用这几封的总结（有 AI 写过的用 AI 的，没有就按提交人分组计数），不再只显示其中一封
         "detail": (_thread_digest(t, st, msgs) if len(msgs) > 1 else "") or t.get("detail") or "", "status": t["status"],
         "deadline": eff, "deadline_fmt": briefing.fmt_dl(t.get("deadline")),
@@ -698,7 +713,7 @@ def _enrich(v, t, st, cfg, dp):
     if t["id"] in dp:
         o, why = dp[t["id"]]
         ot = st["todos"].get(o) or {}
-        v["dupe"] = {"id": o, "why": why, "title": ot.get("title", ""), "manual": bool(ot.get("manual"))}
+        v["dupe"] = {"id": o, "why": why, "title": forward_title(ot.get("title", "")) if ot.get("kind") == "forward" else ot.get("title", ""), "manual": bool(ot.get("manual"))}
     v["log"] = t.get("log") or []
     if t.get("block"):
         v["block"] = t["block"]
@@ -723,18 +738,24 @@ def _code_ver():
 
 
 CODE_VER = _code_ver()
+BOOT = f"{os.getpid()}-{time.time():.3f}"   # 这次启动的编号：页面看到它变了，就知道重启好了
+RESTART = {"state": "", "wait": ""}        # 重启进度：waiting 在等操作做完 / cancelled 没重启
 _POSTS = [0]                  # 正在处理的写操作数量，重启前要等它们做完
 _POSTS_LOCK = threading.Lock()
 
 
 def _restart():
     """原地换成新代码：等扫描和进行中的操作结束，再用同一个进程号重新启动。"""
+    RESTART.update(state="waiting", wait="")
     for _ in range(240):
-        if not engine.SCAN_STATUS["running"] and _POSTS[0] == 0:
+        busy = engine.SCAN_STATUS["running"]
+        if not busy and _POSTS[0] == 0:
             break
+        RESTART["wait"] = "正在扫描邮件" if busy else f"还有 {_POSTS[0]} 个操作在进行"
         time.sleep(0.5)
     else:
-        engine.log("重启取消：还有操作没有完成")
+        RESTART.update(state="cancelled")
+        engine.log(f"重启取消：{RESTART['wait']}，两分钟内没做完")
         return
     time.sleep(0.5)           # 让刚才的响应先送到页面
     engine.log("重启后台，使用新版本")
@@ -781,7 +802,7 @@ def api_data():
     tv = lambda lst: [_enrich(_todo_view(t, st, now, warn), t, st, cfg, dp) for t in lst]
     from . import waits
     return {
-        "now": now.isoformat(), "ui_ver": _ui_ver(), "stale": _code_ver() != CODE_VER, "mail_kind": mail.kind(cfg), "win": osutil.WIN, "lang": cfg.get("lang") or "zh", "labels": scenes.labels(cfg), "tags": [t["name"] for t in scenes.scene(cfg).get("tags") or []], "update": _new_version(), "notices": _unread(), "last_scan": st.get("last_scan"), "stats": d["stats"], "tips": _tips(st, d, now),
+        "now": now.isoformat(), "ui_ver": _ui_ver(), "stale": _code_ver() != CODE_VER, "boot": BOOT, "mail_kind": mail.kind(cfg), "win": osutil.WIN, "lang": cfg.get("lang") or "zh", "labels": scenes.labels(cfg), "tags": [t["name"] for t in scenes.scene(cfg).get("tags") or []], "update": _new_version(), "notices": _unread(), "last_scan": st.get("last_scan"), "stats": d["stats"], "tips": _tips(st, d, now),
         "alerts": tv(d["alerts"]), "forwards": tv(d["forwards"]), "mine": tv(d["mine"]),
         "approves": tv(d["approves"]), "suspected": tv(d["suspected"]), "snoozed": tv(d["snoozed"]),
         "late": [{k: r.get(k) for k in ("id", "time", "subject", "sender_name", "summary", "category")} for r in engine.late_list(st)],
@@ -1820,6 +1841,8 @@ class H(BaseHTTPRequestHandler):
         if path == "/api/boards/file":                # 上传到看板的网页 / PDF / 图片，原样显示
             from urllib.parse import parse_qs, urlparse
             return self._board_file((parse_qs(urlparse(self.path).query).get("id") or [""])[0])
+        if path == "/api/ping":                      # 很轻的状态：重启时页面用它判断新后台起来没有
+            return self._send(200, {"boot": BOOT, "stale": _code_ver() != CODE_VER, "restart": RESTART})
         if path == "/api/scan_status":
             return self._send(200, engine.SCAN_STATUS)
         return self._send(404, {"error": "not found"})
@@ -2002,11 +2025,11 @@ def _auto_sync():
         except Exception as e:
             engine.log(f"定时生成总结出错：{e}")
         try:
+            from . import notices                         # 弹不弹系统通知跟着「设置 → 通知」走
             for r in mail.due_reminders():
                 when = dt.datetime.fromisoformat(r['start'])
-                mail.notify("MindDesk", r["subject"], f"{when:%m-%d %H:%M}")
-                from . import notices
-                notices.safe("remind", f"日程 {when.hour:02d}:{when.minute:02d} 开始：{r['subject'][:40]}", {"view": "agenda"}, key=f"cal:{r['subject']}|{r['start']}")
+                notices.safe("remind", f"日程 {when.hour:02d}:{when.minute:02d} 开始：{r['subject'][:40]}", {"view": "agenda"}, key=f"cal:{r['subject']}|{r['start']}",
+                             popup=True, sub=f"{when:%m-%d %H:%M}")
         except Exception as e:
             engine.log(f"日程提醒出错：{e}")
         try:
@@ -2041,9 +2064,8 @@ def _auto_sync():
                 if _OUTLOOK_WARNED["day"] != today:         # Outlook 没开：一天只提醒一次
                     _OUTLOOK_WARNED["day"] = today
                     engine.log("自动同步：Outlook 没有打开，本次跳过")
-                    mail.notify("MindDesk", "Outlook 没有打开，自动扫描暂停了。打开 Outlook 后会自动继续。", "自动扫描已暂停")
                     from . import notices
-                    notices.safe("system", "Outlook 没有打开，自动同步暂停了。打开 Outlook 后会自动继续", key=f"olpause:{today}")
+                    notices.safe("system", "Outlook 没有打开，自动同步暂停了。打开 Outlook 后会自动继续", key=f"olpause:{today}", popup=True, sub="自动同步已暂停")
                 continue
             _OUTLOOK_WARNED["day"] = None                   # Outlook 打开过，下次再关掉时重新提醒
             _kb_backfill()

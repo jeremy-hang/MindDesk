@@ -815,7 +815,7 @@ class 待办和自动规则(unittest.TestCase):
         # 规则只能生成草稿：扫描里走的是 make_forward_drafts / forward_to（只存草稿箱），不碰发送
         eng = _src("mailbot/engine.py")
         block = eng[eng.index("for mid, rule, subj in auto_forward:"):][:1500]
-        self.assertIn("make_forward_drafts(mid)", block)
+        self.assertIn("make_forward_drafts(mid,", block)
         self.assertNotIn("send", block.replace("notices", ""))
         self.assertNotIn("send", _src("mailbot/autorules.py").replace("sender", ""))
 
@@ -827,8 +827,10 @@ class 待办和自动规则(unittest.TestCase):
             autorules.add("forward_to", sender="su@test.cn", keyword="周报数据")      # 转给谁没写
         autorules.add("fyi", keyword="系统通知邮件")
         self.assertEqual(learn.find(self.cfg, "any@x.cn", "【系统通知邮件】1216")["category"], "fyi")
-        r = autorules.add("forward_to", sender="su@test.cn", keyword="周报数据", to=["wang@test.cn", "坏地址"])
-        self.assertEqual(next(x for x in self.cfg["auto_rules"] if x["id"] == r["id"])["to"], ["wang@test.cn"])
+        with self.assertRaises(ValueError):                                          # 认不出的不悄悄丢掉，免得少发一个人
+            autorules.add("forward_to", sender="su@test.cn", keyword="周报数据", to=["wang@test.cn", "坏地址"])
+        r = autorules.add("forward_to", sender="su@test.cn", keyword="周报数据", to=["wang@test.cn", "江苏对接"])   # 姓名也认得
+        self.assertEqual(next(x for x in self.cfg["auto_rules"] if x["id"] == r["id"])["to"], ["wang@test.cn", "0@test.cn"])
         autorules.add("star", sender="su@test.cn", keyword="周报数据")             # 同一类再设一次：替换，不叠两条
         self.assertEqual([x["action"] for x in self.cfg["auto_rules"]], ["star"])
         self.assertEqual(learn.find(self.cfg, "su@test.cn", "周报数据1223")["category"], "todo")
@@ -926,6 +928,155 @@ class 待办和自动规则(unittest.TestCase):
         n = autorules.edit(r["id"], keyword="周报", action="star")
         self.assertEqual([(x["id"], x["action"], x["kw"], x["runs"]) for x in self.cfg["auto_rules"]], [(n["id"], "star", "周报", 1)])   # 执行记录带过去
         self.assertEqual(len([x for x in self.cfg["learned_rules"] if x.get("by")]), 1)              # 旧的跟随规律一起删了
+
+    def test_一句话让AI新建自动化_只填表不保存(self):
+        from mailbot import autorules, llm
+        st = engine.load_state()
+        st["messages"]["h1"] = dict(st["messages"]["m1"], id="h1", subject="周报数据1209", time="2026-12-09T10:00:00")
+        engine.save_state(st)
+        ans = {"sender": "苏晴", "keyword": "周报", "action": "forward_to", "to": ["江苏对接"], "cc": ["9@nowhere", "不认识的人"], "say": "苏晴的周报转给江苏"}
+        with mock.patch.object(llm, "ask_json", return_value=ans) as ask:
+            r = autorules.ai_draft("苏晴每周的周报数据直接转给江苏对接")
+        self.assertEqual((r["sender"], r["keyword"], r["action"], r["to"], r["cc"], r["n"]),
+                         ("su@test.cn", "周报数据", "forward_to", ["0@test.cn"], [], 2))     # 人名换成邮箱；关键词换成比出来的不变部分；认不出的收件人丢掉
+        prompt = ask.call_args[0][1]
+        self.assertIn("苏晴每周的周报数据直接转给江苏对接", prompt)
+        self.assertIn("周报数据1216", prompt)                                  # 给 AI 看最近的发件人和主题
+        self.assertEqual(self.cfg.get("auto_rules") or [], [])                # 只是填好表，不直接保存
+        with mock.patch.object(engine, "ai_conf", lambda c=None: {"enabled": False}), self.assertRaises(ValueError):
+            autorules.ai_draft("随便")
+
+    def test_详情里写明每次怎么做_拆给谁_抄送谁_几封等你发(self):
+        from mailbot import autorules
+        r = autorules.add("split", "m1")
+        self.assertEqual(autorules.detail(r["id"])["plan"]["groups"], [])     # 还没拆过：说明按联系人分组拆
+        st = engine.load_state()
+        st["messages"]["m1"]["actions"] = [{"type": "relay", "draft_id": "d1", "state": "draft", "groups": ["江苏"], "to": ["old@test.cn"], "files": ["江苏.xlsx"]},
+                                           {"type": "relay", "draft_id": "d2", "state": "sent", "groups": ["浙江"], "to": ["1@test.cn"], "files": []}]
+        engine.save_state(st)
+        autorules.ran(r["id"], 2, "m1")
+        self.cfg["forward_cc"] = ["boss@test.cn"]
+        p = autorules.detail(r["id"])["plan"]
+        self.assertEqual([(g["name"], g["to"], g["cc"], g["files"]) for g in p["groups"]],
+                         [("江苏", ["江苏对接"], ["boss@test.cn"], ["江苏.xlsx"]), ("浙江", ["浙江对接"], ["boss@test.cn"], [])])   # 收件人按联系人里现在的分组
+        self.assertEqual(p["from"]["id"], "m1")
+        self.assertEqual(next(x for x in autorules.view()["items"] if x["id"] == r["id"])["wait"], 1)   # 列表里显示几封等你发
+        f = autorules.add("forward_to", sender="su@test.cn", keyword="周报数据", to=["0@test.cn"], cc=["1@test.cn", "0@test.cn"])
+        rule = next(x for x in self.cfg["auto_rules"] if x["id"] == f["id"])
+        self.assertEqual((rule["to"], rule["cc"]), (["0@test.cn"], ["1@test.cn"]))          # 抄送去掉和收件人重复的
+        g = autorules.detail(f["id"])["plan"]["groups"][0]
+        self.assertEqual((g["to"], g["cc"]), (["江苏对接"], ["浙江对接"]))
+
+    def test_流程里单独改某一份的收件人_只对这条生效_自动拆时照着用(self):
+        from mailbot import autorules, forward
+        r = autorules.add("split", "m1")
+        st = engine.load_state()
+        st["messages"]["m1"]["actions"] = [{"type": "relay", "draft_id": "d1", "state": "draft", "groups": ["江苏"], "to": ["0@test.cn"], "files": []},
+                                           {"type": "relay", "draft_id": "d2", "state": "draft", "groups": ["浙江"], "to": ["1@test.cn"], "files": []}]
+        engine.save_state(st)
+        autorules.set_route(r["id"], "江苏", to=["浙江对接"], cc=["x@test.cn"])      # 写姓名也认得
+        autorules.set_route(r["id"], "浙江", off=True)
+        g = {x["name"]: x for x in autorules.detail(r["id"])["plan"]["groups"]}
+        self.assertEqual((g["江苏"]["to"], g["江苏"]["cc"], g["江苏"]["own"]), (["浙江对接"], ["x@test.cn"], True))
+        self.assertTrue(g["浙江"]["off"])
+        with self.assertRaises(ValueError):
+            autorules.set_route(r["id"], "江苏", to=["没这个人"])                   # 认不出不猜
+        with self.assertRaises(ValueError):
+            autorules.set_route(r["id"], "江苏", to=[])
+        route = next(x for x in self.cfg["auto_rules"] if x["id"] == r["id"])["route"]
+        items = [{"group": "江苏", "to": ["0@test.cn"], "cc": []}, {"group": "浙江", "to": ["1@test.cn"], "cc": []}, {"group": "上海", "to": ["s@test.cn"], "cc": []}]
+        self.assertEqual([(i["group"], i["to"], i["cc"]) for i in autorules.apply_route(items, route)],
+                         [("江苏", ["1@test.cn"], ["x@test.cn"]), ("上海", ["s@test.cn"], [])])
+        with mock.patch.object(forward, "prepare", return_value={"items": [dict(i, subject="s", body="b", files=[], skip=False, selected=True) for i in items],
+                                                                  "ai_ready": False, "checks": [], "known": True}), \
+             mock.patch.object(forward, "create", side_effect=lambda mid, its: its):
+            self.assertEqual([i["group"] for i in engine.make_forward_drafts("m1", route)], ["江苏", "上海"])   # 扫描自动拆时用上
+        new = autorules.edit(r["id"], keyword=next(x for x in self.cfg["auto_rules"] if x["id"] == r["id"])["kw"] + "表")
+        self.assertEqual(next(x for x in self.cfg["auto_rules"] if x["id"] == new["id"])["route"], route)   # 改关键词不丢
+        autorules.set_route(new["id"], "江苏", reset=True)
+        self.assertNotIn("江苏", next(x for x in self.cfg["auto_rules"] if x["id"] == new["id"])["route"])
+
+    def test_跟AI说一句话改自动化_先列出改法_应用才生效(self):
+        from mailbot import autorules, llm
+        r = autorules.add("split", "m1")
+        st = engine.load_state()
+        st["messages"]["m1"]["actions"] = [{"type": "relay", "draft_id": "d1", "state": "draft", "groups": ["江苏"], "to": ["0@test.cn"], "files": []},
+                                           {"type": "relay", "draft_id": "d2", "state": "draft", "groups": ["浙江"], "to": ["1@test.cn"], "files": []}]
+        engine.save_state(st)
+        ans = {"groups": [{"name": "江苏", "cc_add": ["浙江对接"]}, {"name": "浙江", "off": True}, {"name": "火星", "to": ["x@test.cn"]},
+                          {"name": "江苏", "to_add": ["不认识"]}], "say": "江苏加抄送，浙江不发"}
+        with mock.patch.object(llm, "ask_json", return_value=ans) as ask:
+            x = autorules.ai_edit(r["id"], "江苏加抄送浙江对接，浙江这份不发")
+        self.assertIn("江苏｜江苏对接", ask.call_args[0][1])                    # 给 AI 看现在每份发给谁
+        self.assertEqual(x["changes"], ["江苏：发给 江苏对接，抄送 浙江对接", "浙江：以后不发"])
+        self.assertIn("火星", x["unsure"])
+        self.assertIn("不认识", x["unsure"])                                    # 认不出的不猜，告诉你
+        self.assertNotIn("route", next(a for a in self.cfg["auto_rules"] if a["id"] == r["id"]))   # 还没应用
+        autorules.apply(r["id"], x["apply"])
+        g = {y["name"]: y for y in autorules.detail(r["id"])["plan"]["groups"]}
+        self.assertEqual((g["江苏"]["cc"], g["浙江"]["off"]), (["浙江对接"], True))
+        with mock.patch.object(llm, "ask_json", return_value={"keyword": "周报", "say": ""}):
+            x = autorules.ai_edit(r["id"], "关键词改成周报")
+        new = autorules.apply(r["id"], x["apply"])
+        rule = next(a for a in self.cfg["auto_rules"] if a["id"] == new["id"])
+        self.assertEqual((rule["kw"], rule["route"]["浙江"]["off"]), ("周报", True))   # 换关键词，改过的收件人跟着走
+
+    def test_规则加AI_关键词没对上时AI认同一个人的同类邮件(self):
+        from mailbot import autorules, llm
+        r = autorules.add("split", "m1")
+        kw = next(a for a in self.cfg["auto_rules"] if a["id"] == r["id"])["kw"]
+        base = engine.load_state()["messages"]["m1"]
+        msgs = [dict(base, id="n1", subject="本周各区数据汇总", body="附件是本周数据，请分发"),       # 同一个人、主题换了说法
+                dict(base, id="n2", subject="周末聚餐通知", body="周六吃饭"),
+                dict(base, id="n3", subject="另一个人发的", sender="other@test.cn")]
+        with mock.patch.object(llm, "ask_json", return_value={"hits": [{"i": 0, "rule": "R0", "why": "同是周数据"}, {"i": 9, "rule": "R0"}]}) as ask:
+            hits = autorules.ai_match(self.cfg, msgs)
+        self.assertEqual({k: v[0]["id"] for k, v in hits.items()}, {"n1": r["id"]})
+        prompt = ask.call_args[0][1]
+        self.assertIn(kw, prompt)
+        self.assertNotIn("另一个人发的", prompt)                                 # 不是这个人发的不问 AI
+        with mock.patch.object(llm, "ask_json") as ask:                       # 关键词对得上的按规则，不问 AI
+            self.assertEqual(autorules.ai_match(self.cfg, [dict(base, id="n4")]), {})
+            ask.assert_not_called()
+        autorules.set_ai_match(r["id"], False)
+        with mock.patch.object(llm, "ask_json") as ask:                       # 关掉了就只按关键词
+            self.assertEqual(autorules.ai_match(self.cfg, msgs), {})
+            ask.assert_not_called()
+        st = engine.load_state()
+        st["messages"]["n1"] = dict(msgs[0], ai_rule=r["id"])
+        engine.save_state(st)
+        self.assertTrue(next(m for m in autorules.history(r["id"]) if m["id"] == "n1")["ai"])   # 详情里能看到 AI 认出的
+        eng = _src("mailbot/engine.py")
+        self.assertIn("autorules.ai_match(cfg, ordered)", eng)                # 扫描时用上
+        self.assertLess(eng.index("autorules.ai_match(cfg, ordered)"), eng.index("for m, res in zip(ordered, results):\n                if m[\"id\"] in st[\"messages\"]"))   # 在锁外问 AI
+
+    def test_用到大模型的地方都经过ai_conf(self):
+        """设置里的大模型存成「多个模型 + 当前用哪个」，直接拿 cfg["ai"] 给 llm 永远是没开 AI。"""
+        bad = []
+        for fn in sorted(os.listdir(os.path.join(ROOT, "mailbot"))):
+            if fn.endswith(".py") and fn != "engine.py":
+                for i, line in enumerate(_src(os.path.join("mailbot", fn)).splitlines(), 1):
+                    if re.search(r'llm\.\w+\([^)]*get\("ai"\)|^\s*ai\s*=\s*\S*\.get\("ai"\)', line):
+                        bad.append(f"{fn}:{i}")
+        self.assertEqual(bad, [])
+
+    def test_系统通知都跟着通知开关走(self):
+        """弹系统通知只走 notices.push(popup=True)，它会看「设置 → 通知」；别处直接弹就关不掉。"""
+        bad = []
+        for fn in sorted(os.listdir(os.path.join(ROOT, "mailbot"))):
+            if fn.endswith(".py") and fn not in ("notices.py", "osutil.py"):
+                src = _src(os.path.join("mailbot", fn))
+                for i, line in enumerate(src.splitlines(), 1):
+                    if re.search(r'(osutil|mail)\.notify\(', line) and not (fn == "engine.py" and 'cfg.get("notify", True)' in src):
+                        bad.append(f"{fn}:{i}")
+        self.assertEqual(bad, [])
+
+    def test_要转发的待办标题统一写转发(self):
+        from mailbot.analyzer import forward_title
+        for t in ("转达：周报", "转达省区：周报", "转发：周报", " 转达: 周报", "周报"):
+            self.assertEqual(forward_title(t), "转发：周报", t)
+        for fn in ("analyzer.py", "learn.py", "engine.py", "web.py"):
+            self.assertNotIn('"转达：" +', _src(os.path.join("mailbot", fn)), fn)
 
     def test_消息同一件事只记一次_已读_30天前的清掉(self):
         from mailbot import notices
