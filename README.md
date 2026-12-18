@@ -5,7 +5,7 @@
   <img src="mailbot/static/logo-full-light.png" width="300" alt="MindDesk">
 </picture>
 
-### 本地运行的 AI 邮件工作台：从收件箱里找出要办的事，把回复、转发、拆分都准备好，等你确认
+### 本地运行的 AI 邮件工作台<br>找出要办的事，备好回复、转发和拆分，由你确认后发出
 
 [![最新版本](https://img.shields.io/github/v/release/jeremy-hang/MindDesk?label=%E6%9C%80%E6%96%B0%E7%89%88%E6%9C%AC&color=4f46e5)](https://github.com/jeremy-hang/MindDesk/releases/latest)
 [![测试](https://github.com/jeremy-hang/MindDesk/actions/workflows/check.yml/badge.svg)](https://github.com/jeremy-hang/MindDesk/actions/workflows/check.yml)

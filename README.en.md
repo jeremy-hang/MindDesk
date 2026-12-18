@@ -5,7 +5,7 @@
   <img src="mailbot/static/logo-full-light.png" width="300" alt="MindDesk">
 </picture>
 
-### A local-first AI email workbench. It finds the work in your inbox and prepares every reply, forward and split for you to approve.
+### A local-first AI email workbench<br>It finds the work in your inbox and prepares every reply, forward and split for you to approve
 
 [![Latest release](https://img.shields.io/github/v/release/jeremy-hang/MindDesk?color=4f46e5)](https://github.com/jeremy-hang/MindDesk/releases/latest)
 [![Tests](https://github.com/jeremy-hang/MindDesk/actions/workflows/check.yml/badge.svg)](https://github.com/jeremy-hang/MindDesk/actions/workflows/check.yml)
