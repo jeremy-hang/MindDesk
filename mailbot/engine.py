@@ -11,7 +11,7 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 
 from . import mail, osutil
-from .analyzer import CAT_LABEL, SELF_SUBJECTS, analyze, clean_subject, is_self_mail, strip_quoted
+from .analyzer import CAT_LABEL, SELF_SUBJECTS, analyze, clean_subject, forward_title, is_self_mail, strip_quoted
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 HOME = os.environ.get("MINDDESK_HOME") or ROOT          # 你的数据和设置放哪：默认和程序放一起；演示模式用单独的文件夹
@@ -799,6 +799,21 @@ def _scan(full, progress, dry_run=False):
                 library.add([library.card_from(m, r) for m, r in zip(ordered, results) if not is_self_mail(m, cfg)])
             except Exception as e:
                 log(f"写资料库失败：{e}")
+        # 规则 + AI：关键词没对上、但发件人是某条自动化管的人，让 AI 看是不是同一类；认出来就按那条自动化的分类处理
+        ai_hits = {}
+        if ai_on and ordered and not first_run and not dry_run:
+            try:
+                from . import autorules, learn
+                ai_hits = autorules.ai_match(cfg, ordered)
+                for m, res in zip(ordered, results):
+                    if m["id"] in ai_hits:
+                        r, why = ai_hits[m["id"]]
+                        learn.apply(res, {"category": autorules.ACTIONS[r.get("action", "split")][1], "example": r.get("kw")}, m, cfg)
+                        ev = f"AI 认出是「{r.get('kw')}」这一类" + (f"：{why}" if why else "")
+                        res["evidence"], res["reason"] = [ev] + (res.get("evidence") or [])[1:3], ev
+            except Exception as e:
+                log(f"AI 判断自动化失败，只按关键词：{e}")
+                ai_hits = {}
         with _lock:
             st = load_state()
             for m, res in zip(ordered, results):
@@ -841,7 +856,9 @@ def _scan(full, progress, dry_run=False):
                             td["status"] = "suspected"
                             td["suspect_reason"] = "首次导入的历史邮件（超过 7 天），请确认是否已经处理"
                     from . import autorules
-                    rule = None if first_run else autorules.match(cfg, m)
+                    rule = None if first_run else (autorules.match(cfg, m) or (ai_hits.get(m["id"]) or (None,))[0])
+                    if rule and m["id"] in ai_hits:
+                        rec["ai_rule"] = rule["id"]
                     if rule and rule.get("action") == "star" and is_new:
                         td["star"] = True                       # 你设的自动化：这类邮件一来就标重点
                         starred.append((rule["id"], td["id"], td["title"], m["id"]))
@@ -1003,7 +1020,7 @@ def _scan(full, progress, dry_run=False):
         why = "按你设的自动化" if rid else "按「要转发的邮件自动写好草稿」"
         try:
             SCAN_STATUS["msg"] = "正在生成转发草稿……"
-            r = autorules.forward_to(mid, rule) if rule and rule.get("action") == "forward_to" else make_forward_drafts(mid)
+            r = autorules.forward_to(mid, rule) if rule and rule.get("action") == "forward_to" else make_forward_drafts(mid, (rule or {}).get("route"))
             n = len({d.get("draft_id") for d in r.get("drafts", [])})
             drafts += len(r.get("drafts", []))
             if rid:
@@ -1063,10 +1080,10 @@ def text_to_html(text):
             + "".join(out) + "</div>")
 
 
-def make_forward_drafts(msg_id):
-    """定时扫描自动生成：默认正文 + 默认附件（只存草稿箱）。"""
+def make_forward_drafts(msg_id, route=None):
+    """定时扫描自动生成：默认正文 + 默认附件（只存草稿箱）。route：自动化里单独改过的收件人。"""
     from . import forward
-    return forward.auto(msg_id)
+    return forward.auto(msg_id, route)
 
 
 def backfill_evidence():
@@ -1114,8 +1131,8 @@ def _reapply(st, rec, m, res, created_ids):
         if res["todo"].get("deadline") and not td.get("deadline"):
             td["deadline"], td["deadline_text"] = res["todo"]["deadline"], res["todo"].get("deadline_text")
         nt = res["todo"]["title"] or td["title"]
-        if td["kind"] == "forward" and not nt.startswith("转达"):
-            nt = "转达：" + nt
+        if td["kind"] == "forward":
+            nt = forward_title(nt)
         td["title"] = nt
     elif not res.get("todo") and td and td["status"] == "open":
         td["status"] = "suspected"
@@ -1244,7 +1261,7 @@ def set_category(msg_id, category, learn_it=True, unlearn=False):
             if td and td["status"] != "done":
                 close_tid = td["id"]
             kind = "forward" if category == "forward" else "todo"
-            title = ("转达：" if kind == "forward" else "") + _cs(rec["subject"])
+            title = forward_title(_cs(rec["subject"])) if kind == "forward" else _cs(rec["subject"])
             msg = _msg_of(rec)
             from . import dates
             try:

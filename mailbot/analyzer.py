@@ -42,6 +42,14 @@ NOISE_IMG = re.compile(r"^(image\d+|~WRD\d+|Outlook-.*|reply_\d+.*)\.(png|jpe?g|
 PREFIX = re.compile(r"^\s*((回复|答复|转发|RE|FW|FWD|Re|Fw|Fwd)\s*[:：]\s*)+", re.I)
 
 
+FWD_PREFIX = re.compile(r"^\s*(转达(省区)?|转发)\s*[:：]\s*")
+
+
+def forward_title(t: str) -> str:
+    """要转发的事，待办标题统一写成「转发：主题」（以前存过「转达：」「转达省区：」，读到也换掉）。"""
+    return "转发：" + FWD_PREFIX.sub("", t or "")
+
+
 def clean_subject(s: str) -> str:
     return PREFIX.sub("", s or "").strip()
 
@@ -156,7 +164,7 @@ def analyze_rules(msg: dict, cfg: dict) -> dict:
         note = _first_sentence_with(body, fwd + action) or csubj
         res.update(category="forward", priority=1 if deadline else 2)
         res["forward"] = {"groups": att_provs or [p["name"] for p in provs_cfg], "note": note}
-        res["todo"] = {"title": "转达：" + csubj, "deadline": deadline.isoformat() if deadline else None,
+        res["todo"] = {"title": forward_title(csubj), "deadline": deadline.isoformat() if deadline else None,
                        "deadline_text": dl_text}
     elif approve and (to_me or vip):
         res.update(category="todo", priority=2, reason="审批类提醒")
@@ -308,8 +316,8 @@ def analyze_ai(msg: dict, cfg: dict, base: dict) -> dict:
     dl = dl or (base["todo"] or {}).get("deadline")
     if cat in ("todo", "forward"):
         title = j.get("todo_title") or clean_subject(msg.get("subject", ""))
-        if cat == "forward" and not title.startswith("转达"):
-            title = "转达：" + title
+        if cat == "forward":
+            title = forward_title(title)
         res["todo"] = {"title": title, "deadline": dl, "deadline_text": j.get("deadline_text") or "",
                        "detail": (base.get("todo") or {}).get("detail", "")}
     else:

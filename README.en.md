@@ -64,6 +64,10 @@ When a master sheet needs to go out to several teams, MindDesk works out which c
 
 If you split, forward or star the same kind of email from the same person every time, MindDesk compares those subjects, keeps the part that stays the same (dates, numbers and rounds drop out on their own) and suggests handling that kind automatically. With AI on, the model reviews the suggestions and explains each one.
 
+You can also just tell the AI: "split Alex's weekly sales report by department and send each part to its owner". It works out the sender, subject and action, and fills them in for you to confirm. Each automation spells out its steps: how many parts, who gets each one, who is copied and which attachment goes with it. You can change the recipients and CC of any part, or just tell the AI "CC Sam on the East part".
+
+Matching combines rules and AI. A subject keyword match is handled by the rule, fast and exact. When the same person sends the same kind of email under a different subject, the AI decides whether it belongs, and marks it "AI match".
+
 Drafts made by automations wait in one place. Preview each one, then send them all at once after confirming. Every automation shows its past emails, what it did and what was sent.
 
 ![Automation](docs/images/automation-en.png)

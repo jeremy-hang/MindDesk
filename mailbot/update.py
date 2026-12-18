@@ -136,9 +136,8 @@ def daily():
         return
     _state["next"] = time.time() + 6 * 3600
     if i["new"] and (cfg.get("update") or {}).get("told") != i["tag"]:
-        osutil.notify("MindDesk", f"有新版本 {i['latest']}，到「设置 → 版本更新」里查看")
-        from . import notices
-        notices.safe("system", f"有新版本 {i['latest']}，到「设置 → 版本更新」里点一下就能更新", {"set": "版本更新"}, key=f"ver:{i['tag']}")
+        from . import notices                         # 弹不弹系统通知跟着「设置 → 通知」走
+        notices.safe("system", f"有新版本 {i['latest']}，到「设置 → 版本更新」里点一下就能更新", {"set": "版本更新"}, key=f"ver:{i['tag']}", popup=True)
         with engine._lock:
             cfg = engine.load_config()
             cfg.setdefault("update", {})["told"] = i["tag"]
