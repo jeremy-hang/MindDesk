@@ -8,7 +8,7 @@
   python3 run.py briefing      立即生成晨报（草稿 + 打开网页）
   python3 run.py serve         启动看板服务
   python3 run.py install       安装：看板常驻（开机自动启动，按设置的间隔自动扫描）
-  python3 run.py uninstall     卸载看板常驻
+  python3 run.py uninstall     卸载：退出后台、取消开机启动，再问要不要删除本机数据
   python3 run.py demo [场景]  演示：虚构邮箱，不用填任何东西，不碰你的数据（场景：pm、teacher、sales、hr、service、freelancer）
   python3 run.py check         自动检查：改完代码后核对以前出过的问题有没有再出现（不联网、不碰邮箱和数据）
 """
@@ -23,10 +23,12 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 if sys.argv[1:2] == ["demo"]:                       # 演示用单独的数据文件夹，要在载入程序前定好
     os.environ["MINDDESK_HOME"] = os.environ.get("MINDDESK_DEMO_HOME") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "demo")
     os.environ.pop("MAILBOT_STATE", None)
-from mailbot import engine, osutil  # noqa: E402
+from mailbot import engine, osutil, place  # noqa: E402
 
 
 def _port():
+    if place.missing() or not os.path.exists(engine.CONFIG):       # 还没设置过：别为了看端口就建出一份空设置
+        return 8765
     return engine.load_config().get("web_port", 8765)
 
 
@@ -45,8 +47,15 @@ def _post(path, data=None):
 
 
 def ensure_server():
+    if not _take_over():
+        return False
     if _server_up():
         return True
+    if _ours():                     # 后台还在、却没有回应：多等一会，仍不回应就结束它，不然新的占不到端口
+        if _wait_up(5):
+            return True
+        _kill()
+        _wait_down(5)
     from mailbot import schedule
     schedule.install_web(engine.load_config())
     for _ in range(20):
@@ -61,6 +70,102 @@ def ensure_server():
     return False
 
 
+def _wait_up(secs):
+    for _ in range(secs * 2):
+        if _server_up():
+            return True
+        time.sleep(0.5)
+    return False
+
+
+def _ours():
+    """占着端口的本程序后台进程（别的程序不算）。"""
+    me = os.path.abspath(__file__).lower()
+    return [pid for pid, cmd in osutil.listeners(_port()) if me in cmd.lower() and "serve" in cmd]
+
+
+def _others():
+    """占着端口的、别的文件夹里的 MindDesk（多半是以前下载的旧版）：[(进程号, 文件夹)]，文件夹已经删了的是空。"""
+    import socket
+    from mailbot import schedule
+    try:                            # 端口上什么都没有就不用细查（在 Windows 上查进程要一两秒）
+        socket.create_connection(("127.0.0.1", _port()), timeout=2).close()
+    except OSError:
+        return []
+    out, mine = [], os.path.dirname(os.path.abspath(__file__))
+    for pid, cmd in osutil.listeners(_port()):
+        d = schedule.folder_of(cmd)
+        if d and not place._same(d, mine):
+            out.append((pid, d))
+        elif not d and mine.lower() not in cmd.lower() and re.search(r'run\.py"*\s+serve\b', cmd) and _looks_ours():
+            out.append((pid, ""))
+    return out
+
+
+def _looks_ours():
+    """端口上回应的是不是 MindDesk 的页面。"""
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{_port()}/", timeout=3) as r:
+            return b"<title>MindDesk" in r.read(3000)
+    except Exception:
+        return False
+
+
+def _stop_others():
+    """让别的文件夹里的 MindDesk 退出。没有就直接算成功。"""
+    old = _others()
+    if not old:
+        return True
+    from mailbot import schedule
+    try:                            # 新一些的版本会先把手上的草稿写完再退出
+        _post("/api/quit")
+        _wait_down(22)
+    except Exception:
+        pass
+    schedule.stop_web()
+    for pid, _ in _others():        # 重新认一遍：只结束确认是 MindDesk 的
+        try:
+            os.kill(pid, 15)
+        except OSError:
+            pass
+    return _wait_down(8) and not _others()
+
+
+def _take_over():
+    """新版下载到另一个文件夹时：关掉还在运行的旧版，并接着用旧版的设置和数据。"""
+    from mailbot import schedule
+    old = _others()
+    was = next((d for _, d in old if d), "")
+    if old:
+        print("另一个文件夹里的 MindDesk 正在运行，先关掉它：" + (was or "（那个文件夹已经删了）"))
+        if not _stop_others():
+            print("旧的没有关掉。请重启电脑后，再双击这个文件夹里的「启动MindDesk」。")
+            return False
+    if not place.fresh():
+        return True
+    was = was or schedule.registered()
+    if was and place.home_of(was) and not place._same(was, engine.ROOT):
+        print("正在沿用原来的设置和数据（原来的文件夹不动）：" + was)
+        try:
+            place.adopt(was)
+        except (OSError, ValueError) as e:
+            print(f"没有复制成功：{e}\n先不打开新版，免得从头开始。原来的数据没有动。")
+            return False
+        engine.HOME = engine._home()
+        engine.DATA, engine.CONFIG = os.path.join(engine.HOME, "data"), os.path.join(engine.HOME, "config.json")
+        engine.STATE = os.path.join(engine.DATA, "state.json")
+    return True
+
+
+def _kill():
+    import signal
+    for pid in _ours():
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+
+
 def _wait_down(secs):
     for _ in range(secs * 2):
         if not _server_up():
@@ -70,25 +175,21 @@ def _wait_down(secs):
 
 
 def stop_server():
-    """关闭看板。先停常驻服务；如果是直接后台启动的，确认是本程序后再结束它。"""
+    """关闭看板。先请它自己退出（正在扫描也能停），不回应再结束进程。"""
+    if not _stop_others():
+        return False
+    try:
+        _post("/api/quit")
+        if _wait_down(22):
+            return True
+    except Exception:               # 旧版后台没有这个接口，或者已经卡住
+        pass
     from mailbot import schedule
     schedule.stop_web()
-    if _wait_down(8):
+    if osutil.MAC and _wait_down(5):
         return True
-    import signal
-    me = os.path.abspath(__file__)
-    for pid, cmd in osutil.listeners(_port()):
-        if me.lower() in cmd.lower() and "serve" in cmd:
-            os.kill(pid, signal.SIGTERM)
-    return _wait_down(5)
-
-
-def _scanning():
-    try:
-        with urllib.request.urlopen(f"http://127.0.0.1:{_port()}/api/scan_status", timeout=2) as r:
-            return bool(json.loads(r.read().decode()).get("running"))
-    except Exception:
-        return False
+    _kill()
+    return _wait_down(5) and not _ours()
 
 
 def _stale():
@@ -101,20 +202,14 @@ def _stale():
 
 
 def toggle():
+    if _others():                   # 运行着的是别处的旧版：换成这一份，而不是只关掉
+        open_board()
+        return
     if not _server_up():
         print("正在打开 MindDesk……")
         open_board()
         return
     stale = _stale()
-    if _scanning():
-        print("MindDesk 正在扫描邮件，等它完成再继续（最多等 2 分钟）……")
-        for _ in range(60):
-            if not _scanning():
-                break
-            time.sleep(2)
-        else:
-            print("还没扫描完，这次先不动它。请过一会儿再双击。")
-            return
     if stale:
         print("MindDesk 有更新，正在重启……")
         if stop_server():
@@ -128,10 +223,11 @@ def toggle():
 
 def open_board():
     if not ensure_server():
-        print("没有启动成功，请再试一次。")
+        who = [cmd.strip()[:120] for _, cmd in osutil.listeners(_port())]
+        print("没有启动成功，请再试一次。" + (f"\n端口 {_port()} 正被这个程序占用：{who[0]}" if who else ""))
         return
     try:
-        _post("/api/scan")
+        _post("/api/scan", {"auto": True})
     except Exception:
         pass
     osutil.open_path(f"http://127.0.0.1:{_port()}")
@@ -176,11 +272,51 @@ def demo(scene="pm"):
     web.serve(port)
 
 
+def uninstall():
+    from mailbot import schedule
+    print("正在退出 MindDesk……")
+    ok = not (_server_up() or _ours() or _others()) or stop_server()
+    schedule.uninstall()
+    print("已取消开机启动。")
+    if not ok:
+        print("后台没有退出成功，数据没有动。请重启电脑，再运行一次卸载。")
+        return
+    print("后台已退出。")
+    if place.missing():
+        print(f"数据文件夹现在找不到，没有动它：{engine.HOME}")
+    elif sys.stdin and sys.stdin.isatty():
+        print("\n要不要把本机数据也删掉？位置：" + engine.HOME + "\n包括待办、资料库、下载的附件、邮箱授权码和 AI 密钥。删除后不能恢复，邮箱里的邮件不受影响。")
+        if input("输入「删除」并回车就删掉；直接回车则保留：").strip() == "删除":
+            import shutil
+            shutil.rmtree(engine.DATA, ignore_errors=True)
+            if os.path.exists(engine.CONFIG):
+                os.remove(engine.CONFIG)
+            if os.path.exists(engine.POINTER) and not os.path.exists(engine.DATA):
+                os.remove(engine.POINTER)
+            if osutil.MAC:
+                shutil.rmtree(schedule.LOG_DIR, ignore_errors=True)
+            print("没有删干净，请关掉打开着的附件，再手动删除 data 文件夹。" if os.path.exists(engine.DATA) else "本机数据已删除。")
+        else:
+            print("数据保留着，以后还能接着用。")
+    print("\n最后把整个 MindDesk 文件夹删掉，就卸载干净了：" + engine.ROOT)
+
+
 def main():
     osutil.setup()
     cmd = sys.argv[1] if len(sys.argv) > 1 else "open"
     if cmd == "demo":
         return demo(*sys.argv[2:3])
+    if place.missing() and cmd == "serve":                 # 开机时移动硬盘、网络盘可能还没连上：等它，不能当成新用户从头开始
+        for i in range(10 ** 9):
+            if i == 12:
+                osutil.notify("MindDesk 还没启动", f"找不到数据文件夹：{engine.HOME}")
+            time.sleep(5)
+            if not place.missing():
+                break
+    if place.missing() and cmd not in ("uninstall", "check"):
+        print(f"找不到数据文件夹：{engine.HOME}\n如果它在移动硬盘或网络盘上，请先连好再打开。\n"
+              f"如果已经不要那份数据了，删掉这个文件就会从头开始：{engine.POINTER}")
+        return
     if cmd == "serve":
         from mailbot import web
         web.serve(_port())
@@ -204,12 +340,11 @@ def main():
         sys.exit(max(subprocess.call([sys.executable, os.path.join(here, f)]) for f in sorted(os.listdir(here)) if re.fullmatch(r"test_\w+\.py", f)))
     elif cmd == "install":
         from mailbot import schedule
-        cfg = engine.load_config()
+        cfg = dict(engine.load_config(), autostart=True)
+        engine.save_config(cfg)
         print("看板常驻：", "成功" if schedule.install_web(cfg) else "失败")
     elif cmd == "uninstall":
-        from mailbot import schedule
-        schedule.uninstall()
-        print("已卸载看板常驻")
+        uninstall()
     else:
         print(__doc__)
 

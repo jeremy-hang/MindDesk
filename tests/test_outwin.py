@@ -343,6 +343,99 @@ class 经典版Outlook(unittest.TestCase):
         self.assertEqual(len(outwin.list_accounts()), 2)
         self.assertEqual(ran, [])                              # 已经放弃的操作不会过后又偷偷执行
 
+    def test_弹出安全提示_说明原因并停下_本人点同步才再读(self):
+        import threading
+        self.inbox("E1", Subject="好的")
+        ev = threading.Event()
+        stuck = outwin._com(30, bulk=True)(lambda ns: ev.wait(20))
+        with mock.patch.object(outwin, "dialog_open", lambda: True), mock.patch.object(outwin, "GIVE_UP", 0):
+            with self.assertRaisesRegex(outwin.Blocked, "安全提示"):
+                stuck()
+        ev.set()
+        self.assertTrue(outwin.held())
+        with self.assertRaises(outwin.Blocked):                # 后台自己来读：直接拒绝，不去碰 Outlook
+            list(mail_iter())
+        self.assertTrue(outwin.list_accounts())                # 本人单独的操作照常
+        outwin.resume()
+        self.assertEqual(len([m for b in mail_iter() for m in b]), 1)
+        outwin.settled(False)
+        self.assertTrue(outwin.held())                         # 没顺利读完：继续暂停
+        outwin.resume()
+        outwin.settled(True)
+        self.assertFalse(outwin.held())
+        self.assertEqual(len([m for b in mail_iter() for m in b]), 1)
+
+    def test_点了拒绝_不能存下残缺的邮件(self):
+        class 拒绝(Exception):
+            hresult, excepinfo = -2147352567, (0, "Outlook", "操作被中止", None, 0, -2147467260)
+
+        class M(Mail):
+            @property
+            def Body(self):
+                raise 拒绝()
+
+            @Body.setter
+            def Body(self, v):
+                pass
+        self.inbox("E1")
+        bad = M(self.box, self.box.f[outwin.F_INBOX], "E1")
+        self.box.items["E1"] = bad
+        with self.assertRaises(outwin.Blocked):
+            list(mail_iter())
+        self.assertTrue(outwin.held())
+
+    def test_开机启动_用系统启动项并清掉旧脚本(self):
+        from mailbot import schedule
+        reg, old = {}, os.path.join(self.tmp.name, "MindDesk.vbs")
+
+        class K:
+            __enter__ = lambda s: s
+            __exit__ = lambda s, *a: None
+
+        def drop(k, n):
+            if n not in reg:
+                raise FileNotFoundError
+            del reg[n]
+        fake = O(HKEY_CURRENT_USER=1, REG_SZ=1, CreateKey=lambda *a: K(), SetValueEx=lambda k, n, z, t, v: reg.update({n: v}), DeleteValue=drop)
+        open(old, "w").close()
+        with mock.patch.dict(sys.modules, winreg=fake), mock.patch.object(osutil, "WIN", True), mock.patch.object(osutil, "MAC", False), \
+                mock.patch.object(schedule, "_win_old", lambda: old):
+            schedule.set_autostart(True)
+            self.assertIn("run.py", reg["MindDesk"])
+            self.assertFalse(os.path.exists(old))
+            schedule.set_autostart(False)
+            schedule.set_autostart(False)
+            self.assertEqual(reg, {})
+
+    def test_清理缓存只动能重新生成的(self):
+        d = self.tmp.name
+        keep = ["attachments/1/拆分/a", "attachments/2/原件/a", "backup/2026-01-01/state.json", "backup/程序-1.0.10/a", "backup/程序-升级前-12/a", "library.db"]
+        gone = ["attachments/2/拆分/a", "attachments/2/正文图片/a", "backup/程序-1.0.9/a"]
+        for p in gone + keep:
+            p = os.path.join(d, p)
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            with open(p, "w") as f:
+                f.write("x" * 100)
+        os.utime(os.path.join(d, "backup", "程序-1.0.9"), (1, 1))
+        with mock.patch.object(engine, "load_state", lambda: {"messages": {"1": {}}}), mock.patch.object(engine, "LOG", os.path.join(d, "run.log")):
+            self.assertGreaterEqual(engine.clean_now(), 200)
+        self.assertEqual([p for p in keep + gone if os.path.exists(os.path.join(d, p))], keep)
+
+    def test_程序备份不会把每天的备份挤掉(self):
+        root = os.path.join(self.tmp.name, "backup")
+        for i in range(9):
+            os.makedirs(os.path.join(root, f"程序-1.0.{i}"))
+            os.makedirs(os.path.join(root, f"2026-01-0{i + 1}"))
+        with mock.patch.object(engine, "clean_caches", lambda *a: 0), mock.patch.object(engine, "LOG", os.path.join(self.tmp.name, "run.log")):
+            dst = engine.daily_backup()
+        self.assertTrue(os.path.isdir(dst))
+        self.assertEqual(len([x for x in os.listdir(root) if x.startswith("2")]), 7)
+        self.assertEqual(len([x for x in os.listdir(root) if x.startswith("程序")]), 9)
+
+    @unittest.skipUnless(osutil.WIN, "只在 Windows 上跑")
+    def test_真实的窗口检查不报错(self):
+        self.assertFalse(outwin.dialog_open())
+
     def test_还没连邮箱时也叫得出软件的名字(self):
         with mock.patch.object(mail, "kind", lambda *a: "imap"):
             for x in ("读取 Outlook 经典版", "读取旧版 Outlook", "关掉「新 Outlook」开关", "「Outlook（classic）」"):

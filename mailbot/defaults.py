@@ -5,12 +5,13 @@ import copy
 # 保存设置时一律用服务器上最新的值，免得页面上开着的旧数据把它们盖回去。
 # 新加一个由程序写入的配置项，要放进这里；设置页自己编辑的放进 SETTINGS_KEYS。检查会核对两边都没漏。
 SERVER_KEYS = ("directory", "groups", "all_regions", "group_merge", "relay_cc_default", "split_memory",
-               "setup_done", "allow_send_after_confirm", "learned_rules", "boards", "home", "sent_folder_id", "calendar_id", "account",
+               "setup_done", "allow_send_after_confirm", "allow_auto_send", "learned_rules", "boards", "home", "sent_folder_id", "calendar_id", "account",
                "mail", "switch_from", "update", "scene", "tpl_by_scene", "lang", "signature_name", "signature_text",
-               "auto_rules", "auto_ignored", "scene_ai")
+               "auto_rules", "auto_ignored", "scene_ai", "autostart")
 SETTINGS_KEYS = ("ai", "my_role", "reply_templates", "low_priority_subjects", "summary_mail")
 
 DEFAULT_CONFIG = {
+    "autostart": True,            # 登录电脑后自动在后台运行
     "setup_done": False,          # 首次使用向导是否完成
     "account": "",                # Outlook 里的邮箱账号（向导里选）
     "my_name": "",
@@ -45,6 +46,7 @@ DEFAULT_CONFIG = {
     "low_priority_senders": [],
     "auto_draft_recent_hours": 48,
     "allow_send_after_confirm": False,
+    "allow_auto_send": False,     # 自动发送的总开关；每条自动化还要单独打开（见 autorules.set_send）
     "notify": True,
     "weekly_summary": {"enabled": True, "weekday": 4, "time": "14:00"},
     "summary_mail": {"method": "outlook", "enabled": False},

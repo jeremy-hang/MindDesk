@@ -1,6 +1,7 @@
 """自动化：新邮件到了自动做什么，一句话一条——「当 谁 发来 什么样的邮件 → 就 做什么」。
 
-- 动作最多做到「放进草稿箱」，绝不自动发送；每执行一次在「消息」里留一条；
+- 默认最多做到「放进草稿箱」；每执行一次在「消息」里留一条。「转发给某人」和「自动拆分」可以直接发出，但要本人打开总开关、
+  再给这一条单独打开并核对收件人（见 set_send）；拆分只要有一点疑问，整批都留在草稿箱。AI 改不了这两个开关；
 - 分类类的动作（算待办 / 不提醒 / 低优先级）存在 learned_rules 里，和「从你的操作里学到的」是同一套，所以列表里一起显示；
 - 会生成草稿或标重点的动作（自动拆分、转给某人、标为重点）存在 auto_rules 里，扫描新邮件时执行；
 - 建议：把最近的邮件按「谁 + 主题里不变的那段」分类（不变的那段是几封邮件主题比出来的，不靠写死的日期格式、词表），
@@ -20,7 +21,7 @@ from .analyzer import clean_subject
 MAX = 100
 # 动作：标签、分类（写进 learned_rules 的）、是否在 auto_rules 里执行
 ACTIONS = {
-    "split": ("自动拆好，放进草稿箱", "forward", True),
+    "split": ("拆分给各人，放进草稿箱", "forward", True),
     "forward_to": ("转发给 {to}，放进草稿箱", "forward", True),
     "star": ("加进待办，标为重点", "todo", True),
     "todo": ("加进待办", "todo", False),
@@ -336,7 +337,8 @@ def edit(rid, keyword=None, action=None, to=None, cc=None):
         if n and ar:
             n.update(runs=ar.get("runs") or 0, last=ar.get("last"), on=ar.get("on", True), created=ar.get("created") or n["created"],
                      **({"route": ar["route"]} if ar.get("route") and n.get("action") == "split" else {}),
-                     **({"ai_match": ar["ai_match"]} if "ai_match" in ar else {}))
+                     **({"ai_match": ar["ai_match"]} if "ai_match" in ar else {}),
+                     **({k: ar[k] for k in ("send", "send_to") if k in ar} if ar.get("send") and ar["send"] == _sig(n) else {}))      # 管哪些邮件、发给谁都没变才带过去
             engine.save_config(cfg)
     if new["id"] != rid:                              # 以前自动处理过 / AI 认出的邮件，记到新的这条下面
         with engine._lock:
@@ -405,8 +407,91 @@ def forward_to(msg_id, rule):
     prep = forward.prepare(msg_id)
     w = prep["whole"]
     names = _names()
-    return forward.create(msg_id, [{"mode": "whole", "to": rule["to"], "cc": rule.get("cc") or [], "subject": w["subject"], "body": w["body"],
+    r = forward.create(msg_id, [{"mode": "whole", "to": rule["to"], "cc": rule.get("cc") or [], "subject": w["subject"], "body": w["body"],
                                     "files": [f["name"] for f in w["files"]], "groups": ["、".join(names.get(e, e) for e in rule["to"])]}])
+    d = r["drafts"][0] if len(r["drafts"]) == 1 else None
+    r["doubt"] = "" if d and not r.get("error") and not r["skipped"] and len(d["files"]) == len(w["files"]) else "附件没有带全"
+    return r
+
+
+# ---------------- 直接发出（默认关） ----------------
+SEND_MAX = 100                                                  # 一天最多自动发几封：万一规则设宽了或两边互相转，也停得下来
+SEND_ACTS = ("forward_to", "split")
+
+
+def _sig(r):
+    """打开「直接发出」时本人看过的内容；之后改了任何一项，都要重新打开。"""
+    return hashlib.md5("|".join([r.get("action") or "", r.get("sender") or "", r.get("key") or "", ",".join(sorted(r.get("to") or [])),
+                                 ",".join(sorted(r.get("cc") or []))]).encode()).hexdigest()
+
+
+def _low(v):
+    return sorted({str(e).strip().lower() for e in v or [] if str(e).strip()})
+
+
+def sends(cfg, r):
+    """这条现在会不会直接发出。"""
+    return bool(cfg.get("allow_send_after_confirm") and cfg.get("allow_auto_send") and r.get("send") and r["send"] == _sig(r))
+
+
+def _now_to(r):
+    """这条现在会发给谁：{哪一份: {"to", "cc"}}。整封转发只有一份，名字是空。"""
+    if r.get("action") == "forward_to":
+        return {"": {"to": _low(r.get("to")), "cc": _low(r.get("cc"))}} if r.get("to") else {}
+    return {g["name"]: {"to": _low(g["to_e"]), "cc": _low(g["cc_e"])}
+            for g in plan("split", history(r["id"], limit=60), rid=r["id"])["groups"] if g["to_e"] and not g["off"]}
+
+
+def set_send(rid, on, seen=None):
+    """给一条自动化打开 / 关闭「直接发出」。seen 是确认框里列给本人看的每一份收件人，和现在的对不上就不打开。"""
+    if on is True:
+        now = _now_to(dict(_rule(rid)))
+    with engine._lock:
+        cfg = engine.load_config()
+        r = next((x for x in cfg.get("auto_rules") or [] if x["id"] == rid), None)
+        if not r:
+            raise ValueError("这一条已经不在了，请刷新")
+        r.pop("send", None)
+        r.pop("send_to", None)
+        if on is True:
+            if not (cfg.get("allow_send_after_confirm") and cfg.get("allow_auto_send")):
+                raise ValueError("先到「设置 → 安全」打开「允许自动发送」")
+            if r.get("action") not in SEND_ACTS:
+                raise ValueError("这个动作不用发邮件")
+            if not r.get("sender"):
+                raise ValueError("要指定发件人才能直接发出，不然谁发来的都会被转出去")
+            if not now:
+                raise ValueError("还不知道会发给谁：先让它拆一次、核对过草稿，再打开" if r["action"] == "split" else "还没有收件人")
+            if {k: {"to": _low(v.get("to")), "cc": _low(v.get("cc"))} for k, v in (seen or {}).items()} != now:
+                raise ValueError("收件人刚刚变了，请刷新后重新核对")
+            r["send"], r["send_to"] = _sig(r), now
+        engine.save_config(cfg)
+    engine.log(f"自动化 {rid} 直接发出：{'打开' if on is True else '关闭'}")
+    return {"id": rid}
+
+
+def claim_send(rid, msg_id, groups):
+    """发之前核对：开关都开着、是关键词认出来的、没转发过、没超过一天的上限。一封来信的几份一起核对、一起占名额。
+    返回 {哪一份: {"to", "cc"}}，只含本人核对过的那几份；草稿的收件人要和它完全一样才能发。"""
+    with engine._lock:
+        cfg, st = engine.load_config(), engine.load_state()
+        r = next((x for x in cfg.get("auto_rules") or [] if x["id"] == rid), None)
+        m = st["messages"].get(str(msg_id))
+        if not r or not m or not r.get("on", True) or not sends(cfg, r):
+            raise ValueError("没有打开直接发出")
+        s, k = _key(m)
+        if m.get("ai_rule") or not _hit(r, s, k):
+            raise ValueError("是 AI 认出来的，不是关键词对上的，要你确认")
+        if m.get("ol_forwarded") or m.get("forwarded") or any(a.get("state") == "sent" and a.get("type") in ("forward", "relay") for a in m.get("actions") or []):
+            raise ValueError("这封已经转发过了")
+        ok = {g: r["send_to"][g] for g in groups if g in (r.get("send_to") or {}) and s not in r["send_to"][g]["to"] + r["send_to"][g]["cc"]}
+        day = engine.now().date().isoformat()
+        n = (st.get("auto_sent") or {}).get("n", 0) if (st.get("auto_sent") or {}).get("day") == day else 0
+        if n + len(ok) > SEND_MAX:
+            raise ValueError(f"今天自动发的已到上限（{SEND_MAX} 封），这次的等你确认")
+        st["auto_sent"] = {"day": day, "n": n + len(ok)}
+        engine.save_state(st)
+        return ok
 
 
 # ---------------- 建议 ----------------
@@ -535,7 +620,7 @@ _AI_NEW = """用户想设一条邮件自动化，用一句话说了要求。请�
 - sender：发件人邮箱，从【最近发来邮件的人】里选；他说的是任何人、或没说是谁，就填空
 - keyword：主题里有哪几个字就算这一类。要从这个人最近的主题里取不会变的一段（日期、编号、轮次、地区这类会变的不要），原文连续的一段，不要改写；说不清的填他话里最像主题的词
 - action：只能从这里选：{acts}
-  （要按表格拆开分给各负责人 / 各地区 / 各部门 = split；整封转给某几个人 = forward_to；要他自己办 = todo；重要要盯 = star；不用管 = fyi；不急 = low）
+  （总表要拆开分给各负责人 / 各地区 / 各部门，或者附件已经一人一份、要按人分别转发 = split；整封转给某几个人 = forward_to；要他自己办 = todo；重要要盯 = star；不用管 = fyi；不急 = low）
 - to / cc：只有 forward_to 才填，写【联系人】里的姓名或邮箱
 - say：一句话复述你理解的规则，30 字内
 - unsure：哪里拿不准就写一句（比如找不到这个人），没有就空
@@ -839,6 +924,8 @@ def set_route(rid, group, to=None, cc=None, off=False, reset=False):
         else:
             route[group] = {"to": to_, "cc": [e for e in cc_ if e not in to_], **({"off": True} if off else {})}
         r["route"] = route
+        r.pop("send", None)                        # 改了发给谁：直接发出要重新核对、重新打开
+        r.pop("send_to", None)
         engine.save_config(cfg)
     return route
 
@@ -905,8 +992,12 @@ def view():
         act = r.get("action", "split")
         items.append({"id": r["id"], "action": act, "label": ACTIONS[act][0].replace("{to}", "、".join(names.get(e, e) for e in r.get("to") or [])),
                       "who": r.get("sender_name") or names.get(r.get("sender") or "", r.get("sender") or ""), "sender": r.get("sender") or "",
-                      "example": r.get("example") or r.get("key"), "kw": r.get("kw") or r.get("example"), "to": r.get("to") or [], "cc": r.get("cc") or [], "on": r.get("on", True), "src": "user", "runs": r.get("runs") or 0, "wait": wait.get(r["id"], 0), "ai_match": r.get("ai_match", True),
+                      "example": r.get("example") or r.get("key"), "kw": r.get("kw") or r.get("example"), "to": r.get("to") or [], "cc": r.get("cc") or [], "on": r.get("on", True), "src": "user", "runs": r.get("runs") or 0, "wait": wait.get(r["id"], 0), "ai_match": r.get("ai_match", True), "send": sends(cfg, r), "send_to": r.get("send_to") or {},
                       "last": r.get("last"), "time": r.get("created") or ""})
+        if items[-1]["send"]:
+            items[-1]["label"] = items[-1]["label"].replace("放进草稿箱", "直接发出")
+        elif act in SEND_ACTS:                                  # 列表上标明能不能自动发、为什么不能
+            items[-1]["block"] = "没指定发件人" if not r.get("sender") else "" if _now_to(dict(r)) else "先拆过一次才行" if act == "split" else "还没有收件人"
     for r in cfg.get("learned_rules") or []:
         if r.get("by"):
             continue

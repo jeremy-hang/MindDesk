@@ -87,7 +87,7 @@ Drafts made by automations wait in one place. Preview each one, then send them a
 
 MindDesk sees all of your mail, so its limits are written into the code and guarded by automated tests rather than left to settings:
 
-- **No automatic sending.** AI, automations and scheduled jobs can only save drafts. There is one way to send: you review the recipients and CC of every email in a confirmation dialog (external addresses are flagged) and click confirm, after turning on "Allow sending" in Settings
+- **No automatic sending by default.** AI, automations and scheduled jobs only save drafts. You can let a specific automation send directly, but only after turning on a global switch and checking the recipients for that automation. AI cannot change either switch, and doubtful splits stay in drafts. Otherwise there is one way to send: you review the recipients and CC of every email in a confirmation dialog (external addresses are flagged) and click confirm, after turning on "Allow sending" in Settings
 - **Never deletes or moves** mail you receive, and never changes your calendar
 - **Your data stays local.** Mail, tasks, memory and settings are stored in a local folder, and the web page listens only on `127.0.0.1`, so other computers on your network can't open it
 - **AI is optional.** When off, everything runs on local rules and no mail content leaves your computer. When on, only what the current task needs goes to the model service you chose, and your key stays on your computer
@@ -109,7 +109,7 @@ Add a role if you like: `pm`, `teacher`, `sales`, `hr`, `service` or `freelancer
 
 | System | Download | Open |
 |---|---|---|
-| Windows 10 / 11 | [Download for Windows](https://github.com/jeremy-hang/MindDesk/releases/latest/download/MindDesk-windows.zip) | Unzip and double-click `启动MindDesk.bat`. Python is included |
+| Windows 10 / 11 | [Download for Windows](https://github.com/jeremy-hang/MindDesk/releases/latest/download/MindDesk-windows.zip) | Unzip and double-click `启动MindDesk.bat`. Python is included. To remove it, use `卸载MindDesk.bat` |
 | macOS | [Download for Mac](https://github.com/jeremy-hang/MindDesk/releases/latest/download/MindDesk-mac.zip) | Unzip and double-click `启动MindDesk.command`. The first run installs what it needs. If macOS offers to install the command line developer tools, accept, then double-click again |
 
 The packages are not code-signed. Windows may show "Windows protected your PC": choose More info, then Run anyway. On a Mac, go to System Settings > Privacy & Security and choose Open Anyway.
@@ -136,6 +136,7 @@ Claude, plus any OpenAI-compatible API: OpenAI, DeepSeek, Qwen, Doubao, Kimi, or
 
 ## Contributing
 
+- Quitting, uninstalling, Outlook prompts, AI not working: see the [FAQ](mailbot/static/faq.en.md)
 - Bugs and ideas: [open an issue](https://github.com/jeremy-hang/MindDesk/issues)
 - Want to help build it: start with [CONTRIBUTING](CONTRIBUTING.md)
 

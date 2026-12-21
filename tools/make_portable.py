@@ -13,7 +13,7 @@ import zipfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 EMBED = "3.12.10"          # 自带的 Python 版本：python.org 上要有 embed-amd64.zip 的（只出源码的维护版没有）
-SKIP = {".git", ".github", ".venv", "data", "config.json", "docs", "__pycache__", ".DS_Store", "runtime"}
+SKIP = {".git", ".github", ".venv", "data", "config.json", "data-location.json", "docs", "__pycache__", ".DS_Store", "runtime"}
 
 
 def main():

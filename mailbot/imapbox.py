@@ -1059,11 +1059,11 @@ def _uid_fetch_head(c, uid):
 
 # ---------------- 发送（只有两条路） ----------------
 def send_confirmed_draft(draft_id):
-    """发送一封草稿。只能在你二次确认后由 compose.send_confirm 调用。"""
+    """发送一封草稿。只能由 compose.send_confirm（你二次确认后）或 compose.send_auto（你单独打开了直接发出的自动化）调用。"""
     import inspect
     caller = inspect.stack()[1]
-    if not (caller.function == "send_confirm" and caller.filename.endswith("compose.py")):
-        raise SafetyViolation("安全红线拦截：发送只能由「你在界面上确认」这一条路径触发")
+    if not (caller.function in ("send_confirm", "send_auto") and caller.filename.endswith("compose.py")):
+        raise SafetyViolation("安全红线拦截：发送只能由「你在界面上确认」或「你打开了直接发出的那条自动化」触发")
     from .engine import log
     m, r = _me(), _draft(draft_id)
     with _Session() as c:

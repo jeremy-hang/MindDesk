@@ -1,0 +1,84 @@
+# FAQ
+
+## Opening, quitting and uninstalling
+
+### How do I quit? Does closing the page quit?
+No. Closing the page leaves MindDesk running in the background. To quit:
+- Double-click `启动MindDesk` again
+- Or choose Quit MindDesk in Settings → Running & storage
+
+### What is the background process called?
+In Windows Task Manager it is `pythonw.exe` or `python.exe`, located in the MindDesk folder (or in your Python install folder if you run from source). On a Mac it is `Python`.
+
+### How do I stop it from starting at login?
+Turn off Start at login in Settings → Running & storage. MindDesk then runs only when you double-click `启动MindDesk`.
+
+### How do I uninstall it?
+Double-click `卸载MindDesk` in the MindDesk folder. It quits the app, turns off start at login, and asks whether to delete the local data. Then delete the MindDesk folder. Mail in your mailbox is not affected.
+
+### An old version will not close, even after a restart. What can I do?
+Download the latest version, unzip it and double-click the start file in the new folder. It closes the old version and carries over your settings and data. Delete the old folder once everything works.
+To close it by hand on Windows:
+- Press `Ctrl+Shift+Esc`, find `pythonw.exe` or `python.exe` under Details, right-click and open the file location. End the task only if it belongs to MindDesk
+- Press `Win+R`, enter `shell:startup` and delete `MindDesk.vbs` to stop it from starting at sign-in
+
+### I already have Python installed. Will they conflict?
+No. The portable Windows version uses its own Python. The source version creates a separate environment inside the MindDesk folder. Neither changes your existing Python nor depends on its settings.
+
+## Reading mail
+
+### Outlook on Windows says a program is trying to access e-mail address information
+Outlook's Programmatic Access setting decides whether this appears. Allowing 10 minutes only covers one sync. For a lasting fix, open File → Options → Trust Center → Trust Center Settings → Programmatic Access in Outlook and check the antivirus status at the bottom:
+- Status is Invalid: the most common case. Outlook cannot find a working antivirus program. Turn on and update protection in Windows Security → Virus & threat protection, or update your other antivirus program. Restart Outlook. Once the status is Valid, the prompt stops
+- Status is Valid but it still appears: check whether "Always warn me" is selected, and switch to the option marked as recommended
+- Antivirus works but the status stays Invalid: you can choose "Never warn me". The cost is that any program on this computer can read your Outlook mail and send with it unnoticed, so make sure the computer is safe first
+- The options are greyed out: close Outlook, right-click its icon and choose Run as administrator, change the setting, then reopen Outlook normally. If they are still grey, your company manages them, so ask IT
+- You would rather not change Outlook: if your mailbox supports IMAP, use Change mailbox in Settings → General to connect directly. Without Outlook in between, there is no prompt
+Then click the sync button at the bottom left of MindDesk. Auto sync resumes after one clean sync.
+
+### It keeps loading, or no mail appears
+- With Outlook: make sure it is open and signed in, with no dialog waiting for you
+- Windows needs Outlook (classic) and Mac needs legacy Outlook. The new versions cannot be read
+- The first sync reads a longer period and can be slow with a lot of mail. Results appear as they are read
+- Hover over the sync status at the bottom left to see the error
+
+### Sign-in says the password is wrong
+QQ, NetEase, Gmail, iCloud and others need an app password, not your normal password. Turn on IMAP in webmail first, then create one. Outlook.com and Microsoft 365 cannot connect this way; choose to read Outlook on your computer.
+
+## AI
+
+### I added a model, but AI still does not work
+You also need to turn on AI mode in Settings → Models. Use Test next to the model to check the address, API key and model name.
+
+### Can I use it without AI?
+Yes. With AI mode off, local rules find tasks and deadlines, and mail never leaves your computer. Drafting, summaries and the assistant are limited.
+
+## Data and safety
+
+### Where is my data?
+In the MindDesk folder by default. Settings → Running & storage shows the location and can open it.
+- `config.json`: settings, including API keys and mailbox passwords. Do not share it
+- `data`: tasks, library, attachments and backups. Do not delete it directly
+
+### Can I keep the data somewhere else?
+Yes. Choose Change in Settings → Running & storage and pick a folder. MindDesk moves the data, restarts, and removes the old copy only after checking the new one.
+- If the folder already holds MindDesk data, you are asked whether to use that instead
+- Do not use a cloud-synced folder. Syncing can damage data that is in use
+- If it is on an external drive, connect the drive before opening MindDesk
+
+### How do I clear the cache?
+Choose Clear cache in Settings → Running & storage. It removes only files that can be rebuilt and old program copies. Tasks, library and original attachments stay.
+
+### Is my mail uploaded anywhere?
+MindDesk has no server of its own, and your data stays on your computer. Only when AI mode is on is relevant mail and attachment content sent to the model you chose.
+
+### Will it send mail by itself?
+Not by default. Drafts wait in your drafts folder, and you confirm each one before it is sent. Summary mail goes only to you.
+Mail is forwarded, or split and sent, without confirmation only if you turn on Allow automatic sending in Settings → Safety and then turn on direct sending for a specific automation.
+
+### What are the risks of automatic sending?
+- Sent mail cannot be recalled. When a whole email is forwarded, its attachments and thread go with it
+- Splitting is done by software and cannot be guaranteed to be right every time
+- A sender can be impersonated, and a matching subject will still be sent
+- Some companies forbid automatic sending, especially to outside addresses. Check the rules first
+MindDesk only handles mail that matches your keywords, never AI guesses, sends at most 100 emails a day, and only to recipients you have checked. Changing the recipients or the condition means turning it on again. If a split contains unrecognised values, other people's data, mismatched row counts, a file that goes to everyone in full, or a new layout chosen by AI, the whole batch stays in drafts for you to check.

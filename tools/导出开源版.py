@@ -11,7 +11,10 @@ import subprocess
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-FILES = ["run.py", "requirements.txt", "README.md", "README.en.md", "CHANGELOG.md", "CONTRIBUTING.md", "LICENSE", "使用说明.md", "启动MindDesk.command", "启动MindDesk.bat", "演示MindDesk.command", "演示MindDesk.bat", ".gitignore", ".gitattributes"]
+FILES = ["run.py", "requirements.txt", "README.md", "README.en.md", "CHANGELOG.md", "CONTRIBUTING.md", "LICENSE", "使用说明.md", "启动MindDesk.command", "启动MindDesk.bat", "演示MindDesk.command", "演示MindDesk.bat", "卸载MindDesk.command", "卸载MindDesk.bat", ".gitignore", ".gitattributes"]
+sys.path.insert(0, ROOT)
+from mailbot.engine import CONFIG, STATE  # noqa: E402  数据可能换过位置，不能只看程序文件夹
+
 SKIP = {"__pycache__", ".DS_Store"}
 TEXT = (".py", ".js", ".css", ".html", ".md", ".txt", ".command", ".bat", ".json", ".yml")
 
@@ -20,19 +23,20 @@ def private_words():
     """从你自己的设置和记录里找出不该公开的词。"""
     out = set()
     try:
-        with open(os.path.join(ROOT, "config.json"), encoding="utf-8") as f:
+        with open(CONFIG, encoding="utf-8") as f:
             cfg = json.load(f)
     except (OSError, ValueError):
         return out
     people = list(cfg.get("directory") or []) + [c for p in cfg.get("groups") or cfg.get("provinces") or [] for c in p.get("contacts") or []]
     try:
-        with open(os.path.join(ROOT, "data", "state.json"), encoding="utf-8") as f:
+        with open(STATE, encoding="utf-8") as f:
             people += [{"name": re.split(r"[(（/|\s]", m.get("sender_name") or "")[0], "email": m.get("sender")} for m in json.load(f).get("messages", {}).values()]
     except (OSError, ValueError):
         pass
-    for x in people:
+    known = len(cfg.get("directory") or [])              # 通讯录里的两个字的姓名也查；只在来信里出现过的不查，容易和普通词撞上
+    for i, x in enumerate(people):
         n, e = (x.get("name") or "").strip(), (x.get("email") or "").strip().lower()
-        if re.fullmatch(r"[一-鿿]{3,4}", n) and n != cfg.get("my_name"):
+        if re.fullmatch(r"[一-鿿]{2,4}" if i < known else r"[一-鿿]{3,4}", n) and n != cfg.get("my_name"):
             out.add(n)
         if "@" in e:
             out.add(e)

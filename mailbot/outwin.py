@@ -4,7 +4,7 @@
 
 【安全红线】和 outlook.py 一致：只读邮件、存附件、写草稿、写日历提醒、改旗标和分类。
 所有 Outlook 对象都包在 _Safe 里，碰到发送、删除、移动、回复、转发等指令直接拦截，不可关闭。
-例外只有两处：send_to_self()（收件人锁死为你自己）和 send_confirmed_draft()（你在界面上二次确认之后）。
+例外只有两处：send_to_self()（收件人锁死为你自己）和 send_confirmed_draft()（你在界面上二次确认之后，或你单独打开了直接发出的自动化）。
 """
 import datetime as dt
 import hashlib
@@ -36,6 +36,13 @@ class OutlookError(RuntimeError):
     pass
 
 
+class Blocked(OutlookError):
+    """Outlook 弹出安全提示（或别的弹窗），读取被拦住。继续读只会不停地弹，所以要停下来。"""
+
+
+BLOCKED_MSG = "Outlook 弹出了安全提示，读取被拦住了，自动同步已暂停。请在弹窗里勾选「允许访问」并点「允许」，再点「立即同步」"
+
+
 # ---------------- 安全红线 ----------------
 _FORBIDDEN = {"send", "delete", "move", "moveto", "reply", "replyall", "forward", "respond", "remove", "removeall", "permanentlydelete",
               "execute", "sendandreceive", "forwardasvcal", "forwardasbusinesscard", "quit", "logoff"}
@@ -44,6 +51,20 @@ _BUSY = (-2147418111, -2147417846)        # Outlook 正忙，这一次没有执�
 
 def _code(e):
     return getattr(e, "hresult", None) or (e.args[0] if e.args and isinstance(e.args[0], int) else None)
+
+
+def _denied(e):
+    """在 Outlook 的安全提示里点了「拒绝」：返回「操作被中止」，外面可能还包了一层。"""
+    info = getattr(e, "excepinfo", None)
+    return -2147467260 in (_code(e), info[5] if info and len(info) > 5 else None)
+
+
+def _stop(e):
+    """单封出错可以跳过；被安全红线或 Outlook 拦下的不能跳过，否则会存下一批没有发件人和正文的邮件。"""
+    if isinstance(e, (SafetyViolation, Blocked)):
+        raise e
+    if _denied(e):
+        raise Blocked(BLOCKED_MSG) from e
 
 
 def _patient(f, *a):
@@ -88,6 +109,99 @@ def _wrap(v):
 _jobs, _state, _start = queue.Queue(), {"thread": None, "app": None}, threading.Lock()
 
 
+# 弹过安全提示就记下来（存成文件，重启电脑也算数）：后台不再自己去读，等本人点「立即同步」
+_user = {"on": False, "hit": False}          # on 本人点的同步正在进行；hit 这次有没有又弹出来
+GIVE_UP = 60                                 # 弹窗开着没人点，等这么久就放弃，不占着后面的操作
+
+
+def _mark():
+    from .engine import DATA
+    return os.path.join(DATA, "outlook-blocked")
+
+
+def held():
+    """后台读取是不是因为 Outlook 弹窗暂停了。"""
+    return os.path.exists(_mark())
+
+
+def _hold():
+    _user["hit"] = True
+    if not held():
+        os.makedirs(os.path.dirname(_mark()), exist_ok=True)
+        with open(_mark(), "w", encoding="utf-8") as f:
+            f.write(dt.datetime.now().isoformat(timespec="seconds"))
+
+
+def resume():
+    """本人点了同步：放行这一次。"""
+    _user.update(on=True, hit=False)
+
+
+def settled(ok):
+    """这次同步结束。顺利读完、一次都没弹，才恢复自动同步。"""
+    if ok and _user["on"] and not _user["hit"] and held():
+        os.remove(_mark())
+    _user["on"] = False
+
+
+def dialog_open():
+    """Outlook 是不是正开着一个等人点的弹窗。只看窗口在不在，不去点它。"""
+    if not osutil.WIN:
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes as w
+        u, k, hit = ctypes.WinDLL("user32"), ctypes.WinDLL("kernel32"), []
+        kind = ctypes.WINFUNCTYPE(w.BOOL, w.HWND, w.LPARAM)
+        u.EnumWindows.argtypes = [kind, w.LPARAM]
+        u.IsWindowVisible.argtypes = [w.HWND]
+        u.GetClassNameW.argtypes = u.GetWindowTextW.argtypes = [w.HWND, w.LPWSTR, ctypes.c_int]
+        u.GetWindowThreadProcessId.argtypes = [w.HWND, ctypes.POINTER(w.DWORD)]
+        k.OpenProcess.argtypes, k.OpenProcess.restype = [w.DWORD, w.BOOL, w.DWORD], w.HANDLE
+        k.QueryFullProcessImageNameW.argtypes = [w.HANDLE, w.DWORD, w.LPWSTR, ctypes.POINTER(w.DWORD)]
+        k.CloseHandle.argtypes = [w.HANDLE]
+
+        def look(h, _):
+            b = ctypes.create_unicode_buffer(600)
+            u.GetClassNameW(h, b, 600)
+            if b.value != "#32770" or not u.IsWindowVisible(h):
+                return True
+            u.GetWindowTextW(h, b, 600)
+            if b.value != "Microsoft Outlook":       # 日历提醒等窗口标题不一样，不会挡住读取
+                return True
+            pid, n = w.DWORD(), w.DWORD(600)
+            u.GetWindowThreadProcessId(h, ctypes.byref(pid))
+            p = k.OpenProcess(0x1000, False, pid.value)
+            if p:
+                if k.QueryFullProcessImageNameW(p, 0, b, ctypes.byref(n)) and b.value.lower().endswith("\\outlook.exe"):
+                    hit.append(h)
+                k.CloseHandle(p)
+            return not hit
+        u.EnumWindows(kind(look), 0)
+        return bool(hit)
+    except Exception:
+        return False
+
+
+def _await(job, wait):
+    """等结果。发现弹窗就说明白，弹窗一直没人点就早点放弃。"""
+    end, seen = time.time() + wait, None
+    while not job["done"].wait(max(0.01, min(2, end - time.time()))):
+        if dialog_open():
+            seen = seen or time.time()
+            _hold()
+            from .engine import SCAN_STATUS
+            if SCAN_STATUS["running"]:
+                SCAN_STATUS["msg"] = "Outlook 弹出了安全提示，请勾选「允许访问」并点「允许」"
+            if time.time() - seen >= GIVE_UP:
+                return Blocked(BLOCKED_MSG)
+        else:
+            seen = None
+        if time.time() >= end:
+            return OutlookError("Outlook 一直没有响应，可能有弹窗在等你确认，请切到 Outlook 看一下")
+    return None
+
+
 def _connect():
     try:
         import win32com.client.dynamic as dyn
@@ -125,6 +239,10 @@ def _loop():
         except SafetyViolation as e:
             job["error"] = e
         except Exception as e:
+            if isinstance(e, Blocked) or _denied(e):        # 点了「拒绝」：别再接着读，免得一直弹
+                _hold()
+                _user["on"] = False
+                e = Blocked(BLOCKED_MSG)
             job["error"] = e if isinstance(e, (RuntimeError, ValueError)) else OutlookError("Outlook 出错：" + _why(e))
         job["done"].set()
 
@@ -134,8 +252,9 @@ def _why(e):
     return str((info[2] if info and len(info) > 2 and info[2] else None) or getattr(e, "strerror", None) or e)[:300]
 
 
-def _com(wait=300):
-    """放到 Outlook 专用线程里执行；第一个参数 ns 由这里给。"""
+def _com(wait=300, bulk=False):
+    """放到 Outlook 专用线程里执行；第一个参数 ns 由这里给。
+    bulk：成批读取、后台会自己调用的。弹过安全提示后，这些要等本人点同步才做；单独打开一封、写草稿不受影响。"""
     def deco(f):
         import functools
 
@@ -143,15 +262,20 @@ def _com(wait=300):
         def run(*a, **k):
             if threading.current_thread() is _state["thread"]:
                 return f(_Safe(_app()).GetNamespace("MAPI"), *a, **k)
+            if bulk and held() and not _user["on"]:
+                raise Blocked(BLOCKED_MSG)
             with _start:
                 if not (_state["thread"] and _state["thread"].is_alive()):
                     _state["thread"] = threading.Thread(target=_loop, daemon=True, name="outlook")
                     _state["thread"].start()
             job = {"f": f, "a": a, "k": k, "done": threading.Event(), "lock": threading.Lock()}
             _jobs.put(job)
-            if not job["done"].wait(wait):
+            late = _await(job, wait)
+            if late:
                 began = not job["lock"].acquire(blocking=False)
-                raise OutlookError("Outlook 一直没有响应，可能有弹窗在等你确认，请切到 Outlook 看一下" + ("。刚才的操作可能已经完成，请先核对再重试" if began else ""))
+                if isinstance(late, Blocked):
+                    _user["on"] = False
+                raise type(late)(str(late) + ("。刚才的操作可能已经完成，请先核对再重试" if began and not bulk else ""))
             if "error" in job:
                 raise job["error"]
             return job.get("result")
@@ -220,9 +344,8 @@ def _try(f, default=None):
     try:
         v = f()
         return default if v is None else v
-    except SafetyViolation:
-        raise
-    except Exception:
+    except Exception as e:
+        _stop(e)
         return default
 
 
@@ -351,7 +474,7 @@ def _text(it):
     return _ctl((_try(lambda: it.Body, "") or "").replace("\r\n", "\n").replace("\r", "\n"))
 
 
-@_com()
+@_com(bulk=True)
 def _heads(ns, folder, days, limit=0):
     """从新到旧：[(编号, 时间, Outlook 编号)]。一次成批取，几千封也很快。"""
     st = _store(ns)
@@ -369,15 +492,14 @@ def _heads(ns, folder, days, limit=0):
     return [(i, t, e) for i, (e, t) in zip(_ids([e for e, _ in out], st.StoreID), out)]
 
 
-@_com()
+@_com(bulk=True)
 def _load(ns, part, max_body, with_body):
     out, err = [], None
     for i, t, _ in part:
         try:
             out.append(_msg(_item(ns, i, False), i, t, max_body, with_body))
-        except SafetyViolation:
-            raise
         except Exception as e:             # 单独一封读不了就跳过；整批都读不了才报错
+            _stop(e)
             err = e
     if err and not out:
         raise OutlookError("读取邮件失败：" + _why(err))
@@ -474,7 +596,7 @@ def inline_images(ns, msg_id, cids, dest):
     return out
 
 
-@_com()
+@_com(bulk=True)
 def message_states(ns, msg_ids):
     res, st = {}, _store(ns) if msg_ids else None
     gone = [p for p in (_try(lambda k=k: st.GetDefaultFolder(k).FolderPath, "") for k in (F_DELETED, F_JUNK)) if p] if st else []
@@ -485,9 +607,8 @@ def message_states(ns, msg_ids):
             path = _try(lambda: f.FolderPath, "")
             res[str(i)] = {"replied": verb in (102, 103), "forwarded": verb == 104, "flag": _flag(it), "folder": _try(lambda: f.Name, ""),
                            "deleted": any(path == p or path.startswith(p + "\\") for p in gone)}
-        except SafetyViolation:
-            raise
-        except Exception:
+        except Exception as e:
+            _stop(e)
             continue
     return res
 
@@ -604,9 +725,8 @@ def list_drafts(ns, account, limit=200):
             out.append({"id": _ids([it.EntryID], st.StoreID)[0], "time": _time(it.LastModificationTime).isoformat(timespec="seconds"),
                         "subject": _ctl(_try(lambda: it.Subject, "")), "to": [a for t, _, a in ps if t == 1], "cc": [a for t, _, a in ps if t == 2],
                         "attachments": [n for _, n, cid in _atts(it) if not cid]})
-        except SafetyViolation:
-            raise
-        except Exception:
+        except Exception as e:
+            _stop(e)
             continue
     return sorted(out, key=lambda x: x["time"], reverse=True)
 
@@ -627,7 +747,7 @@ def _must_draft(ns, i):
     return it
 
 
-@_com(120)
+@_com(120, bulk=True)
 def drafts_exist(ns, draft_ids):
     return {str(i).strip(): _draft(ns, i) is not None for i in draft_ids if str(i).strip().isdigit()}
 
@@ -666,11 +786,11 @@ def _submit(ns, draft_id, only=None):
 
 
 def send_confirmed_draft(draft_id):
-    """发送一封草稿。只能在你二次确认后由 compose.send_confirm 调用（见模块说明）。"""
+    """发送一封草稿。只能由 compose.send_confirm（你二次确认后）或 compose.send_auto（你单独打开了直接发出的自动化）调用（见模块说明）。"""
     import inspect
     caller = inspect.stack()[1]
-    if not (caller.function == "send_confirm" and caller.filename.endswith("compose.py")):
-        raise SafetyViolation("安全红线拦截：发送只能由「你在界面上确认」这一条路径触发")
+    if not (caller.function in ("send_confirm", "send_auto") and caller.filename.endswith("compose.py")):
+        raise SafetyViolation("安全红线拦截：发送只能由「你在界面上确认」或「你打开了直接发出的那条自动化」触发")
     _submit(draft_id)
 
 
@@ -840,7 +960,7 @@ def set_event_time(ns, event_id, start, minutes=30):
     ev.Save()
 
 
-@_com(180)
+@_com(180, bulk=True)
 def fetch_calendar(ns, calendar_id, start, end):
     """读取 [start, end] 之间的日程（只读）。重复会议由 Outlook 自己展开成每一次。"""
     items = _cal(ns).Items

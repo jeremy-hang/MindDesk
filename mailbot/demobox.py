@@ -229,8 +229,8 @@ def send_confirmed_draft(draft_id):
     """演示：从草稿箱挪到已发送，不联网。仍然只认二次确认那一条路。"""
     import inspect
     caller = inspect.stack()[1]
-    if not (caller.function == "send_confirm" and caller.filename.endswith("compose.py")):
-        raise SafetyViolation("安全红线拦截：发送只能由「你在界面上确认」这一条路径触发")
+    if not (caller.function in ("send_confirm", "send_auto") and caller.filename.endswith("compose.py")):
+        raise SafetyViolation("安全红线拦截：发送只能由「你在界面上确认」或「你打开了直接发出的那条自动化」触发")
     with _Box() as d:
         m = d["drafts"].pop(str(draft_id))
         m["time"] = dt.datetime.now().isoformat(timespec="seconds")

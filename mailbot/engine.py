@@ -14,7 +14,24 @@ from . import mail, osutil
 from .analyzer import CAT_LABEL, SELF_SUBJECTS, analyze, clean_subject, forward_title, is_self_mail, strip_quoted
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-HOME = os.environ.get("MINDDESK_HOME") or ROOT          # 你的数据和设置放哪：默认和程序放一起；演示模式用单独的文件夹
+DEMO = bool(os.environ.get("MINDDESK_HOME"))            # 演示和测试用单独的文件夹
+POINTER = os.path.join(ROOT, "data-location.json")       # 换过数据位置才有（见 place.py）
+
+
+def _home():
+    """你的数据和设置放哪：默认和程序放一起，可以在设置里换。"""
+    if DEMO:
+        return os.environ["MINDDESK_HOME"]
+    try:
+        with open(POINTER, encoding="utf-8") as f:
+            return json.load(f).get("home") or ROOT
+    except FileNotFoundError:
+        return ROOT
+    except (OSError, ValueError, AttributeError) as e:     # 读不出来时不能当成没换过：会像新用户一样从头开始
+        sys.exit(f"读不出数据位置，请检查 {POINTER}：{e}")
+
+
+HOME = _home()
 DATA = os.path.join(HOME, "data")
 STATE = os.environ.get("MAILBOT_STATE") or os.path.join(DATA, "state.json")
 CONFIG = os.path.join(HOME, "config.json")
@@ -475,7 +492,8 @@ def daily_backup(keep=7):
         if os.path.exists(f):
             shutil.copy2(f, os.path.join(dst, os.path.basename(f)))
             os.chmod(os.path.join(dst, os.path.basename(f)), 0o600)
-    for old in sorted(d for d in os.listdir(root) if os.path.isdir(os.path.join(root, d)))[:-keep]:
+    # 只轮换按日期命名的；「程序-版本号」是更新时留的旧程序，混在一起排会把每天的备份挤掉
+    for old in sorted(d for d in os.listdir(root) if re.fullmatch(r"\d{4}-\d\d-\d\d", d))[:-keep]:
         shutil.rmtree(os.path.join(root, old), ignore_errors=True)
     log(f"已备份设置和数据：data/backup/{day}")
     try:
@@ -485,8 +503,39 @@ def daily_backup(keep=7):
     return dst
 
 
+CACHE_DIRS = ("拆分", "转换", "核对", "正文图片")         # 都能用原件或原邮件重新生成
+
+
+def folder_size(p):
+    n = 0
+    for base, _, fs in os.walk(p):
+        for f in fs:
+            try:
+                n += os.path.getsize(os.path.join(base, f))
+            except OSError:
+                pass
+    return n
+
+
+def clean_now():
+    """本人点「清理缓存」：清掉能重新生成的附件缓存、更新留下的旧程序（留最近一份）、上一份日志。返回腾出的字节数。
+    待办、记录、资料库、附件原件、每天的备份都不动。"""
+    import shutil
+    if SCAN_STATUS["running"]:
+        raise ValueError("正在扫描邮件，等它完成后再清理")
+    before = folder_size(DATA)
+    clean_caches(0)
+    root = os.path.join(DATA, "backup")
+    old = [os.path.join(root, d) for d in (os.listdir(root) if os.path.isdir(root) else []) if re.fullmatch(r"程序-\d+(\.\d+)+(-\d+)?", d)]
+    for d in sorted(old, key=os.path.getmtime)[:-1]:
+        shutil.rmtree(d, ignore_errors=True)
+    if os.path.exists(LOG + ".1"):
+        os.remove(LOG + ".1")
+    return max(0, before - folder_size(DATA))
+
+
 def clean_caches(days=30):
-    """每天一次，只清理能重新生成的附件缓存：data/attachments/<邮件>/拆分、转换。
+    """每天一次，只清理能重新生成的附件缓存（CACHE_DIRS）。
 
     只动「邮件记录已过期（不在扫描范围、也没有未完成的待办 / 等待回复）」且 30 天没动过的；
     原件、交回的表（回收）、汇总表一律不删。"""
@@ -502,13 +551,13 @@ def clean_caches(days=30):
     for mid in os.listdir(root):
         if mid in keep or not mid.isdigit():
             continue
-        for sub in ("拆分", "转换"):
+        for sub in CACHE_DIRS:
             d = os.path.join(root, mid, sub)
-            if os.path.isdir(d) and os.path.getmtime(d) < cut:
+            if os.path.isdir(d) and os.path.getmtime(d) <= cut:
                 shutil.rmtree(d, ignore_errors=True)
                 n += 1
     if n:
-        log(f"已清理 {n} 个过期的拆分 / 转换缓存（原件和交回的表都保留）")
+        log(f"已清理 {n} 个过期的附件缓存（原件和交回的表都保留）")
     return n
 
 
@@ -1019,19 +1068,42 @@ def _scan(full, progress, dry_run=False):
         rid = rule and rule["id"]
         why = "按你设的自动化" if rid else "按「要转发的邮件自动写好草稿」"
         try:
-            SCAN_STATUS["msg"] = "正在生成转发草稿……"
+            SCAN_STATUS.update(msg="正在生成转发草稿……", writing=True)      # 写草稿时退出会留下重复的草稿，退出前等它写完这一件
             r = autorules.forward_to(mid, rule) if rule and rule.get("action") == "forward_to" else make_forward_drafts(mid, (rule or {}).get("route"))
             n = len({d.get("draft_id") for d in r.get("drafts", [])})
             drafts += len(r.get("drafts", []))
             if rid:
                 autorules.ran(rid, n, mid)
-            if n:
+            sent, left, note, whole = [], [], "", bool(rule) and rule.get("action") == "forward_to"
+            if n and rule and autorules.sends(load_config(), rule):
+                from . import compose
+                try:
+                    if r.get("doubt", "没有核对过"):
+                        raise ValueError(r.get("doubt") or "没有核对过")
+                    sent, left = compose.send_auto(mid, rid, [{"draft_id": d["draft_id"], "group": "" if whole else d["group"]} for d in r["drafts"]])
+                    note = left[0][1] if left else ""
+                except Exception as e:
+                    note = str(e)[:90]
+                    log(f"没有自动发出 {mid}：{e}")
+            names = r["drafts"][0]["group"] if whole and n else "、".join(sent)
+            go = {"mid": mid, "tab": "split"}
+            if sent and not left:
+                notices.safe("system", f"{why}，已把「{_cs(subj)[:30]}」" + (f"转发给 {names[:40]}" if whole else f"拆成 {len(sent)} 份发出：{names[:80]}"), go, key=f"fwd:{mid}", popup=True)
+            elif sent:
+                notices.safe("confirm", f"「{_cs(subj)[:30]}」已自动发出 {len(sent)} 份，还有 {len(left)} 份等你确认：{'、'.join(g for g, _ in left)[:40]}，{note}", go, key=f"fwd:{mid}", popup=True)
+            elif note:
+                notices.safe("confirm", f"「{_cs(subj)[:30]}」没有自动发出，草稿在草稿箱：{note}", go, key=f"fwd:{mid}", popup=True)
+            elif n and rule and rule.get("action") == "forward_to":
+                notices.safe("confirm", f"{why}写好了「{_cs(subj)[:30]}」的转发草稿，检查后再发送", {"mid": mid, "tab": "split"}, key=f"fwd:{mid}", popup=True)
+            elif n:
                 notices.safe("confirm", f"{why}拆好了「{_cs(subj)[:30]}」：{n} 封草稿在草稿箱，检查后再发送", {"mid": mid, "tab": "split"}, key=f"fwd:{mid}", popup=True)
             else:
                 notices.safe("system", f"{why}处理「{_cs(subj)[:30]}」时没拆出能发的草稿，请打开看看", {"mid": mid, "tab": "split"}, key=f"fwd:{mid}")
         except Exception as e:
             log(f"生成转达草稿失败 {mid}：{e}")
             notices.safe("system", f"{why}自动拆分「{_cs(subj)[:30]}」没成功：{str(e)[:60]}", {"mid": mid, "tab": "split"}, key=f"fwd:{mid}")
+        finally:
+            SCAN_STATUS["writing"] = False
 
     if not dry_run:
         try:

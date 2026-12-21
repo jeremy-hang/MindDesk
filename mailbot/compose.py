@@ -360,6 +360,48 @@ def send_confirm_batch(items):
     return res
 
 
+def send_auto(msg_id, rule_id, drafts):
+    """自动发送：你打开了总开关、又给这一条自动化单独打开「直接发出」以后，扫描时才会走到这里。发之前全部重新核对一遍。
+    drafts: [{"draft_id", "group"}]，整封转发的 group 是空。返回 (发出的几份, [(没发的那份, 原因)])。"""
+    from . import autorules
+    sent, left = [], []
+    with _SEND_LOCK:
+        ok = autorules.claim_send(rule_id, msg_id, [d["group"] for d in drafts])     # 不符合就抛出原因，一封都不发
+        for i, d in enumerate(drafts):
+            g, did = d["group"], d["draft_id"]
+            want = ok.get(g)
+            if not want:
+                left.append((g, "这一份你还没核对过收件人"))
+                continue
+            cfg = engine.load_config()                                               # 发到一半你关了开关，剩下的就不发
+            rule = next((r for r in cfg.get("auto_rules") or [] if r["id"] == rule_id), None)
+            if not rule or not rule.get("on", True) or not autorules.sends(cfg, rule) or (rule.get("send_to") or {}).get(g) != want:
+                left += [(x["group"], "直接发出已关闭") for x in drafts[i:]]
+                break
+            try:
+                info = mail.draft_info(did)
+            except Exception as e:
+                left.append((g, f"读不到草稿：{str(e)[:40]}"))
+                continue
+            if _already_sent(did):
+                left.append((g, "已经发送过了"))
+                continue
+            if autorules._low(info.get("to")) != want["to"] or autorules._low(info.get("cc")) != want["cc"]:
+                left.append((g, "收件人和你核对过的不一样"))
+                continue
+            try:
+                mail.send_confirmed_draft(did)
+            except Exception as e:                                                   # 可能已经发出去了：不能说「没发」，后面的也先停下
+                engine.log(f"自动发送出错 {rule_id} {g}：{e}")
+                left.append((g, "发送时出错，不确定发出去没有，请先看「已发送」"))
+                left += [(x["group"], "前一份出错，先停下") for x in drafts[i + 1:]]
+                break
+            engine.mark_draft_sent(did, via="auto")
+            sent.append(g)
+            engine.log(f"【自动发送】{info.get('subject')} -> {want['to']} 抄送 {want['cc']}（自动化 {rule_id}）")
+    return sent, left
+
+
 def send_confirm(draft_id, token):
     """第二步：你在界面上点了「确认发送」才会走到这里。"""
     cfg = engine.load_config()

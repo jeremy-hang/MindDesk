@@ -22,7 +22,8 @@ _PREPS = {}
 PREPS_MAX = 30
 
 IMG = (".png", ".jpg", ".jpeg", ".gif", ".bmp")
-HELD_DATA = IMG + (".xls", ".csv", ".et")
+PACKED = (".zip", ".rar", ".7z", ".tar", ".gz", ".tgz")
+HELD_DATA = IMG + (".xls", ".csv", ".et") + PACKED
 
 
 def split_cached(path, provs, out_dir, opts):
@@ -237,6 +238,37 @@ def file_owner(base, prov_cfg):
     return (hits[0] if len(hits) == 1 and hits[0] in prov_cfg else None), hits
 
 
+def file_owners(bases, prov_cfg):
+    """一封邮件里的附件各归谁：{文件名: (对象或 None, 命中的对象)}。
+    同一个分组有好几个文件、各写着不同的人（「华东-张三」「华东-李四」），说明已经按人分好了：各给各的，不合到分组里。"""
+    out = {b: file_owner(b, prov_cfg) for b in bases}
+    who = {}
+    for b, (o, hits) in out.items():
+        ps = [p for p in hits if (prov_cfg.get(p) or {}).get("kind") == "person"]
+        if o and prov_cfg[o].get("kind") == "group" and len(ps) == 1:
+            who.setdefault(o, {})[b] = ps[0]
+    for m in who.values():
+        if len(set(m.values())) > 1:
+            out.update({b: (p, out[b][1]) for b, p in m.items()})
+    return out
+
+
+def same_batch(base, owned, prov_cfg):
+    """名字和已经认出归属的附件是一套的（「绩效-张三.pdf」和「绩效-赵六.pdf」），只是这个人不认识：不能当成公共文档发给每个人。"""
+    for b, o in owned:
+        t = prov_cfg.get(o) or {}
+        for n in [o] + list(t.get("aliases") or []):
+            if len(n) < 2 or n not in os.path.splitext(b)[0]:
+                continue
+            pre, suf = b.split(n, 1)
+            if len(base) <= len(pre + suf) or not (base.startswith(pre) and base.endswith(suf)):
+                continue
+            mid = base[len(pre):len(base) - len(suf)]
+            if len(mid) <= (12 if pre or suf != os.path.splitext(b)[1] else 4):
+                return True
+    return False
+
+
 _AI_OWNER = {}
 
 
@@ -449,9 +481,11 @@ def prepare(msg_id, groups=None, split_opts=None):
             add_obj(n, (saved.get("to") or {}).get(n))
         return run() if names else r
 
+    owners = file_owners([os.path.basename(f) for f in files], prov_cfg)
+    owned = [(b, o) for b, (o, _) in owners.items() if o]
     for f in files:
         base = os.path.basename(f)
-        owner, hit_names = file_owner(base, prov_cfg)
+        owner, hit_names = owners[base]
         if base in chosen:
             if chosen[base] in prov_cfg:
                 give(chosen[base], f, "你指定的")
@@ -549,12 +583,16 @@ def prepare(msg_id, groups=None, split_opts=None):
         elif low.endswith(HELD_DATA):
             held.append(os.path.basename(src))
             loose.append((os.path.basename(src), src))
-            kind = "图片" if low.endswith(IMG) else "无法自动拆分的表格"
+            kind = "图片" if low.endswith(IMG) else "压缩包" if low.endswith(PACKED) else "无法自动拆分的表格"
             notes.append(f"{base} 是{kind}，可能含有所有人的数据，默认不附上。")
         elif hit_names:                                   # 文件名里写着好几个对象，或别人负责的地区：不能发给每个人
             held.append(os.path.basename(src))
             loose.append((os.path.basename(src), src))
             notes.append(f"{base} 的文件名里提到{'、'.join(hit_names[:4])}，不确定该给谁，默认不附上。")
+        elif same_batch(base, owned, prov_cfg):
+            held.append(base)
+            loose.append((base, f))
+            notes.append(f"{base} 看起来是单独给某个人的，联系人里没认出是谁，默认不附上。")
         else:
             common.append({"path": f, "name": base, "rows": None, "how": "文档，整份附给每一份"})
             notes.append(f"{base}（文档）默认整份附给每个人，发送前请确认里面没有不该给别人看的数据。")
@@ -818,7 +856,7 @@ def fmt_cell(v, nf=None):
 def file_open(msg_id, name, group=None):
     """用系统默认程序（WPS / Excel / 预览）打开文件。"""
     path = _allowed_path(msg_id, name, group)
-    osutil.open_path(path)
+    osutil.open_attachment(path)
     return {"path": path}
 
 
@@ -987,21 +1025,53 @@ def _learn_created(prep, out):
         engine.save_config(cfg)
 
 
+def _doubt(prep, items, out, ai):
+    """自动拆的这一批能不能不经你看就发：有一点疑问就返回原因，整批留在草稿箱。宁可多问，不能把别人的数据发出去。"""
+    who = {it["group"] for it in items}
+    if prep.get("recommend") != "split":
+        return "附件没有拆开，不能确定每个人该收到什么"
+    if ai:
+        return "这次的拆法是 AI 重新判断的"
+    if prep["held"]:
+        return f"《{prep['held'][0]}》不确定该给谁"
+    if prep.get("restrict"):
+        return "原文对发给谁有要求"
+    for it in prep["items"]:
+        if it["group"] in who or (it["files"] and not it["skip"] and not it["selected"]):
+            bad = next((f for f in it["files"] if f.get("warn")), None)
+            if bad:
+                return f"{it['group']}的《{bad['name']}》{bad['warn']}"[:80]
+    if prep["needs_review"]:
+        return "表格里有认不出归谁的内容"
+    shared = next((f["name"] for it in prep["items"] if it["group"] in who for f in it["files"] if f["how"].startswith("文档")), "")
+    if shared:
+        return f"《{shared}》会附给每个人，要确认里面没有别人的数据"
+    if out.get("error") or out["skipped"] or out["warnings"]:
+        return (out.get("error") or (out["warnings"] + out["skipped"])[0])[:80]
+    need = {it["group"]: sorted(it["files"]) for it in items}
+    if len(out["drafts"]) != len(items) or any(not d["files"] or sorted(d["files"]) != need.get(d["group"]) for d in out["drafts"]):
+        return "附件没有带全"
+    return ""
+
+
 def auto(msg_id, route=None):
-    """定时扫描时自动生成（使用默认正文和默认附件）。怎么拆由 AI 分析；AI 没开、失败或拆不出能发的，就按规则来。"""
+    """定时扫描时自动生成（使用默认正文和默认附件）。怎么拆由 AI 分析；AI 没开、失败或拆不出能发的，就按规则来。
+    返回里的 doubt 是能不能直接发出的疑问，空的才可以（见 autorules）。"""
     def pick(prep):
         return [{"group": it["group"], "to": it["to"], "cc": it["cc"], "subject": it["subject"],
                  "body": it["body"], "files": [f["name"] for f in it["files"] if not f.get("warn")]}
                 for it in prep["items"] if not it["skip"] and it["selected"]]
-    prep = prepare(msg_id)
+    prep, ai = prepare(msg_id), False
     items = pick(prep)
     if prep["ai_ready"] and prep["checks"] and not prep["known"]:
         try:
             plan = ai_plan(msg_id)
             if not plan["same"]:
-                smart = pick(prepare(msg_id, None, plan["split_opts"]))
+                again = prepare(msg_id, None, plan["split_opts"])
+                smart = pick(again)
+                ai = True                                 # AI 和规则看法不一样：不管最后用哪个，都要你看过
                 if smart:
-                    items = smart
+                    prep, items = again, smart
                 else:
                     prepare(msg_id)                       # 换回规则拆的那一版，附件清单要对得上
         except Exception as e:
@@ -1010,7 +1080,8 @@ def auto(msg_id, route=None):
     if route:                                             # 自动化里单独改过某几份发给谁
         from .autorules import apply_route
         items = apply_route(items, route)
-    return create(msg_id, items)
+    out = create(msg_id, items)
+    return dict(out, doubt=_doubt(prep, items, out, ai))
 
 
 # ---------------- 转达窗口里的智能助理 ----------------

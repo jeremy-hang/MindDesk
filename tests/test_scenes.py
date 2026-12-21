@@ -176,6 +176,24 @@ class 场景包(unittest.TestCase):
             self.assertEqual(v.count("*"), k.count("*"), k)
         self.assertEqual(len(rows), len({k for k, _ in rows}), [k for k in {k for k, _ in rows} if [x for x, _ in rows].count(k) > 1])
 
+    def test_常见问题_中英文条目对得上(self):
+        d = os.path.join(os.path.dirname(mail.__file__), "static")
+        heads = []
+        for n in ("faq.md", "faq.en.md"):
+            with open(os.path.join(d, n), encoding="utf-8") as f:
+                heads.append([x.split(" ")[0] for x in f if x.startswith("#")])
+        self.assertEqual(*heads)
+        self.assertGreater(heads[0].count("###"), 8)
+
+    def test_设置每一块都归了组(self):
+        import re
+        with open(os.path.join(os.path.dirname(mail.__file__), "static", "app.js"), encoding="utf-8") as f:
+            js = f.read()
+        page = js[js.index("async function settingsView("):js.index("/* 设置页顶部的分区导航")]
+        grp = re.search(r"const SETG=(\[.*\]);", js).group(1)
+        names = re.findall(r"'([^']+)'", ",".join(re.findall(r"',\[([^\[\]]+)\]", grp)))
+        self.assertEqual(sorted(names), sorted(re.findall(r"<h2>([^<]+)</h2>", page)))          # 不多不少
+
     def test_手机上_并排的页面都变成一栏(self):
         with open(os.path.join(os.path.dirname(mail.__file__), "static", "app.css"), encoding="utf-8") as f:
             css = f.read()

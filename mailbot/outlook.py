@@ -574,11 +574,11 @@ end using terms from
 
 
 def send_confirmed_draft(draft_id: str):
-    """发送一封草稿。只能在你二次确认后由 compose.send_confirm 调用（见模块说明）。"""
+    """发送一封草稿。只能由 compose.send_confirm（你二次确认后）或 compose.send_auto（你单独打开了直接发出的自动化）调用（见模块说明）。"""
     import inspect
     caller = inspect.stack()[1]
-    if not (caller.function == "send_confirm" and caller.filename.endswith("compose.py")):
-        raise SafetyViolation("安全红线拦截：发送只能由「你在界面上确认」这一条路径触发")
+    if not (caller.function in ("send_confirm", "send_auto") and caller.filename.endswith("compose.py")):
+        raise SafetyViolation("安全红线拦截：发送只能由「你在界面上确认」或「你打开了直接发出的那条自动化」触发")
     script = f'tell application "Microsoft Outlook" to send (outgoing message id {int(draft_id)})'
     p = subprocess.run(["osascript", "-"], input=script, capture_output=True, text=True, timeout=120)
     if p.returncode != 0:

@@ -198,7 +198,7 @@ def preview(msg_id, name):
 
 def open_file(msg_id, name):
     p = _local(msg_id, name)
-    osutil.open_path(p)
+    osutil.open_attachment(p)
     return {"ok": True}
 
 

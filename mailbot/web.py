@@ -219,6 +219,8 @@ def _p_rules(body):
                                 bool(body.get("off")), bool(body.get("reset")))
     elif op == "ai_match":
         r = autorules.set_ai_match(str(body.get("id") or ""), bool(body.get("on")))
+    elif op == "send":
+        r = autorules.set_send(str(body.get("id") or ""), body.get("on"), body.get("seen") if isinstance(body.get("seen"), dict) else {})
     elif op == "ai_edit":
         r = autorules.ai_edit(str(body.get("id") or ""), body.get("text") or "")
     elif op == "apply":
@@ -744,9 +746,9 @@ _POSTS = [0]                  # 正在处理的写操作数量，重启前要等
 _POSTS_LOCK = threading.Lock()
 
 
-def _restart():
-    """原地换成新代码：等扫描和进行中的操作结束，再用同一个进程号重新启动。"""
-    RESTART.update(state="waiting", wait="")
+def _idle():
+    """等扫描和进行中的操作结束。两分钟内没做完就算了，返回 False。"""
+    RESTART.update(state="waiting", wait="", error="")
     for _ in range(240):
         busy = engine.SCAN_STATUS["running"]
         if not busy and _POSTS[0] == 0:
@@ -756,8 +758,34 @@ def _restart():
     else:
         RESTART.update(state="cancelled")
         engine.log(f"重启取消：{RESTART['wait']}，两分钟内没做完")
-        return
+        return False
     time.sleep(0.5)           # 让刚才的响应先送到页面
+    return True
+
+
+def _move(path, mode):
+    """换数据位置：停下所有写入，搬好、核对好，再重启到新位置。"""
+    from . import place
+    if not _idle():
+        return
+    with engine._scan_lock, engine._lock:
+        RESTART.update(state="moving", wait="正在搬数据")
+        try:
+            place.switch(path, mode, lambda n: RESTART.update(wait=f"正在搬数据 {n}%"))
+        except Exception as e:
+            engine.log(f"换数据位置失败：{e}")
+            RESTART.update(state="cancelled", error=str(e))
+            return
+        _relaunch()
+
+
+def _restart():
+    """原地换成新代码：等扫描和进行中的操作结束，再用同一个进程号重新启动。"""
+    if _idle():
+        _relaunch()
+
+
+def _relaunch():
     engine.log("重启后台，使用新版本")
     engine._lock.acquire()    # 不在写数据的中途重启
     args = [sys.executable, os.path.join(engine.ROOT, "run.py"), "serve"]
@@ -765,6 +793,22 @@ def _restart():
         osutil.spawn(args)
         os._exit(0)
     os.execv(sys.executable, args)
+
+
+def _quit():
+    """退出后台。数据都是整份写好才替换，读邮件读到一半也能停，下次接着读；只等正在写的草稿和数据。"""
+    end = time.time() + 15
+    while time.time() < end and (engine.SCAN_STATUS.get("writing") or _POSTS[0]):
+        time.sleep(0.2)
+    time.sleep(0.3)           # 让刚才的响应先送到页面
+    engine.log("退出后台")
+    engine._lock.acquire(timeout=5)
+    from . import schedule
+    try:
+        if not engine.DEMO:                 # 演示用的是另一份数据，不能把正式的后台也停了
+            schedule.stop_web()             # Mac：先告诉系统不要再拉起来
+    finally:
+        os._exit(0)
 
 
 def _check_code():
@@ -802,7 +846,7 @@ def api_data():
     tv = lambda lst: [_enrich(_todo_view(t, st, now, warn), t, st, cfg, dp) for t in lst]
     from . import waits
     return {
-        "now": now.isoformat(), "ui_ver": _ui_ver(), "stale": _code_ver() != CODE_VER, "boot": BOOT, "mail_kind": mail.kind(cfg), "win": osutil.WIN, "lang": cfg.get("lang") or "zh", "labels": scenes.labels(cfg), "tags": [t["name"] for t in scenes.scene(cfg).get("tags") or []], "update": _new_version(), "notices": _unread(), "last_scan": st.get("last_scan"), "stats": d["stats"], "tips": _tips(st, d, now),
+        "now": now.isoformat(), "ui_ver": _ui_ver(), "stale": _code_ver() != CODE_VER, "boot": BOOT, "mail_kind": mail.kind(cfg), "ol_hold": mail.held(), "win": osutil.WIN, "lang": cfg.get("lang") or "zh", "labels": scenes.labels(cfg), "tags": [t["name"] for t in scenes.scene(cfg).get("tags") or []], "update": _new_version(), "notices": _unread(), "last_scan": st.get("last_scan"), "stats": d["stats"], "tips": _tips(st, d, now),
         "alerts": tv(d["alerts"]), "forwards": tv(d["forwards"]), "mine": tv(d["mine"]),
         "approves": tv(d["approves"]), "suspected": tv(d["suspected"]), "snoozed": tv(d["snoozed"]),
         "late": [{k: r.get(k) for k in ("id", "time", "subject", "sender_name", "summary", "category")} for r in engine.late_list(st)],
@@ -820,7 +864,7 @@ def api_data():
         "setup_needed": not cfg.get("setup_done"),
         # 和「等待回复」页同一口径：还开着、并且至少有一个已发出、没回复、没忽略的人
         "waits_open": sum(1 for w in waits.view(st) if w["status"] == "open" and w["waiting"] > 0),
-        "allow_send": bool(cfg.get("allow_send_after_confirm")),
+        "allow_send": bool(cfg.get("allow_send_after_confirm")), "auto_send": bool(cfg.get("allow_send_after_confirm") and cfg.get("allow_auto_send")),
         "templates": cfg.get("reply_templates") or [], "version": __version__, "repo": REPO or "",
         "briefing_time": cfg.get("schedule", {}).get("briefing_time", "09:00"),
         "mail_ready": mailer.ready(cfg),
@@ -953,6 +997,61 @@ def _p_memory(body):
     return {"result": r, "memory": memory.view()}
 
 
+@route("/api/quit")
+def _p_quit(body):
+    threading.Thread(target=_quit, daemon=True).start()
+    return {}
+
+
+@route("/api/autostart")
+def _p_autostart(body):
+    if not isinstance(body.get("on"), bool):
+        raise ValueError("缺少开关的值")
+    if engine.DEMO:
+        raise ValueError("演示模式不能改开机启动")
+    from . import schedule
+    schedule.set_autostart(body["on"])
+    with engine._lock:
+        cfg = engine.load_config()
+        cfg["autostart"] = body["on"]
+        engine.save_config(cfg)
+    return {}
+
+
+@route("/api/storage")
+def _p_storage(body):
+    """数据放在哪、占多少；清理缓存；打开文件夹。"""
+    op = body.get("op")
+    freed = engine.clean_now() if op == "clean" else None
+    if op == "open":
+        osutil.open_path(engine.HOME)
+    d = lambda *n: os.path.join(engine.DATA, *n)
+    lib = sum(os.path.getsize(d(n)) for n in ("library.db", "library.db-wal", "state.json") if os.path.exists(d(n)))
+    return {"freed": freed, "path": engine.HOME, "autostart": engine.load_config().get("autostart", True), "total": engine.folder_size(engine.DATA),
+            "parts": [["附件", engine.folder_size(d("attachments")) + engine.folder_size(d("outgoing"))], ["待办和资料库", lib + engine.folder_size(d("kb")) + engine.folder_size(d("mailbox"))],
+                      ["备份", engine.folder_size(d("backup"))]]}
+
+
+@route("/api/place")
+def _p_place(body):
+    """更改数据位置：pick 弹窗选文件夹，check 看能不能用，go 开始换。"""
+    from . import library, place
+    op = body.get("op")
+    if op == "pick":
+        return {"path": place.pick()}
+    r = place.check(body.get("path"))
+    if op == "go":
+        if RESTART["state"] in ("waiting", "moving"):
+            raise ValueError("正在重启，请稍等")
+        if library.STATUS["running"]:
+            raise ValueError("正在整理资料库，等它完成后再换")
+        if r["mode"] != body.get("mode"):
+            raise ValueError("那个文件夹的内容变了，请重新选择")
+        RESTART.update(state="waiting", wait="", error="")
+        threading.Thread(target=_move, args=(r["path"], r["mode"]), daemon=True).start()
+    return {"result": r}
+
+
 @route("/api/restart")
 def _p_restart(body):
     _check_code()
@@ -1040,8 +1139,11 @@ def _p_msg_category(body):
 def _p_scan(body):
     if engine.SCAN_STATUS["running"]:
         return {"ok": False, "error": "正在扫描中"}
+    if body.get("auto") and mail.held():      # 打开程序时顺带的扫描：Outlook 弹过安全提示就不去碰，页面上会说明
+        return {}
     engine.SCAN_STATUS.update(running=True, msg="准备扫描……")
-    _bg(_scan_now, bool(body.get("full")))
+    full = bool(body.get("full"))
+    _bg(lambda: _scan_now(full) if body.get("auto") else mail.user_sync(lambda: _scan_now(full)))
     return {}
 
 
@@ -1182,7 +1284,7 @@ def _p_wait_open(body):
     f = (((st.get("waits") or {}).get(mid) or {}).get("merged") or {}).get("file")
     if not f or not os.path.exists(f):
         return {"ok": False, "error": "汇总表不存在，请重新合并"}
-    osutil.open_path(f)
+    osutil.open_attachment(f)
     return {}
 
 
@@ -1359,8 +1461,32 @@ def _p_safety(body):
     with engine._lock:
         cfg = engine.load_config()
         cfg["allow_send_after_confirm"] = not body["on"]
+        if body["on"]:
+            cfg["allow_auto_send"] = False         # 不让发送了，自动发送也一起关；以后重新打开发送，不会跟着打开
+            for r in cfg.get("auto_rules") or []:
+                r.pop("send", None)
+                r.pop("send_to", None)
         engine.save_config(cfg)
     engine.log("发送邮件已" + ("关闭：只存草稿" if body["on"] else "允许：每封由本人确认"))
+    return {}
+
+
+@route("/api/auto_send")
+def _p_auto_send(body):
+    """自动发送的总开关。打开后还要给每条自动化单独打开。"""
+    if not isinstance(body.get("on"), bool):
+        raise ValueError("缺少开关的值")
+    with engine._lock:
+        cfg = engine.load_config()
+        if body["on"] and not cfg.get("allow_send_after_confirm"):
+            raise ValueError("先打开「允许发送邮件」")
+        cfg["allow_auto_send"] = body["on"]
+        if not body["on"]:
+            for r in cfg.get("auto_rules") or []:
+                r.pop("send", None)                # 关掉再打开，要一条条重新确认
+                r.pop("send_to", None)
+        engine.save_config(cfg)
+    engine.log("自动发送总开关已" + ("打开" if body["on"] else "关闭"))
     return {}
 
 
@@ -1580,6 +1706,11 @@ def _p_reclassify(body):
     return {}
 
 
+# 页面只能和本机后台通信：万一邮件里的内容混进了页面，也传不出去；别的网站不能把 MindDesk 嵌进去骗你点按钮
+CSP = ("default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; "
+       "frame-src *; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'self'")
+
+
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
@@ -1602,6 +1733,9 @@ class H(BaseHTTPRequestHandler):
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Content-Security-Policy", CSP)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -1630,6 +1764,8 @@ class H(BaseHTTPRequestHandler):
         if not self._ok_host():
             return self._send(403, {"error": "forbidden"})
         path = self.path.split("?")[0]
+        if path.startswith("/api/") and self.headers.get("Sec-Fetch-Site") in ("cross-site", "same-site"):      # 别的网页发来的
+            return self._send(403, {"error": "forbidden"})
         try:
             return self._get(path)
         except Exception as e:
@@ -1652,6 +1788,9 @@ class H(BaseHTTPRequestHandler):
             ext = path.rsplit(".", 1)[1]
             text = plugins.asset(ext)
             return self._send(200, mail.wording(text) if ext == "js" else text, ("text/javascript" if ext == "js" else "text/css") + "; charset=utf-8")
+        if path in ("/static/faq.md", "/static/faq.en.md"):        # 常见问题：应用里和 GitHub 上看的是同一份
+            with open(os.path.join(STATIC, os.path.basename(path)), encoding="utf-8") as f:
+                return self._send(200, f.read(), "text/plain; charset=utf-8")
         m = re.fullmatch(r"/static/lang/([a-z]{2})\.txt", path)
         if m:
             fp = os.path.join(STATIC, "lang", m.group(1) + ".txt")
@@ -1866,6 +2005,8 @@ class H(BaseHTTPRequestHandler):
         except Exception:
             body = {}
         path = self.path.split("?")[0]
+        if RESTART["state"] == "moving":        # 这时写进去的会留在旧位置
+            return self._send(200, {"ok": False, "error": "正在搬数据，请等它完成"})
         try:
             self.learn = (path, body) if path in ("/api/compose/turn", "/api/compose/save", "/api/newmail/turn", "/api/newmail/create",
                                                   "/api/box/refine", "/api/box/update_draft", "/api/forward/chat") else None
@@ -1990,7 +2131,7 @@ def _library_bg():
 
 def _kb_backfill():
     """第一次（或上次 Outlook 没开没补成）：把过去半年邮件里的会议纪要补进资料。"""
-    if engine.load_state().get("kb_backfill") or not engine.load_config().get("setup_done") or not mail.outlook_running():
+    if engine.load_state().get("kb_backfill") or not engine.load_config().get("setup_done") or not mail.outlook_running() or mail.held():
         return
     try:
         from . import kb
@@ -2041,7 +2182,7 @@ def _auto_sync():
         try:
             cfg = engine.load_config()
             mins = int(cfg.get("sync_minutes", 30) or 0)
-            if not mins or not cfg.get("setup_done") or engine.SCAN_STATUS.get("running"):
+            if not mins or not cfg.get("setup_done") or engine.SCAN_STATUS.get("running") or mail.held():
                 continue
             last = engine.load_state().get("last_scan")
             due = not last or (dt.datetime.now() - dt.datetime.fromisoformat(last[:19])).total_seconds() >= mins * 60
@@ -2096,6 +2237,11 @@ def serve(port):
     osutil.setup()
     engine.secure_data_dirs()
     srv = _listen(port)
+    from . import place
+    try:
+        place.finish()
+    except Exception as e:
+        engine.log(f"清理旧位置的数据失败：{e}")
     engine.finish_switch()
     _bg(_auto_sync)
     from . import sync

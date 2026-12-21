@@ -1,10 +1,11 @@
 """让看板常驻后台、开机自动启动。扫描由看板按「自动同步」间隔自己做。
 
 - Mac：launchd（挂了自动拉起）
-- Windows：在「启动」文件夹放一个快捷脚本，登录后自动在后台运行，不需要管理员权限
+- Windows：登记在当前用户的开机启动项里（任务管理器 → 启动应用 能看到），不需要管理员权限
 """
 import os
 import plistlib
+import re
 import subprocess
 import sys
 import time
@@ -31,12 +32,25 @@ def _launchctl(*args):
     return subprocess.run(["launchctl", *args], capture_output=True, text=True)
 
 
-def _load(label, plist):
+def _write_plist():
     os.makedirs(AGENTS, exist_ok=True)
+    os.makedirs(LOG_DIR, exist_ok=True)
+    with open(_plist_path(WEB_LABEL), "wb") as f:
+        plistlib.dump({
+            "Label": WEB_LABEL,
+            "ProgramArguments": [PY, RUN, "serve"],
+            "WorkingDirectory": ROOT,
+            "RunAtLoad": True,
+            "KeepAlive": True,
+            "StandardOutPath": os.path.join(LOG_DIR, "web.log"),
+            "StandardErrorPath": os.path.join(LOG_DIR, "web.log"),
+        }, f)
+
+
+def _load(label):
     os.makedirs(DATA, exist_ok=True)
+    _write_plist()
     path = _plist_path(label)
-    with open(path, "wb") as f:
-        plistlib.dump(plist, f)
     uid = str(os.getuid())
     if label in LEGACY:
         _unload(LEGACY[label])
@@ -58,7 +72,8 @@ def _unload(label):
         os.remove(p)
 
 
-def _win_startup():
+def _win_old():
+    """旧版放在「启动」文件夹里的脚本。这种写法容易被杀毒软件拦，已经改用启动项。"""
     base = os.environ.get("APPDATA") or os.path.expanduser("~\\AppData\\Roaming")
     return os.path.join(base, "Microsoft", "Windows", "Start Menu", "Programs", "Startup", "MindDesk.vbs")
 
@@ -69,30 +84,72 @@ def _win_python():
     return w if os.path.exists(w) else PY
 
 
-def _install_win():
-    p = _win_startup()
-    os.makedirs(os.path.dirname(p), exist_ok=True)
-    cmd = f'"{_win_python()}" -X utf8 "{RUN}" serve'.replace('"', '""')
-    # vbs 用 UTF-16 保存：路径里有中文也能认
-    with open(p, "w", encoding="utf-16") as f:
-        f.write(f'CreateObject("WScript.Shell").Run "{cmd}", 0, False\r\n')
-    osutil.spawn([_win_python(), "-X", "utf8", RUN, "serve"])
-    return True
+def _win_run(on):
+    import winreg
+    with winreg.CreateKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Run") as k:
+        if on:
+            winreg.SetValueEx(k, "MindDesk", 0, winreg.REG_SZ, f'"{_win_python()}" -E -X utf8 "{RUN}" serve')
+        else:
+            try:
+                winreg.DeleteValue(k, "MindDesk")
+            except FileNotFoundError:
+                pass
+    if os.path.exists(_win_old()):
+        os.remove(_win_old())
+
+
+def folder_of(cmd):
+    """从启动命令里认出是哪个文件夹的 MindDesk；不是 MindDesk、或文件夹已经删了，返回空。"""
+    m = re.search(r'run\.py(?="*\s+serve\b)', cmd or "")
+    for i in range(m.end() if m else 0):             # 路径里可能有空格又没加引号：从左往右试，真有这个文件才算
+        if i and cmd[i - 1] not in ' "':
+            continue
+        p = cmd[i:m.end()]
+        if os.path.isabs(p) and os.path.isfile(p) and os.path.isfile(os.path.join(os.path.dirname(p), "mailbot", "engine.py")):
+            return os.path.dirname(p)
+    return ""
+
+
+def registered():
+    """开机启动里登记的是哪个文件夹的 MindDesk（可能是以前装在别处的旧版）。"""
+    try:
+        if osutil.MAC:
+            with open(_plist_path(WEB_LABEL), "rb") as f:
+                return folder_of(" ".join(plistlib.load(f)["ProgramArguments"]))
+        if osutil.WIN:
+            import winreg
+            try:
+                with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Run") as k:
+                    return folder_of(winreg.QueryValueEx(k, "MindDesk")[0])
+            except FileNotFoundError:
+                with open(_win_old(), encoding="utf-16") as f:
+                    return folder_of(f.read())
+    except (OSError, ValueError, KeyError):
+        pass
+    return ""
+
+
+def set_autostart(on):
+    """登录电脑后要不要自动运行。只改登记，不影响正在运行的后台。"""
+    if osutil.WIN:
+        _win_run(on)
+    elif osutil.MAC:
+        if on:
+            _write_plist()
+        elif os.path.exists(_plist_path(WEB_LABEL)):
+            os.remove(_plist_path(WEB_LABEL))
 
 
 def install_web(cfg):
-    if not osutil.MAC:
-        return _install_win() if osutil.WIN else bool(osutil.spawn([PY, RUN, "serve"]))
-    os.makedirs(LOG_DIR, exist_ok=True)
-    return _load(WEB_LABEL, {
-        "Label": WEB_LABEL,
-        "ProgramArguments": [PY, RUN, "serve"],
-        "WorkingDirectory": ROOT,
-        "RunAtLoad": True,
-        "KeepAlive": True,
-        "StandardOutPath": os.path.join(LOG_DIR, "web.log"),
-        "StandardErrorPath": os.path.join(LOG_DIR, "web.log"),
-    })
+    on = cfg.get("autostart", True)
+    if osutil.MAC and on:
+        return _load(WEB_LABEL)
+    if osutil.WIN or osutil.MAC:
+        try:
+            set_autostart(on)
+        except OSError:
+            pass                   # 公司电脑可能不让改启动项：这次照常打开，只是开机不自动运行
+    return bool(osutil.spawn([_win_python(), "-E", "-X", "utf8", RUN, "serve"] if osutil.WIN else [PY, RUN, "serve"]))
 
 
 def stop_web():
@@ -105,8 +162,7 @@ def stop_web():
 
 def uninstall():
     if not osutil.MAC:
-        if osutil.WIN and os.path.exists(_win_startup()):
-            os.remove(_win_startup())
+        set_autostart(False)
         return
     for label in (WEB_LABEL, *LEGACY.values(), *OLD_SCAN):
         _unload(label)

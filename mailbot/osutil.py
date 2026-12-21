@@ -48,6 +48,28 @@ def open_path(path):
         subprocess.run(["open" if MAC else "xdg-open", path])
 
 
+# 双击就会运行程序的类型：邮件里来的绝不直接打开
+RISKY = set("exe com scr pif bat cmd ps1 psm1 vbs vbe js jse wsf wsh hta msi msp msix appx appinstaller lnk url reg cpl dll jar jnlp chm hlp inf scf iso img vhd vhdx "
+            "settingcontent-ms library-ms search-ms xll wll diagcab application gadget command tool sh zsh bash terminal scpt scptd applescript workflow action app pkg mpkg dmg "
+            "mobileconfig webloc inetloc fileloc py pyw rb pl desktop".split())
+
+
+def open_attachment(path):
+    """打开邮件里来的文件。会运行程序的不打开；Windows 上标明来自网络，Office 会用「受保护的视图」打开，不直接运行宏。"""
+    ext = os.path.basename(path).rstrip(". ").rpartition(".")[2].lower()
+    if ext in RISKY:
+        raise ValueError("这类文件会在电脑上运行程序，为了安全不直接打开。确认来源可靠的话，请在邮箱里自己打开")
+    if WIN:
+        try:
+            st = os.stat(path)
+            with open(path + ":Zone.Identifier", "w", encoding="ascii") as f:
+                f.write("[ZoneTransfer]\r\nZoneId=3\r\n")
+            os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))      # 修改时间不变，拆分缓存靠它判断
+        except OSError:                                              # 移动硬盘的格式可能不支持
+            pass
+    open_path(path)
+
+
 def reveal(path):
     """在访达 / 资源管理器里定位到这个文件。"""
     if MAC:
@@ -95,8 +117,9 @@ def listeners(port):
                 out.append((int(pid), cmd))
     else:
         r = subprocess.run(["lsof", "-nP", f"-tiTCP:{int(port)}", "-sTCP:LISTEN"], capture_output=True, text=True)
+        env = dict(os.environ, LC_ALL="en_US.UTF-8")            # 不指定的话，路径里的中文可能变成乱码，认不出是不是自己
         for pid in r.stdout.split():
-            out.append((int(pid), subprocess.run(["ps", "-o", "command=", "-p", pid], capture_output=True, text=True).stdout))
+            out.append((int(pid), subprocess.run(["ps", "-ww", "-o", "command=", "-p", pid], capture_output=True, encoding="utf-8", errors="replace", env=env).stdout))
     return out
 
 

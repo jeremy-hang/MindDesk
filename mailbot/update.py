@@ -15,6 +15,7 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import zipfile
 
@@ -22,8 +23,9 @@ from . import REPO, __version__, engine, osutil
 
 API = "https://api.github.com"
 WEB = "https://github.com"
+HOSTS = ("api.github.com", "github.com", "codeload.github.com")
 MAX_ZIP = 60_000_000
-KEEP = {"data", "config.json", ".git", ".venv"}          # 更新时绝不碰的
+KEEP = {"data", "config.json", "data-location.json", ".git", ".venv"}          # 更新时绝不碰的
 _state = {"info": None, "checked": None, "next": 0}
 _lock = threading.Lock()
 
@@ -42,6 +44,9 @@ def _ver(v):
 def _get(url, limit=3_000_000):
     req = urllib.request.Request(url, headers={"User-Agent": "MindDesk", "Accept": "application/vnd.github+json, */*"})
     with urllib.request.urlopen(req, timeout=40) as r:
+        u = urllib.parse.urlparse(r.geturl())            # 中途被转到别处的一律不要
+        if u.scheme != "https" or u.hostname not in HOSTS:
+            raise ValueError("更新地址被转到了 GitHub 以外的网站，已停止")
         raw = r.read(limit + 1)
     if len(raw) > limit:
         raise ValueError("下载的文件太大，已停止")

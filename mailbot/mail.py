@@ -43,6 +43,23 @@ def backend(cfg=None):
     return importlib.import_module("." + ("outwin" if k == "outlook" and osutil.WIN else KINDS[k]), __package__)
 
 
+def held():
+    """后台读取是不是被 Outlook 的安全提示拦住、暂停了（只有 Windows 的 Outlook 经典版会）。"""
+    return getattr(backend(), "held", lambda: False)()
+
+
+def user_sync(run):
+    """本人点的同步：Outlook 弹过安全提示后，只有这样才会再去读。"""
+    b = backend()
+    getattr(b, "resume", lambda: None)()
+    ok = False
+    try:
+        run()
+        ok = True
+    finally:
+        getattr(b, "settled", lambda ok: None)(ok)
+
+
 def sent_expr(cfg):
     """「已发送」文件夹。"""
     return f"mail folder id {int(cfg['sent_folder_id'])}"

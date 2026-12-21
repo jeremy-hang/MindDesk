@@ -551,7 +551,7 @@ def analyze_workbook(path, opts=None, mine=None, matcher=None, prefer=None):
     return info
 
 
-SPLIT_VERSION = "2026-12-16.1"   # 拆分逻辑有改动就改这个号，旧的拆分缓存自动失效
+SPLIT_VERSION = "2026-12-21.1"   # 拆分逻辑有改动就改这个号，旧的拆分缓存自动失效
 
 
 def _remap_ranges(ranges, rowmap, keep_from):
@@ -799,10 +799,24 @@ def _strip_risky(wb, split_sheets):
     return sorted(removed)
 
 
+ORG_TAIL = re.compile(r"^(市|地区|省区|区|大区|片区)?(分公司|公司|办事处|分部|团队|组|部)?$")
+
+
+def _place_prefix(v, vmap):
+    """只是名字以地名开头的（「苏州银行」「杭州小笼包店」这类客户名）：地名是它名字的一部分，不等于这一行归那个地区。
+    「苏州分公司」「杭州市」这种说的就是地区，不算。"""
+    raw = str(v).strip()
+    if isinstance(vmap, Matcher) and (raw in vmap.vmap or _nkey(raw) in vmap.index):
+        return False
+    m = CITY_PREFIX.match(raw)
+    return bool(m) and norm_prov(raw) is None and not SUB_RE.match(raw) and not ORG_TAIL.match(raw[m.end():])
+
+
 def verify_split(out, specs, wanted, vmap):
     """拆完再打开检查一遍：
     - 拆分列（整列，包括表头区）出现别的省 -> 文件作废；
-    - 其他列里有单元格正好是别的对象名 -> 提醒你确认（可能是拆分列选错了）。"""
+    - 其他列里有单元格正好是别的对象名 -> 提醒你确认（可能是拆分列选错了）；
+    - 只是以别处地名开头的（客户名常这样）偶尔出现不算，同一列里占到三成才提醒。"""
     problems, warns = [], []
     wb = openpyxl.load_workbook(out, read_only=True, data_only=True)
     try:
@@ -810,6 +824,7 @@ def verify_split(out, specs, wanted, vmap):
             if sheet not in wb.sheetnames:
                 continue
             ws = wb[sheet]
+            loose, filled = {}, {}
             for rn, vals in enumerate(ws.iter_rows(min_row=1, max_col=min(200, max(col, ws.max_column or col)), values_only=True), 1):
                 v = vals[col - 1] if col - 1 < len(vals) else None
                 p = resolve(v, vmap)
@@ -818,13 +833,20 @@ def verify_split(out, specs, wanted, vmap):
                     break
                 if rn >= data_row and len(warns) < 3:
                     for ci, cv in enumerate(vals):
-                        if ci != col - 1 and isinstance(cv, str):
+                        if ci != col - 1 and isinstance(cv, str) and cv.strip():
+                            filled[ci] = filled.get(ci, 0) + 1
                             q = resolve(cv, vmap) if isinstance(vmap, Matcher) else norm_prov(cv)
                             same_kind = not isinstance(vmap, Matcher) or \
                                 {vmap.dim(q)} == {vmap.dim(w) for w in wanted}
                             if q and q != IGNORE and q not in wanted and same_kind and not is_header_word(cv):
+                                if _place_prefix(cv, vmap):
+                                    loose.setdefault(ci, []).append((rn, cv.strip()))
+                                    continue
                                 warns.append(f"「{sheet}」第 {rn} 行第 {ci + 1} 列写着「{cv.strip()}」")
                                 break
+            for ci, hits in loose.items():
+                if len(hits) >= 3 and len(hits) >= filled[ci] * 0.3:
+                    warns.append(f"「{sheet}」第 {ci + 1} 列有 {len(hits)} 行像是别处的，比如第 {hits[0][0]} 行「{hits[0][1]}」")
     finally:
         wb.close()
     return {"ok": not problems, "problems": problems, "warns": warns}
