@@ -342,10 +342,7 @@ def _path(bid):
 
 
 def _write(path, obj):
-    tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(obj, fh, ensure_ascii=False)
-    os.replace(tmp, path)
+    osutil.write_json(path, obj)
 
 
 def store(bid, data):

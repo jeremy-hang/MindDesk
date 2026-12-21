@@ -5,9 +5,9 @@
 - demo：虚构邮箱（demobox.py），演示和测试用
 各模块的函数名和返回格式一致；要支持新的邮箱，照着写一个同样的模块，登记到 KINDS 即可（tests 会核对函数齐不齐）。
 """
+import contextlib
 import importlib
 import json
-import os
 
 from . import osutil
 from .outlook import SafetyViolation  # noqa: F401
@@ -25,11 +25,10 @@ def kind(cfg=None):
     if cfg is None:
         from . import engine
         try:
-            sig = os.stat(engine.CONFIG).st_mtime_ns
-            if _cache["sig"] == sig:
+            sig = osutil.sig(engine.CONFIG)
+            if sig and _cache["sig"] == sig:
                 return _cache["kind"]
-            with open(engine.CONFIG, encoding="utf-8") as f:
-                cfg = json.load(f)
+            cfg = json.loads(osutil.read_text(engine.CONFIG))
             _cache.update(sig=sig, kind=kind(cfg))
             return _cache["kind"]
         except (OSError, ValueError):
@@ -46,6 +45,16 @@ def backend(cfg=None):
 def held():
     """后台读取是不是被 Outlook 的安全提示拦住、暂停了（只有 Windows 的 Outlook 经典版会）。"""
     return getattr(backend(), "held", lambda: False)()
+
+
+def low():
+    """不着急的后台任务包在里面：让着同步和你点的操作（Windows 的 Outlook 一次只能做一件事）。"""
+    return getattr(backend(), "low", contextlib.nullcontext)()
+
+
+def fill(msgs):
+    """列表里只有标题的邮件，补全附件和收件人。"""
+    return getattr(backend(), "fill", lambda x: x)(msgs)
 
 
 def user_sync(run):

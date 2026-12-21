@@ -225,10 +225,8 @@ def record(bid, day, vals, units):
 
 def _save(bid, h):
     p = _path(bid)
-    with open(p + ".tmp", "w", encoding="utf-8") as f:
-        json.dump(h, f, ensure_ascii=False)
-    os.chmod(p + ".tmp", 0o600)
-    os.replace(p + ".tmp", p)
+    from . import osutil
+    osutil.write_json(p, h)
 
 
 def forget(bid, day=None):

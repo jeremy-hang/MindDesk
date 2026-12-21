@@ -22,12 +22,12 @@ jobs:
           python-version: ${{ matrix.python }}
       - run: python -m pip install -r requirements.txt
       - run: python run.py check
-      - name: 用双击的脚本启动演示，确认网页能打开
+      - name: 用双击的脚本启动（虚构邮箱），确认网页能打开
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $env:MINDDESK_NO_OPEN = "1"
-          $p = Start-Process -PassThru cmd -ArgumentList "/c","演示MindDesk.bat"
+          $p = Start-Process -PassThru cmd -ArgumentList "/c","启动MindDesk.bat","demo"
           $ok = $false
           foreach ($i in 1..120) { Start-Sleep 1; try { $ok = (Invoke-WebRequest -UseBasicParsing http://127.0.0.1:8766/api/data).StatusCode -eq 200; if ($ok) { break } } catch {} }
           taskkill /T /F /PID $p.Id | Out-Null

@@ -6,6 +6,7 @@ import re
 import sys
 import threading
 import time
+import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from . import REPO, __version__, boards, engine, flow, mail, osutil, briefing, forward, assistant, llm, mailer, manual, memory, plugins, scenes
@@ -790,6 +791,7 @@ def _relaunch():
     engine._lock.acquire()    # 不在写数据的中途重启
     args = [sys.executable, os.path.join(engine.ROOT, "run.py"), "serve"]
     if osutil.WIN:            # Windows 不能原地替换进程：先启动新的（它会等端口空出来），再退出自己
+        args[1:1] = ["-E", "-X", "utf8"]          # 和开机启动的写法一样，不受电脑上别的 Python 设置影响
         osutil.spawn(args)
         os._exit(0)
     os.execv(sys.executable, args)
@@ -897,7 +899,7 @@ def api_messages(days=7):
                     "cat_label": names.get(m["category"], ""), "tag": m.get("tag") or "", "todo_id": m.get("todo_id"),
                     "attachments": real_attachments(m.get("attachments", [])), "to_me": m.get("to_me"),
                     "cc_me": m.get("cc_me"), "priority": m.get("priority", 3), "reason": m.get("reason", ""),
-                    "handled": _handled(m, st)})
+                    "unreadable": m.get("unreadable") or "", "handled": _handled(m, st)})
     out.sort(key=lambda m: m["time"], reverse=True)
     return out
 
@@ -1065,6 +1067,12 @@ def _p_todo(body):
     return {}
 
 
+@route("/api/todo/calendar")
+def _p_todo_calendar(body):
+    manual.to_calendar(str(body["id"]))
+    return {}
+
+
 @route("/api/plan")
 def _p_plan(body):
     from . import plan
@@ -1115,6 +1123,12 @@ def _p_todo_confirm_all(body):
 @route("/api/todo/complete_group")
 def _p_todo_complete_group(body):
     u = engine.complete_group(body["kind"])
+    return {"n": len(u), "undo": {"todos": u}}
+
+
+@route("/api/todo/bulk")
+def _p_todo_bulk(body):
+    u = engine.set_many({str(i): "done" for i in body.get("ids") or []})
     return {"n": len(u), "undo": {"todos": u}}
 
 
@@ -1326,8 +1340,7 @@ def _p_setup(body):
             cfg.setdefault("switch_from", engine.account_key(cfg))
         old_sign = (cfg.get("mail") or {}).get("signature")
         cfg.update(who, account=acc, mail=m,
-                   sent_folder_id=ids["sent_folder_id"], calendar_id=ids["calendar_id"],
-                   calendar_sync=bool(ids["calendar_id"]) and cfg.get("calendar_sync", True), setup_done=True)
+                   sent_folder_id=ids["sent_folder_id"], calendar_id=ids["calendar_id"], setup_done=True)
         _set_sign(cfg, body.get("signature") if isinstance(body.get("signature"), dict)
                   else {"text": cfg.get("signature_text") or old_sign, "name": cfg.get("signature_name")})
         if body.get("groups") is not None:
@@ -1434,6 +1447,9 @@ def _p_config(body):
         for k in SERVER_KEYS:                   # 程序在别处写的：用服务器上最新的，不让页面上的旧数据盖回去
             if k in cur:
                 body[k] = cur[k]
+        for k, v in body.items():                # 该是一组的变成了别的，存下来页面就打不开了
+            if isinstance(cur.get(k), (dict, list)) and not isinstance(v, type(cur[k])):
+                raise ValueError(f"设置内容不对（{k}），没有保存。请刷新页面后重试")
         if cur.get("my_name") and not str(body.get("my_name") or "").strip():
             raise ValueError("姓名不能空着")
         sign = body.pop("signature", None)
@@ -1711,6 +1727,36 @@ CSP = ("default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 
        "frame-src *; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'self'")
 
 
+# 这些参数只能是文字：存进去别的东西，页面以后每次读到都会出错
+_WORDS = {"id", "msg_id", "mid", "todo_id", "event_id", "draft_id", "key", "title", "subject", "text", "notes", "name", "q", "ask", "start", "until", "deadline", "kind",
+          "status", "category", "act", "org", "date", "note", "person", "tag"}
+
+
+def _tidy(path, body):
+    """页面发来的内容先核对一遍类型，不对就拒绝，不让它进到数据里。"""
+    if not isinstance(body, dict):
+        raise ValueError("请求内容不对，请刷新页面后重试")
+    for k in _WORDS & body.keys():
+        v = body[k]
+        if isinstance(v, (dict, list, bool)):
+            raise ValueError(f"请求内容不对（{k}），请刷新页面后重试")
+        if isinstance(v, (int, float)):
+            body[k] = str(v)
+    return body
+
+
+def _oops(path, e):
+    """出错时给用户看的话。程序自己写的提示原样给；别的多半是程序的问题：说人话，位置记进日志，方便查。"""
+    s = str(e)
+    if isinstance(e, KeyError):
+        s = f"请求缺少参数 {e}，请刷新页面后重试"
+    elif isinstance(e, (TypeError, AttributeError, IndexError)) or type(e) in (ValueError, AssertionError) and not re.search("[\u4e00-\u9fff]", s):
+        s = f"这一步没有做成，请刷新页面后重试；一直这样，请到「关于」里反馈（{type(e).__name__}：{s[:120]}）"
+    at = [f"{os.path.basename(f.filename)}:{f.lineno}" for f in traceback.extract_tb(e.__traceback__) if "mailbot" in f.filename]
+    engine.log(f"接口出错 {path}：{e!r}（{' > '.join(at[-3:])}）")
+    return s
+
+
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
@@ -1768,10 +1814,11 @@ class H(BaseHTTPRequestHandler):
             return self._send(403, {"error": "forbidden"})
         try:
             return self._get(path)
+        except ConnectionError:                    # 页面关了或刷新了，没等结果：不算出错
+            return
         except Exception as e:
             # 出错也要回一个 JSON，不能直接断开连接（否则网页整页空白）
-            engine.log(f"接口出错 {path}：{e}")
-            return self._send(500, {"ok": False, "error": f"读取失败：{e}"})
+            return self._send(500, {"ok": False, "error": f"读取失败：{_oops(path, e)}"})
 
     def _get(self, path):
         if path in ("/", "/index.html"):
@@ -2008,6 +2055,7 @@ class H(BaseHTTPRequestHandler):
         if RESTART["state"] == "moving":        # 这时写进去的会留在旧位置
             return self._send(200, {"ok": False, "error": "正在搬数据，请等它完成"})
         try:
+            _tidy(path, body)
             self.learn = (path, body) if path in ("/api/compose/turn", "/api/compose/save", "/api/newmail/turn", "/api/newmail/create",
                                                   "/api/box/refine", "/api/box/update_draft", "/api/forward/chat") else None
             if path in POST:
@@ -2104,12 +2152,8 @@ class H(BaseHTTPRequestHandler):
                 return self._send(404, {"error": "not found"})
         except mail.SafetyViolation as e:
             return self._send(200, {"ok": False, "error": str(e)})
-        except KeyError as e:
-            engine.log(f"接口缺少参数 {path}：{e}")
-            return self._send(200, {"ok": False, "error": f"请求缺少参数 {e}，请刷新页面后重试"})
         except Exception as e:
-            engine.log(f"接口出错 {path}：{e}")
-            return self._send(200, {"ok": False, "error": str(e)})
+            return self._send(200, {"ok": False, "error": _oops(path, e)})
         return self._send(404, {"error": "not found"})
 
 
@@ -2209,10 +2253,10 @@ def _auto_sync():
                     notices.safe("system", "Outlook 没有打开，自动同步暂停了。打开 Outlook 后会自动继续", key=f"olpause:{today}", popup=True, sub="自动同步已暂停")
                 continue
             _OUTLOOK_WARNED["day"] = None                   # Outlook 打开过，下次再关掉时重新提醒
-            _kb_backfill()
             engine.log(f"自动同步（每 {mins} 分钟）" if due else "发现新邮件")
             _scan_now()
             _library_bg()
+            _bg(_kb_backfill)                               # 新邮件先出来，历史的慢慢补
         except Exception as e:
             engine.log(f"自动同步出错：{e}")
 

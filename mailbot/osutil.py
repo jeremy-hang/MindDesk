@@ -3,10 +3,23 @@ import base64
 import os
 import subprocess
 import sys
+import threading
+import time
 
 MAC = sys.platform == "darwin"
 WIN = sys.platform == "win32"
 NO_WINDOW = 0x08000000 if WIN else 0          # Windows 上运行系统命令时不闪黑窗口
+
+
+class lazy:
+    """用到时才载入的组件。读写 Excel 的组件有上百个文件，占了后台启动一大半时间，打开看板却用不到它。"""
+
+    def __init__(self, name):
+        self._name = name
+
+    def __getattr__(self, k):
+        import importlib
+        return getattr(importlib.import_module(self._name), k)
 
 
 def setup():
@@ -88,6 +101,13 @@ $n.ShowBalloonTip(8000,__T__,__M__,'Info');Start-Sleep -Seconds 9;$n.Dispose()
 """
 
 
+def _quiet(script):
+    try:
+        powershell(script, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
 def notify(title, message, subtitle=""):
     """右上角 / 右下角的系统通知。失败不影响主流程。"""
     title, message, subtitle = str(title)[:60], str(message)[:220], str(subtitle)[:80]
@@ -98,17 +118,111 @@ def notify(title, message, subtitle=""):
                             + (f" subtitle {q(subtitle)}" if subtitle else "")], capture_output=True, timeout=20)
         elif WIN:
             t = title + (" · " + subtitle if subtitle else "")
-            powershell(_TOAST.replace("__T__", ps_quote(t)).replace("__M__", ps_quote(message)), timeout=30)
+            # 通知要显示九秒才收起，不能让同步站在这里等
+            s = _TOAST.replace("__T__", ps_quote(t)).replace("__M__", ps_quote(message))
+            threading.Thread(target=_quiet, args=(s,), daemon=True).start()
         else:
             subprocess.run(["notify-send", title, (subtitle + "\n" if subtitle else "") + message], capture_output=True, timeout=10)
     except Exception:
         pass
 
 
+def processes():
+    """正在运行的程序名（小写），只用在 Windows 上。直接问系统，几毫秒；用 tasklist 要起一个新进程，慢的电脑要一两秒。"""
+    if not WIN:
+        return set()
+    import ctypes
+    from ctypes import wintypes as w
+
+    class Entry(ctypes.Structure):
+        _fields_ = [("dwSize", w.DWORD), ("cntUsage", w.DWORD), ("pid", w.DWORD), ("heap", ctypes.c_size_t), ("module", w.DWORD), ("threads", w.DWORD),
+                    ("parent", w.DWORD), ("pri", w.LONG), ("flags", w.DWORD), ("exe", w.WCHAR * 260)]
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    k.CreateToolhelp32Snapshot.argtypes, k.CreateToolhelp32Snapshot.restype = [w.DWORD, w.DWORD], w.HANDLE
+    k.Process32FirstW.argtypes = k.Process32NextW.argtypes = [w.HANDLE, ctypes.POINTER(Entry)]
+    k.CloseHandle.argtypes = [w.HANDLE]
+    h = k.CreateToolhelp32Snapshot(2, 0)
+    if h in (None, w.HANDLE(-1).value):
+        return set()
+    out, e = set(), Entry()
+    e.dwSize = ctypes.sizeof(Entry)
+    try:
+        ok = k.Process32FirstW(h, ctypes.byref(e))
+        while ok:
+            out.add(e.exe.lower())
+            ok = k.Process32NextW(h, ctypes.byref(e))
+    finally:
+        k.CloseHandle(h)
+    return out
+
+
+def _port_pids(port):
+    """Windows：在监听这个端口的进程号，直接查系统的连接表。查不了返回 None。"""
+    import ctypes
+    import struct
+    try:
+        ask = ctypes.WinDLL("iphlpapi").GetExtendedTcpTable
+        out = []
+        for family, size, at_port, at_pid in ((2, 24, 8, 20), (23, 56, 20, 52)):       # IPv4、IPv6
+            n = ctypes.c_ulong(0)
+            for _ in range(5):                                      # 第一次问要多大地方；问完又有新连接，就再来一次
+                buf = ctypes.create_string_buffer(max(n.value, 4))
+                rc = ask(buf, ctypes.byref(n), 0, family, 3, 0)
+                if rc != 122:
+                    break
+            if rc:
+                if family == 2:
+                    return None
+                continue
+            raw = buf.raw
+            for k in range(struct.unpack_from("<I", raw)[0]):
+                at = 4 + k * size
+                if struct.unpack_from(">H", raw, at + at_port)[0] == int(port):
+                    out.append(struct.unpack_from("<I", raw, at + at_pid)[0])
+        return list(dict.fromkeys(out))
+    except (OSError, AttributeError, struct.error):
+        return None
+
+
+def _cmdline(pid):
+    """Windows：进程的启动命令。没有权限或系统太旧就返回空。"""
+    import ctypes
+    from ctypes import wintypes as w
+    try:
+        k, nt = ctypes.WinDLL("kernel32"), ctypes.WinDLL("ntdll")
+        k.OpenProcess.argtypes, k.OpenProcess.restype = [w.DWORD, w.BOOL, w.DWORD], w.HANDLE
+        k.CloseHandle.argtypes = [w.HANDLE]
+        nt.NtQueryInformationProcess.argtypes = [w.HANDLE, ctypes.c_int, ctypes.c_void_p, w.ULONG, ctypes.POINTER(w.ULONG)]
+        h = k.OpenProcess(0x1000, False, pid)
+        if not h:
+            return ""
+        try:
+            buf, n = ctypes.create_string_buffer(70000), w.ULONG(0)
+            if nt.NtQueryInformationProcess(h, 60, buf, len(buf), ctypes.byref(n)):
+                return ""
+            size = ctypes.c_ushort.from_buffer(buf).value          # 开头是长度和地址，文字紧跟在后面
+            return ctypes.string_at(ctypes.c_void_p.from_buffer(buf, ctypes.sizeof(ctypes.c_void_p)).value, size).decode("utf-16-le", "replace") if size else ""
+        finally:
+            k.CloseHandle(h)
+    except (OSError, AttributeError, ValueError):
+        return ""
+
+
+def port_idle(port):
+    """这个端口确定没有程序在用。Windows 上去连一个没人用的端口要白等两秒，启动时要问好几次；查系统的连接表立刻就知道。"""
+    return WIN and _port_pids(port) == []        # 别的系统连接会马上被拒绝，不用这个办法
+
+
 def listeners(port):
     """哪些进程在监听这个端口：[(进程号, 启动命令)]。"""
     out = []
     if WIN:
+        pids = _port_pids(port)
+        if pids is not None:
+            out = [(p, _cmdline(p)) for p in pids]
+            if all(c for _, c in out):
+                return out
+            out = []
         r = powershell(f"Get-NetTCPConnection -State Listen -LocalPort {int(port)} -ErrorAction SilentlyContinue | ForEach-Object "
                        "{ $p=Get-CimInstance Win32_Process -Filter \"ProcessId=$($_.OwningProcess)\"; \"$($p.ProcessId)`t$($p.CommandLine)\" }")
         for line in (r.stdout or "").splitlines():
@@ -154,10 +268,60 @@ def write_json(path, data, **kw):
     """整份写好再替换原文件，只有本人能读；写到一半断电也不会留下半截文件。"""
     import json
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    fd = os.open(path + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, **kw)
-    os.replace(path + ".tmp", path)
+    text = json.dumps(data, ensure_ascii=False, **kw)              # 先整份转成文字：比边转边写快好几倍，转换出错也不会动到文件
+    tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"      # 几个地方同时保存，也不会写到同一个临时文件里
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())                                   # 真正写到硬盘再替换，不然突然断电可能只剩一个空文件
+        replace(tmp, path)
+    except BaseException:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+
+
+_io = threading.Lock()             # 自己的几个线程之间，读和替换不同时进行
+
+
+def _again(f):
+    """Windows 上文件正被别处打开（另一个请求在读、杀毒软件在扫描）时，替换和打开都会被拒绝，等一下就好。"""
+    for i in range(50):
+        try:
+            return f()
+        except PermissionError:
+            if not WIN or i == 49:
+                raise
+            time.sleep(0.01 if i < 20 else 0.1)
+
+
+def replace(a, b):
+    with _io:
+        _again(lambda: os.replace(a, b))
+
+
+def read_text(path):
+    def go():
+        with open(path, encoding="utf-8") as f:
+            return f.read()
+    with _io:
+        return _again(go)
+
+
+def sig(path):
+    """文件变没变过的记号，没有这个文件就是 None。Windows 上看一眼时间也会短暂打开文件，挡住正要保存的，所以同样排队。"""
+    def go():
+        s = os.stat(path)
+        return path, s.st_mtime_ns, s.st_size, s.st_ino      # 两次保存可能落在同一个时间刻度里，只看时间会用到旧的
+    with _io:
+        try:
+            return _again(go)
+        except FileNotFoundError:
+            return None
 
 
 def has_outlook():

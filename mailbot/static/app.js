@@ -164,6 +164,9 @@ function staleCheck(d){const old=d.stale===undefined,b0=$('#bkUpd');if(d.stale==
   b.innerHTML=old?`${ic('refresh')}<span>后台还是旧版本，新功能用不了。请双击「启动MindDesk」重启，再刷新页面</span><b onclick="this.parentElement.remove()" title="稍后">×</b>`
     :`${ic('refresh')}<span>MindDesk 有更新，重启后生效</span><button class="btn sm pri" onclick="restartBk(this)">重启</button>`;
   document.body.appendChild(b)}
+/* 设置里的「重启」：用同一条提示显示进度，好了自动刷新页面 */
+function restartNow(){let b=$('#bkUpd');if(b&&b.dataset.busy)return;if(b)b.remove();b=document.createElement('div');b.id='bkUpd';b.className='uiupd';
+  b.innerHTML=`${ic('refresh')}<span>重启 MindDesk</span><button class="btn sm pri" onclick="restartBk(this)">重启</button>`;document.body.appendChild(b);restartBk(b.querySelector('button'))}
 async function restartBk(btn){if(!await saveAll())return toast('有修改还没存上，先不重启，请稍后再试',5000);const b=btn.parentElement;
   try{if(WB&&WB.mid)wbSave()}catch(e){}
   const p0=await pingBk(),r=await post('/api/restart',{});if(!r.ok)return toast('没有重启：'+(r.error||''),6000);
@@ -416,7 +419,7 @@ function item(t){
   const fmid=t.forward_msg||t.msg_id;
   // 每张卡片常驻一个主按钮（待转发 = 拆分分发，其它 = AI 处理）；转发、推迟、「···」鼠标移上来才出现
   const isF=t.kind==='forward';
-  const more=['open','edit',...(snz?['unsnooze']:[]),...(isF&&t.draft_groups.length?['files']:[]),
+  const more=['open','edit',...(canCal(t)?['cal']:[]),...(snz?['unsnooze']:[]),...(isF&&t.draft_groups.length?['files']:[]),
     ...(t.status!=='done'&&isF?['notfwd']:[]),...(t.status!=='done'&&t.kind!=='approve'?['nothing']:[])];
   const actions=t.status==='suspected'
     ?`<button class="btn sm pri" onclick="setS(this,${jsArg(t.id)},'done')">确认完成</button><button class="btn sm" onclick="setS(this,${jsArg(t.id)},'open')">还没完成</button>`
@@ -667,7 +670,8 @@ async function settingsView(){
    <div class="set2">
    <div class="row"><label>读取最近几天的邮件</label><input type="number" id="s_days" min="1" max="365" value="${c.scan_days}" title="只影响读取新邮件的范围；已生成的待办不受影响，完成前会一直保留"></div>
    <div class="row"><label>截止前几天预警</label><input type="number" id="s_warn" min="0" max="30" value="${c.deadline_warn_days}"></div>
-   <div class="row"><label>写入 Outlook 日历</label>${sw('s_cal',c.calendar_sync)}</div>
+   <div class="row wide"><label>待办自动写入日历</label><div>${sw('s_cal',c.calendar_sync)} <span class="tipline">有截止时间的新待办写进 Outlook 日历。关掉后，可以在单条待办里点「加入日历」；以前写进去的留着，照样更新</span></div></div>
+   <div class="row wide"><label>会议通知自动写入日历</label><div>${sw('s_mcal',c.meeting_sync)} <span class="tipline">邮件正文里写明时间的会议、培训。Outlook 里的会议邀请不受影响</span></div></div>
    <div class="row"><label>日历提前几分钟提醒</label><input type="number" id="s_rem" min="0" value="${c.reminder_minutes}"></div>
    <div class="row wide"><label>紧急事项弹系统通知</label><div>${sw('s_ntf',c.notify!==false)} <span class="tipline">今天到期、已逾期或高优先级的新事项</span></div></div></div>
   </div></div>
@@ -780,7 +784,7 @@ const SETS=autoSaver(()=>saveSettings(),k=>{const e=$('#saveSt');if(!e)return;co
 const fmtSize=n=>n>=1e9?(n/1e9).toFixed(1)+' GB':n>=1e6?Math.round(n/1e6)+' MB':Math.ceil(n/1e3)+' KB';
 async function runSettings(r){r=r||await post('/api/storage',{});const el=$('#runBox');if(!el)return;if(!r.ok){el.innerHTML='<div class="tipline">重启 MindDesk 后可用</div>';return}
   el.innerHTML=`<div class="row"><label>开机自动运行</label><div><label class="sw"><input type="checkbox" ${r.autostart?'checked':''} onchange="autoStart(this)"><i></i></label> <span class="tipline">关掉后，双击「启动MindDesk」才会运行</span></div></div>
-   <div class="row"><label>退出</label><div><button class="btn sm" onclick="quitApp()">退出 MindDesk</button> <span class="tipline">关掉网页不会退出，后台还在收邮件</span></div></div>
+   <div class="row"><label>重启和退出</label><div><button class="btn sm" onclick="restartNow()">重启</button> <button class="btn sm" onclick="quitApp()">退出 MindDesk</button> <span class="tipline">关掉网页不会退出，后台还在收邮件</span></div></div>
    <div class="row"><label>数据位置</label><div style="min-width:0"><span data-raw style="word-break:break-all">${esc(r.path)}</span> <button class="btn sm ghost" onclick="post('/api/storage',{op:'open'})">打开文件夹</button> <button class="btn sm" onclick="placeChange(this)">更改位置</button></div></div>
    <div class="row"><label>占用空间</label><div><b>${fmtSize(r.total)}</b> <button class="btn sm" onclick="cleanCache(this)">清理缓存</button><div class="tipline">${r.parts.map(([n,s])=>`<span>${esc(n)}</span> <span>${fmtSize(s)}</span>`).join(' · ')}</div></div></div>
    <div class="hint">清理缓存只清掉能重新生成的文件和更新留下的旧程序，待办、资料库和附件原件不动。要卸载，请双击文件夹里的「卸载MindDesk」。</div>`}
@@ -897,7 +901,7 @@ async function saveSettings(){
   let sign;if(SIGN.sig==='text'&&!SIGN.text.trim())bad('#s_sigt','签名内容还是空的');
   else{sign={name:SIGN.sig.startsWith('o:')?SIGN.sig.slice(2):'',text:SIGN.sig==='text'?SIGN.text.trim():''};c.signature_name=sign.name;c.signature_text=sign.text}
   c.scan_days=+$('#s_days').value||30;c.deadline_warn_days=+$('#s_warn').value;c.reminder_minutes=+$('#s_rem').value;
-  c.calendar_sync=$('#s_cal').checked;c.outlook_categories=$('#s_cat').checked;c.auto_create_forward_drafts=$('#s_auto').checked;c.auto_prepare=$('#s_prep').checked;
+  c.calendar_sync=$('#s_cal').checked;c.meeting_sync=$('#s_mcal').checked;c.outlook_categories=$('#s_cat').checked;c.auto_create_forward_drafts=$('#s_auto').checked;c.auto_prepare=$('#s_prep').checked;
   const s0=CFG.schedule||{},w0=CFG.weekly_summary||{},hm=(sel,old)=>{const v=$(sel).value.trim();if(/^\d{1,2}:\d{2}$/.test(v))return v;bad(sel,'时间没有填好');return old};
   const bf=$('#s_bfreq').value;let bdays=bf==='all'?[0,1,2,3,4,5,6]:bf==='work'?[0,1,2,3,4]:[...document.querySelectorAll('.s_bd')].filter(x=>x.checked).map(x=>+x.value);
   if(!bdays.length){bdays=s0.briefing_days;bad('#s_bfreq','每日总结请至少选一天')}
@@ -1460,7 +1464,7 @@ function mailListHtml(){if(MBOX!=='inbox')return boxListHtml();const {base,st,gs
       return `<div class="wbi mi ${String(m.id)===WB.mid?'on':''} ${mIsH(m)&&a.length===1?'done':''}" onclick="LAST_MAIL=${jsArg(String(m.id))};openWork(${jsArg(String(m.id))},'${isF?'split':'reply'}')">${av(m.sender)}<div class="wbi-b">
         <div class="mi1"><b>${esc(names.slice(0,2).join('、'))}${names.length>2?'等':''}</b>${a.length>1?`<span class="cnt">${a.length}</span>`:''}${(m.attachments||[]).length?ic('clip','i ac'):''}<span class="sp"></span><span class="tm">${fmtTime(m.time)}</span></div>
         <div class="wbi-t">${esc(m.subject)}</div>${m.summary?`<div class="wbi-m">${esc(m.summary)}</div>`:''}
-        <div class="wbi-g">${aiTag(aiMailSt(String(m.id)))}<span class="chip c-${m.category}">${esc(m.cat_label)}</span>${m.tag?`<span class="tg b">${esc(m.tag)}</span>`:''}${m.todo_id&&!mIsH(m)?'<span class="tg a">已变成待办</span>':''}${a.length>1&&hd?`<span class="tg g">${hd} 封已处理</span>`:hsBadges(m.handled,true)}</div></div></div>`}).join('')
+        <div class="wbi-g">${aiTag(aiMailSt(String(m.id)))}<span class="chip c-${m.category}">${esc(m.cat_label)}</span>${m.unreadable?`<span class="chip c-noread" title="${esc(m.unreadable)}">读不到正文</span>`:''}${m.tag?`<span class="tg b">${esc(m.tag)}</span>`:''}${m.todo_id&&!mIsH(m)?'<span class="tg a">已变成待办</span>':''}${a.length>1&&hd?`<span class="tg g">${hd} 封已处理</span>`:hsBadges(m.handled,true)}</div></div></div>`}).join('')
       :`<div class="empty" style="padding:30px 10px">${mailStat==='unhandled'?'没有待处理的邮件':'没有邮件'}</div>`}</div>
     ${mailStat==='unhandled'&&pend.length?`<div class="mlf"><button class="btn sm ghost" onclick="markAllHandled(${jsArg(pend.map(m=>m.id).join(','))})">${ic('check')}全部标为不需要回复（${pend.length} 封）…</button></div>`:''}`}
 function mlRefresh(){const l=mailItems();if(!l.some(x=>x.mid===WB.mid)&&l[0]){LAST_MAIL=l[0].mid;openWork(l[0].mid,l[0].kind==='forward'?'split':'reply')}else if(!l.length&&view==='work'){view='mail';_render()}else renderWorkList()}
@@ -1768,6 +1772,9 @@ function todosView(){tdSync();const P=tdPools();
   const banner=sus.length&&(TD.status==='open'||FU)?`<div class="abar"><span class="ic" style="background:var(--greenSoft);color:var(--greenInk)">${ic('check')}</span><div class="t">AI 看了邮件，觉得这 ${sus.length} 件你可能已经办完了<br><small>${sus.map(t=>esc(t.title)).join(' · ')}</small></div>
     <button class="btn sm" onclick="TD.susp=!TD.susp;render()">${TD.susp?'收起':'逐个看'}</button><button class="btn sm pri" onclick="confirmAll()">都标为完成</button></div>
     ${TD.susp?`<div class="panel" style="margin-bottom:10px">${sus.map(t=>`<div class="tr"><div class="bd"><div class="l1"><span class="tt">${esc(t.title)}</span></div><div class="l2">${esc(t.suspect_reason||'')}</div></div><div class="ra" style="opacity:1"><button class="btn sm pri" onclick="setS(this,${jsArg(t.id)},'done')">确认完成</button><button class="btn sm" onclick="setS(this,${jsArg(t.id)},'open')">还没完成</button></div></div>`).join('')}</div>`:''}`:'';
+  let tip=true;try{tip=!localStorage.getItem('tdBulkTip')}catch(e){}
+  const many=tip&&TD.status==='open'&&!SEL.on&&P.open.length>=20?`<div class="abar"><span class="ic amber">${ic('list')}</span><div class="t">有 ${P.open.length} 件待办，以前的可能早就办完了<br><small>可以一次标为完成，邮件不会删除，也能撤销</small></div>
+    <button class="btn sm pri" onclick="tdBulkMenu(this)">批量完成 ▾</button><button class="btn sm ghost" onclick="try{localStorage.setItem('tdBulkTip','1')}catch(e){};render()">不用了</button></div>`:'';
   const seg=[['open','进行中',P.open.length],['waits',LABEL.waits,(D.waits_open||0)+sus.length],['snoozed','已推迟',P.snoozed.length],['done','已完成',D.done_total||0]].map(([k,l,n])=>`<span class="${TD.status===k?'on':''}" onclick="TD.status='${k}';TD.sel=null;render()">${l}<em>${n}</em></span>`).join('');
   const types=TD_TYPES.filter(([k])=>k==='all'||tc(k)||TD.type===k).map(([k,l])=>`<span class="tchip ${TD.type===k?'on':''}" onclick="TD.type='${k}';render()">${k==='star'?ic('star'):''}${l}<em>${tc(k)}</em></span>`).join('');
   let body='';
@@ -1775,13 +1782,24 @@ function todosView(){tdSync();const P=tdPools();
   else if(TD.status==='done')body=`<div style="padding:4px 16px 12px">${doneBody()}</div>`;
   else if(!arr.length)body=emptyBox(q?'没有匹配的结果':TD.status==='snoozed'?'没有推迟中的待办':'这一类没有待办');
   else body=tdGroups(arr).map(g=>`${g.label?`<div class="g2 ${g.red?'r':''}">${esc(g.label)}<em>${g.sub?esc(g.sub)+' · ':''}${g.items.length}</em>${g.k==='none'&&D.ai_enabled&&TD.group==='due'?'':''}</div>`:''}${g.items.map(tdRow).join('')}`).join('');
-  return `<div class="tdbox ${TD.status==='done'||FU?'nodtl':''}"><div style="min-width:0">${TD.status==='open'?qaddBar():''}${banner}
+  return `<div class="tdbox ${TD.status==='done'||FU?'nodtl':''}"><div style="min-width:0">${TD.status==='open'?qaddBar():''}${many}${banner}
     <div class="panel tdl"><div class="ttool"><div class="seg">${seg}</div><span class="sp"></span>
       ${TD.status==='open'?rvBtn():''}${TD.status==='done'||FU?'':`<button class="btn sm ghost" onclick="tdGroupMenu(this)">${esc(gname)} ▾</button>`}
-      ${arr.length&&TD.status!=='done'?`<button class="btn sm ${SEL.on?'pri':'ghost'}" title="一次处理多件" onclick="selMode(${!SEL.on})">${ic('list')}${SEL.on?'退出多选':'多选'}</button>`:''}</div>
+      ${arr.length&&TD.status!=='done'?`${SEL.on?`<button class="btn sm pri" onclick="selMode(false)">${ic('list')}退出多选</button>`:`<button class="btn sm ghost" onclick="tdBulkMenu(this)">${ic('check')}批量完成 ▾</button>`}`:''}</div>
       ${TD.status==='done'||FU?'':`<div class="ttool" style="padding:0 16px 10px;gap:18px">${types}</div>`}
       ${body}</div></div>
     ${TD.status==='done'||FU?'':`<div class="panel dtl" id="tdDtl">${tdDetail()}</div>`}</div>`}
+/* 批量完成：现在这一页看得到的，按「全部 / 一周前收到的 / 已逾期的」一次标完，或者自己勾 */
+function tdNow(){const b=(tdPools()[TD.status]||[]).filter(match);return TD.type==='all'?b:b.filter(t=>TD.type==='star'?t.star:t.kind===TD.type)}
+const TD_BULK={all:['全部完成',()=>true],old:['一周前收到的',t=>!t.manual&&t.age>=7],over:['已逾期的',t=>tdDueBucket(t)==='over']};
+function tdBulkMenu(btn){const a=tdNow(),p=popNew('pop gmenu2');
+  p.innerHTML=Object.entries(TD_BULK).map(([k,[l,f]])=>{const n=a.filter(f).length;return n?`<div class="o" onclick="closePop();tdBulk('${k}')">${l}<small>${n} 件</small></div>`:''}).join('')+`<div class="sepl"></div><div class="o" onclick="closePop();selMode(true)">自己勾选…</div>`;
+  popShow(p,btn)}
+async function tdBulk(k){const l=tdNow().filter(TD_BULK[k][1]),me=l.filter(t=>t.manual).length,st=l.filter(t=>t.star).length;if(!l.length)return;
+  if(!await uiConfirm(`把${k==='all'?'':TD_BULK[k][0]} ${l.length} 件待办标为完成？${me||st?`\n其中${[me?`你自己添加的 ${me} 件`:'',st?`标了重点的 ${st} 件`:''].filter(Boolean).join('、')}。`:'\n'}邮件不会删除。完成后可以撤销，也可以在「已完成」里恢复。`,{ok:'标为完成',danger:false}))return;
+  await bulkDone(l.map(t=>t.id))}
+async function bulkDone(ids){const r=await post('/api/todo/bulk',{ids});if(!r.ok){toast(r.error==='not found'?'MindDesk 有更新，重启后才能用':'没有完成：'+(r.error||''),5000);return false}
+  toastUndo(`已完成 ${r.n} 项`,r.undo,15000);DONE=null;await load();return true}
 function tdGroupMenu(btn){const p=popNew('pop gmenu2');
   p.innerHTML=`<div class="h">分组</div>`+TD_GROUPS.map(([k,l,s],i)=>`${i===3?'<div class="sepl"></div>':''}<div class="o ${TD.group===k?'on':''}" onclick="TD.group='${k}';try{localStorage.setItem('tdGroup','${k}')}catch(e){};closePop();render()">${TD.group===k?ic('check'):'<span style="width:14px"></span>'}${l}${s?`<small>${s}</small>`:''}</div>`).join('');
   popShow(p,btn)}
@@ -1828,6 +1846,7 @@ function tdDetail(){const t=tdCur();if(!t)return `<div class="empty" style="padd
   <div class="props">
     <span class="k">截止</span><span class="v"><input type="date" class="fin" value="${esc(dl.slice(0,10))}" onchange="tdSetDue(${jsArg(t.id)},this.value)">
       ${[['today','今天'],['tomorrow','明天'],['fri','本周五']].map(([k,l])=>`<span class="tg ck2" onclick="tdQuickDue(${jsArg(t.id)},'${k}')">${l}</span>`).join('')}${dl?`<span class="lnk" onclick="tdSetDue(${jsArg(t.id)},'')">清除</span>`:''}</span>
+    ${t.has_event||!done?`<span class="k">日历</span><span class="v">${t.has_event?`<span class="ph">${ic('cal','i" style="width:13px;height:13px;vertical-align:-2px')} 已加入日历</span>`:canCal(t)?`<button class="btn sm" onclick="toCal(${jsArg(t.id)},this)">${ic('cal')}加入日历</button>`:`<span class="ph">${dl?'截止时间已过，改时间后可以加入':'设了截止时间就可以加入'}</span>`}</span>`:''}
     ${t.manual?`<span class="k">重复</span><span class="v"><select class="fin" onchange="tdSetRepeat(${jsArg(t.id)},this.value)">${[['','不重复'],['daily','每天'],['workday','每个工作日'],['weekly','每周'],['monthly','每月这一天'],['monthend','每月底']].map(([k,l])=>`<option value="${k}" ${(rep.type||'')===k?'selected':''}>${l}</option>`).join('')}</select></span>`:''}
     <span class="k">团队</span><span class="v">${provs.map(p=>`<span class="tg ck2 ${teamsOn.includes(p)?'on':''}" onclick="tdTeam(${jsArg(t.id)},${jsArg(p)})">${esc(p)}</span>`).join('')||'<span class="ph">还没有团队，去「联系人」里建</span>'}</span>
     <span class="k">相关的人</span><span class="v"><input class="fin" style="flex:1" placeholder="用顿号隔开" value="${esc((t.people||[]).join('、'))}" onblur="tdSave(${jsArg(t.id)},{people:this.value.split(/[、,，;；\\s]+/).filter(Boolean)},${jsArg((t.people||[]).join('、'))},this.value)"></span>
@@ -2640,16 +2659,19 @@ function selMode(on){SEL.on=on;SEL.ids.clear();render();renderSelBar()}
 function selToggle(id,on){on?SEL.ids.add(id):SEL.ids.delete(id);renderSelBar()}
 function renderSelBar(){let b=$('#selbar');if(!b){b=document.createElement('div');b.id='selbar';b.className='selbar';document.body.appendChild(b)}
   document.body.classList.toggle('hassel',!!SEL.on);if(!SEL.on){b.style.display='none';return}b.style.display='flex';
-  b.innerHTML=`<span>已选 <b>${SEL.ids.size}</b> 项</span><button class="btn sm pri" ${SEL.ids.size?'':'disabled'} onclick="selDo('done')">${ic('check')}标记完成</button>
+  const all=tdNow(),full=all.length&&all.every(t=>SEL.ids.has(t.id));
+  b.innerHTML=`<label class="selall"><input type="checkbox" ${full?'checked':''} onchange="selAll(this.checked)">全选</label><span>已选 <b>${SEL.ids.size}</b> 项</span><button class="btn sm pri" ${SEL.ids.size?'':'disabled'} onclick="selDo('done')">${ic('check')}标记完成</button>
    <button class="btn sm" ${SEL.ids.size?'':'disabled'} onclick="selDo('tomorrow')">${ic('alarm')}推迟到明天</button><button class="btn sm" ${SEL.ids.size?'':'disabled'} onclick="selDo('monday')">推迟到下周一</button>
    <button class="btn sm ghost" onclick="selMode(false)">退出多选</button>`}
+function selAll(on){SEL.ids.clear();if(on)tdNow().forEach(t=>SEL.ids.add(t.id));render();renderSelBar()}
 async function selDo(act){const ids=[...SEL.ids];if(!ids.length)return;
   if(act==='done'&&!await uiConfirm(`把选中的 ${ids.length} 项标记为完成？`))return;
-  let ok=0;const bad=[],undo=[];
-  for(const id of ids){if(act==='done'){const t=findTodoAny(id);undo.push({id,prev:t?t.status:'open'})}const r=act==='done'?await post('/api/todo',{id,status:'done'}):await post('/api/todo/snooze',{id,when:act});if(r.ok){ok++;SEL.ids.delete(id)}else bad.push(r.error)}
-  const verb=act==='done'?'已完成':'已推迟';
+  if(act==='done'){if(await bulkDone(ids))selMode(false);return}
+  let ok=0;const bad=[];
+  for(const id of ids){const r=await post('/api/todo/snooze',{id,when:act});if(r.ok){ok++;SEL.ids.delete(id)}else bad.push(r.error)}
+  const verb='已推迟';
   if(bad.length)toast(`${verb} ${ok} 项，${bad.length} 项没成功（${bad[0]||'未知原因'}），没成功的仍保持选中`,6000);
-  else if(act==='done')toastUndo(`${verb} ${ok} 项`,{todos:undo});else toast(`${verb} ${ok} 项`);DONE=null;await load();renderSelBar()}
+  else toast(`${verb} ${ok} 项`);DONE=null;await load();renderSelBar()}
 function snoozeMenu(btn,id){const p=popNew();
   p.innerHTML=[['tomorrow','明天 9:00'],['3d','3 天后'],['monday','下周一 9:00']].map(([k,l])=>`<div onclick="doSnooze(${jsArg(id)},'${k}')">${l}</div>`).join('');
   popShow(p,btn)}
@@ -2658,10 +2680,14 @@ function popNew(c='pop'){closePop();const p=document.createElement('div');p.id='
 function popShow(p,btn){const r=btn.getBoundingClientRect();document.body.appendChild(p);p.style.top=(r.bottom+window.scrollY+4)+'px';p.style.left=Math.max(8,r.right-p.offsetWidth)+'px';setTimeout(()=>document.addEventListener('click',closePop,{once:true}),0)}
 function closePop(){const p=$('#pop');if(p)p.remove()}
 function moreMenu(btn,tid,mid,fmid,keys){const p=popNew();
-  const L={open:'在 Outlook 打开原邮件',edit:'编辑（截止时间、备注）',del:'删除',unsnooze:'取消推迟',snooze:'推迟…',fwd:'转发给同事',files:'查看拆分文件',notfwd:'不是转发',nothing:'不需要处理'};
+  const L={open:'在 Outlook 打开原邮件',edit:'编辑（截止时间、备注）',del:'删除',unsnooze:'取消推迟',cal:'加入日历',snooze:'推迟…',fwd:'转发给同事',files:'查看拆分文件',notfwd:'不是转发',nothing:'不需要处理'};
   p.innerHTML=keys.split(',').map(k=>`<div data-k="${k}">${L[k]}</div>`).join('');
-  p.onclick=e=>{const k=e.target.dataset.k;closePop();if(k==='open')openMsg(mid);else if(k==='unsnooze')doSnooze(tid,'cancel');else if(k==='snooze')setTimeout(()=>snoozeMenu(btn,tid),0);else if(k==='fwd')openForward(mid);else if(k==='files')reveal(fmid);else if(k==='notfwd')dismissFwd(tid);else if(k==='nothing')setCat(mid,'fyi');else if(k==='edit')openTodoEdit(tid);else if(k==='del')delTodo(tid)};
+  p.onclick=e=>{const k=e.target.dataset.k;closePop();if(k==='open')openMsg(mid);else if(k==='unsnooze')doSnooze(tid,'cancel');else if(k==='snooze')setTimeout(()=>snoozeMenu(btn,tid),0);else if(k==='fwd')openForward(mid);else if(k==='files')reveal(fmid);else if(k==='notfwd')dismissFwd(tid);else if(k==='nothing')setCat(mid,'fyi');else if(k==='edit')openTodoEdit(tid);else if(k==='del')delTodo(tid);else if(k==='cal')toCal(tid)};
   popShow(p,btn)}
+/* 单条加入日历：没开自动同步、或者当时没写进去的，自己点 */
+const canCal=t=>t.status!=='done'&&!t.has_event&&t.raw_deadline&&new Date(t.raw_deadline)>new Date();
+async function toCal(id,b){if(b){b.disabled=true;b.textContent='写入中…'}const r=await post('/api/todo/calendar',{id});
+  if(!r.ok){toast(r.error||'没有加进去，请再试一次',6000);if(b&&b.isConnected)tdDrawDetail();return}toast('已加入日历');load()}
 async function doSnooze(id,when){closePop();const r=await post('/api/todo/snooze',{id,when});if(!r.ok)return toast(r.error);
   toast(when==='cancel'?'已取消推迟':`已推迟到 ${fmtTime(r.until)}，到时间会自动回到待办`);load()}
 function tplAdd(box,list){const b=$(box),o=b.querySelector('.tpl0');if(o)o.remove();(list||[{name:'',text:'{称呼}好：\n\n谢谢！'}]).forEach(t=>b.insertAdjacentHTML('beforeend',tplHtml(t)));modelDirty();if(!list)b.lastElementChild.querySelector('.tn').focus()}
@@ -2832,7 +2858,7 @@ function manualItem(t,snz){
   const cls=[t.due_cls||'','k-manual',snz&&!t.moved?'snz':''].join(' ');
   const due=dueTag(t,snz);
   const check=checkBtn(t);
-  const more=['edit',...(snz?['unsnooze']:[]),'del'];
+  const more=['edit',...(canCal(t)?['cal']:[]),...(snz?['unsnooze']:[]),'del'];
   const pp=(t.people||[]).filter(Boolean);
   const actions=t.status==='done'?'':`<button class="btn sm soft" title="让 AI 按这条待办写一封邮件${pp.length?'给 '+esc(pp.join('、')):''}，看过再放进草稿箱" onclick="todoMail(${jsArg(t.id)})">${ic('spark')}AI 写邮件</button>
      <button class="btn sm" onclick="openTodoEdit(${jsArg(t.id)})">${ic('pen')}编辑</button>

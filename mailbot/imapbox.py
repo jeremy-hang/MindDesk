@@ -32,6 +32,7 @@ from email.message import EmailMessage
 from email.utils import formataddr, formatdate, getaddresses, make_msgid, parsedate_to_datetime
 from html.parser import HTMLParser
 
+from . import osutil
 from .osutil import notify  # noqa: F401  统一接口的一部分
 from .outlook import SafetyViolation
 
@@ -147,6 +148,8 @@ def _imap_open(m):
         raise _net_error(host, e)
     try:
         c.login(m.get("login") or m["user"], m["password"])
+    except (OSError, imaplib.IMAP4.abort) as e:            # 登录到一半断开，不是授权码的问题
+        raise _net_error(host, e)
     except imaplib.IMAP4.error as e:
         raise _login_error(e)
     except UnicodeEncodeError:
@@ -176,6 +179,8 @@ def _smtp_open(m):
             raise MailError("发信服务器不支持登录，请检查 SMTP 地址和端口")
     except smtplib.SMTPAuthenticationError as e:
         raise _login_error(Exception(e.smtp_error))
+    except (OSError, smtplib.SMTPServerDisconnected) as e:
+        raise _net_error(host, e)
     return s
 
 
@@ -541,11 +546,13 @@ import json as _json  # noqa: E402
 
 
 def _msg(r, max_body=3000, with_body=True):
-    return {"id": str(r["id"]), "time": r["time"], "subject": r["subject"] or "", "sender_name": r["sender_name"] or "",
+    bad = _json.loads(r["parts"] or "{}").get("bad")
+    text = f"（这封邮件的格式解析不了，正文和附件读不到。请到邮箱里打开查看。原因：{bad}）" if bad else r["body"] or ""
+    return {**({"unreadable": bad} if bad else {}), "id": str(r["id"]), "time": r["time"], "subject": r["subject"] or "", "sender_name": r["sender_name"] or "",
             "sender": r["sender"] or "", "to": _json.loads(r["rto"] or "[]"), "cc": _json.loads(r["rcc"] or "[]"),
             "attachments": _json.loads(r["atts"] or "[]"), "is_read": True, "replied": bool(r["answered"]),
             "forwarded": bool(r["forwarded"]), "conversation": r["conv"] or "",
-            "body": (r["body"] or "")[:max_body] if with_body else ""}
+            "body": text[:max_body] if with_body else ""}
 
 
 _HEAD = "BODY.PEEK[HEADER.FIELDS (FROM TO CC SUBJECT DATE MESSAGE-ID IN-REPLY-TO REFERENCES)]"
@@ -618,6 +625,29 @@ def _store(d, which, r):
     return d.execute(f"INSERT INTO msgs({','.join(row)}) VALUES({','.join('?' * len(row))})", tuple(row.values())).lastrowid
 
 
+def _store_bad(d, which, r, why):
+    """格式太怪、解析不了的邮件：也收进来，标题和发件人能认多少算多少，写明原因，不能悄悄漏掉。"""
+    raw = next((v for k, v in r.items() if isinstance(k, bytes) and k.startswith(b"BODY[HEADER")), None)
+    txt = re.sub(r"\r?\n[ \t]+", " ", raw.decode("utf-8", "replace") if isinstance(raw, bytes) else "")
+
+    def head(k):
+        m = re.search(rf"^{k}:[ \t]*(.*)$", txt, re.I | re.M)
+        try:
+            return _hdr(m[1].strip()) if m else ""
+        except Exception:
+            return m[1].strip()
+    try:
+        t = _local_time(r, {}, "inbox")
+    except Exception:
+        t = dt.datetime.now().isoformat(timespec="seconds")
+    frm = head("From")
+    addr = re.search(r"[\w.+-]+@[\w.-]+", frm)
+    row = {"folder": which, "uid": int(r[b"UID"]), "mid": "", "time": t, "subject": head("Subject") or "（标题读不到）",
+           "sender_name": re.sub(r"\s*<.*", "", frm).strip('" ') , "sender": addr[0].lower() if addr else "", "rto": "[]", "rcc": "[]", "atts": "[]",
+           "conv": str(r[b"UID"]), "refs": "", "parts": _json.dumps({"bad": why[:200]}, ensure_ascii=False), "answered": 0, "forwarded": 0, "flagged": 0}
+    d.execute(f"INSERT INTO msgs({','.join(row)}) VALUES({','.join('?' * len(row))})", tuple(row.values()))
+
+
 def _sync(c, which, days):
     """把这个文件夹最近几天里还没有的邮件信息取回来（不含正文）。返回服务器上现有的编号。"""
     v = _select(c, which)
@@ -643,7 +673,11 @@ def _sync(c, which, days):
                     _store(d, which, r)
                 except Exception as e:                     # 个别格式怪异的邮件不影响其他的
                     from .engine import log
-                    log(f"有一封邮件解析失败，已跳过（编号 {r.get(b'UID')}）：{e}")
+                    log(f"有一封邮件解析失败，先收下能认出的部分（编号 {r.get(b'UID')}）：{e}")
+                    try:
+                        _store_bad(d, which, r, str(e))
+                    except Exception as e2:
+                        log(f"这封没有收下来：{e2}")
     return set(uids)
 
 
@@ -791,7 +825,7 @@ def save_attachments(msg_id, dest_dir):
                     continue
                 with open(path + ".part", "wb") as f:
                     f.write(_unenc(raw, p["enc"]))
-                os.replace(path + ".part", path)
+                osutil.replace(path + ".part", path)
             out.append(path)
     return out
 

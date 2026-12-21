@@ -117,6 +117,9 @@ def _parse(raw):
         mid, t, subj, sname, saddr, to, cc, atts, flags, conv = parts[:10]
         body = FS.join(parts[10:])
         fl = flags.split(",")
+        if fl[3:] == ["bad"]:                            # 这一封读不出来：标题和时间先收下，写明原因，不能悄悄漏掉
+            msgs.append(_unread(mid.strip(), t, _ctl(clean(subj)), body))
+            continue
         msgs.append({
             "id": mid.strip(),
             "time": t,
@@ -133,6 +136,13 @@ def _parse(raw):
             "body": _ctl(clean(body).replace("\r", "\n").replace(FS, " ")),
         })
     return msgs
+
+
+def _unread(mid, t, subj, why):
+    why = _ctl(why).strip()[:200] or "Outlook 没有说明原因"
+    return {"id": mid, "time": t, "subject": subj or "（标题读不到）", "sender_name": "", "sender": "", "to": [], "cc": [], "attachments": [], "is_read": True,
+            "replied": False, "forwarded": False, "conversation": "", "unreadable": why,
+            "body": f"（Outlook 读不出这封邮件，正文和附件看不到。请在 Outlook 里打开查看；以后能读到了，这里会自动补上。原因：{why.rstrip('。. ')}）"}
 
 
 def folder_count(folder_expr: str) -> int:
@@ -204,6 +214,16 @@ repeat with i from 1 to count of vId
     end try
     set rec to {(item i of vId) as string, my isoDate(item i of vTime), subj, sName, sAddr, my joinList(toL, LS), my joinList(ccL, LS), my joinList(attL, LS), flags, ((item i of vConv) as string), bodyTxt}
     set end of out to my joinList(rec, FS)
+  on error errMsg
+    set t0 to my isoDate(current date)
+    try
+      set t0 to my isoDate(item i of vTime)
+    end try
+    set s0 to ""
+    try
+      set s0 to (item i of vSubj) as string
+    end try
+    set end of out to my joinList({(item i of vId) as string, t0, s0, "", "", "", "", "", "false,false,false,bad", "", errMsg}, FS)
   end try
 end repeat
 return my joinList(out, RS)
@@ -218,6 +238,38 @@ _BODY_ITEM = '''try
 
 
 def _fetch_range(folder_expr: str, i1: int, i2: int, max_body: int, with_body: bool = True):
+    """读一段。整段报错时一分为二再读，把读不出来的那一封单独找出来，不让它拖累同一批的其他邮件。"""
+    try:
+        return _fetch_part(folder_expr, i1, i2, max_body, with_body)
+    except (SafetyViolation, subprocess.TimeoutExpired):
+        raise
+    except Exception as e:
+        ids = recent_ids(folder_expr, i2 - i1 + 1, i1)      # 连编号都取不到，是 Outlook 的问题，照常报错
+        if not ids:
+            raise
+        if i1 == i2:
+            return [_unread(ids[0], _time_of(folder_expr, i1), "", str(e))]
+        mid = (i1 + i2) // 2
+        a, whole = None, e
+        try:
+            a = _fetch_range(folder_expr, i1, mid, max_body, with_body)
+        except Exception:
+            raise whole
+        got = a + _fetch_range(folder_expr, mid + 1, i2, max_body, with_body)
+        if len(got) >= 5 and all(m.get("unreadable") for m in got):      # 一批全读不了：更像 Outlook 出了问题，这次先报错，下次再收
+            raise whole
+        return got
+
+
+def _time_of(folder_expr, i):
+    try:
+        t = _osa(_HELPERS + f'tell application "Microsoft Outlook" to set t to time received of message {int(i)} of ({folder_expr})\nreturn my isoDate(t)').strip()
+        return dt.datetime.fromisoformat(t).isoformat(timespec="seconds")
+    except Exception:
+        return dt.datetime.now().isoformat(timespec="seconds")
+
+
+def _fetch_part(folder_expr: str, i1: int, i2: int, max_body: int, with_body: bool = True):
     """按序号范围批量读取：每个字段一次取回整批，比逐封读取快 4 倍以上。序号 1 为最新邮件。"""
     rng = f"messages {int(i1)} thru {int(i2)} of fld"
     script = _HELPERS + (_RANGE_TMPL

@@ -581,7 +581,7 @@ u.m{background:var(--brand)}u.d{background:var(--amber)}
 .gmenu2 .o svg{width:14px;height:14px}
 .gmenu2 .o small{color:var(--sub);font-size:12px;margin-left:auto}
 .gmenu2 .o.on{background:var(--brandSoft);color:var(--brand)}
-.gmenu2 .sepl{height:1px;background:var(--line);margin:4px 6px}
+.gmenu2 .sepl{height:1px;padding:0;pointer-events:none;background:var(--line);margin:4px 6px}
 .g2{font-size:12px;color:var(--sub);padding:12px 16px 6px;display:flex;gap:8px;align-items:center;font-weight:600;border-top:1px solid var(--line)}
 .g2 em{font-style:normal;font-weight:400}.g2.r{color:var(--redInk)}
 .tr{display:flex;gap:11px;padding:10px 16px;border-top:1px solid var(--line);align-items:flex-start;cursor:pointer}
@@ -1942,3 +1942,8 @@ details.auedit>summary{cursor:pointer;list-style:none}details.auedit>summary::be
 .ausend{display:flex;align-items:center;gap:12px;margin-top:12px;padding:10px 14px;border:1px solid var(--line);border-radius:10px;cursor:pointer}.ausend.on{border-color:color-mix(in srgb,var(--greenInk) 35%,var(--line))}
 .ausend .sw{flex:none}.ausend b{display:block;font-size:13px;font-weight:600;color:var(--ink)}.ausend small{display:block;font-size:12px;line-height:1.5;color:var(--sub)}.ausend:has(input:disabled){cursor:default}.ausend input:disabled+i{opacity:.5;cursor:default}
 .aufm select,.aunew select,.te .f select{appearance:none;padding-right:32px;background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' fill='none' stroke='%23808698' stroke-width='1.6'%3E%3Cpath d='M2.5 4.5 6 8l3.5-3.5'/%3E%3C/svg%3E");background-repeat:no-repeat;background-position:right 12px center}
+.tdl .ttool{flex-wrap:wrap}.selall{display:flex;align-items:center;gap:6px;cursor:pointer}
+.chip.c-noread{background:var(--amberSoft);color:var(--amberInk)}
+/* 按列表自己的宽度换行，不看窗口多宽：窄了标题占一整行，按钮放到下面，标题不会被挤没 */
+.tdl{container-type:inline-size}
+@container (max-width:520px){.tdl .tr{flex-wrap:wrap}.tdl .tr .bd{flex:1 1 calc(100% - 40px)}.tdl .tr .ra{margin-left:30px}.tdl .ttool .sp{display:none}}

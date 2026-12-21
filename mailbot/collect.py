@@ -10,11 +10,10 @@ import datetime as dt
 import os
 import re
 
-import openpyxl
-from openpyxl.styles import Alignment, Font, PatternFill
-
-from . import engine, mail
+from . import engine, mail, osutil
 from .analyzer import clean_subject
+
+openpyxl = osutil.lazy("openpyxl")
 
 TABLE_EXT = (".xlsx", ".xlsm", ".xls", ".csv")
 
@@ -207,6 +206,7 @@ def merge(msg_id):
             b.close()
 
     # 回收情况
+    from openpyxl.styles import Alignment, Font, PatternFill
     sm = base.create_sheet("回收情况", 0)
     head = ["对象", "姓名", "回复时间", "交回行数", "状态"]
     sm.append(head)

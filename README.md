@@ -95,14 +95,6 @@ MindDesk 会接触你的全部邮件，所以安全边界写在代码里，并�
 
 ## 开始使用
 
-### 先看演示
-
-不用填邮箱、不用 AI，邮件都是虚构的，什么都不会真的发出去。
-
-- **macOS**：双击「演示MindDesk.command」
-- **Windows**：双击「演示MindDesk.bat」
-- **命令行**：`python3 run.py demo`，可以加岗位：`pm` 项目经理、`teacher` 老师、`sales` 销售、`hr` 人事、`service` 客服、`freelancer` 自由职业者
-
 ### 安装
 
 | 系统 | 下载 | 打开 |

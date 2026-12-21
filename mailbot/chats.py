@@ -23,7 +23,7 @@ def _load():
     except FileNotFoundError:
         return {}
     except ValueError:                                 # 文件坏了：留一份，不直接盖掉
-        os.replace(_path(), _path() + ".bad")
+        osutil.replace(_path(), _path() + ".bad")
         engine.log("历史对话文件读不出来，已另存为 chats.json.bad")
         return {}
     return d if isinstance(d, dict) else {}

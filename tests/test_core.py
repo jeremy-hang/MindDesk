@@ -1136,6 +1136,37 @@ class 不许各写一套(unittest.TestCase):
             with open(p, encoding="utf-8") as f:
                 yield os.path.basename(p), f.read()
 
+    def test_没有用到却没引入的名字(self):
+        """少写一句 import，平时看不出来，走到那一行才报错。"""
+        import builtins
+        import importlib
+        import types
+
+        def walk(c):
+            yield c
+            for x in c.co_consts:
+                if isinstance(x, types.CodeType):
+                    yield from walk(x)
+        import dis
+        for n, s in self.src():
+            if n == "mapiread.py" or n == "__init__.py":
+                continue
+            m = importlib.import_module("mailbot." + n[:-3])
+            for c in walk(compile(s, n, "exec")):
+                for i in dis.get_instructions(c):
+                    if i.opname == "LOAD_GLOBAL" and not hasattr(m, i.argval) and not hasattr(builtins, i.argval):
+                        self.fail(f"{n} 第 {c.co_firstlineno} 行起的 {c.co_name} 用了没引入的 {i.argval}")
+
+    def test_打开看板不载入Excel组件(self):
+        r = subprocess.run([sys.executable, "-c", "import sys; sys.path.insert(0, sys.argv[1]); import mailbot.web; print('openpyxl' in sys.modules)", ROOT],
+                           capture_output=True, text=True, env=dict(os.environ, PYTHONUTF8="1"))
+        self.assertEqual(r.stdout.strip(), "False", r.stderr[-500:])
+
+    def test_设置和数据文件只走公共的读写(self):
+        """Windows 上一边读一边存会互相挡住：读、看时间、保存都要走 osutil 里排队的那一套。"""
+        for n, s in self.src():
+            self.assertNotRegex(s, r"(?:open|os\.stat|getmtime|os\.replace)\((?:engine\.)?(?:CONFIG|STATE)\b", n)
+
     def test_要JSON只走ask_json(self):
         for n, s in self.src():
             if n not in ("llm.py", "web.py"):              # web.py 有一处要从被截断的回答里捞出已写完的部分

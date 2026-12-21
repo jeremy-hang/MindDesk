@@ -15,9 +15,9 @@
 import os
 import re
 
-from . import plugins, scenes, tables
+from . import osutil, plugins, scenes, tables
 
-import openpyxl
+openpyxl = osutil.lazy("openpyxl")
 
 ALL_REGIONS = ["北京", "天津", "上海", "重庆", "河北", "山西", "辽宁", "吉林", "黑龙江", "江苏", "浙江", "安徽",
                  "福建", "江西", "山东", "河南", "湖北", "湖南", "广东", "海南", "四川", "贵州", "云南", "陕西",

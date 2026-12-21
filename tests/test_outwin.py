@@ -111,13 +111,14 @@ class Folder(O):
 
     def GetTable(self, flt):
         self.flt = flt
-        rows = sorted(((x.EntryID, x.Subject, x.ReceivedTime, x.MessageClass) for x in self.Items.xs), key=lambda r: r[2], reverse=True)
+        rows = sorted(self.Items.xs, key=lambda x: x.ReceivedTime, reverse=True)
+        val = lambda x, n: x.PropertyAccessor.d.get(n) if n.startswith("http") else x.__dict__.get(n)
         t = O(Columns=List([O(Name=n) for n in ("EntryID", "Subject")]), EndOfTable=False, Sort=lambda *a: None)
         t.Columns = List([O(Name=n) for n in ("EntryID", "Subject", "MessageClass")], make=lambda n: O(Name=n))
 
         def arr(n):
             t.EndOfTable = True
-            return tuple((e, s, c, tm) for e, s, tm, c in rows)
+            return tuple(tuple(val(x, c.Name) for c in t.Columns.xs) for x in rows)
         t.GetArray = arr
         return t
 
@@ -157,6 +158,8 @@ class 经典版Outlook(unittest.TestCase):
         outwin._state["app"] = None
         outwin._ready.clear()
         outwin._ex.clear()
+        outwin._meta.clear()
+        outwin._seen.update(at=0, key=None)
         self.ps = [mock.patch.object(engine, "DATA", self.tmp.name), mock.patch.object(engine, "load_config", lambda: {"account": "me@x.com"}),
                    mock.patch.object(outwin, "_connect", lambda: self.box.app)]
         for p in self.ps:
@@ -190,14 +193,161 @@ class 经典版Outlook(unittest.TestCase):
         self.assertEqual([x["subject"] for b in outwin.iter_new("inbox", {m["id"]: m["time"]}, 7) for x in b], ["旧"])   # 已经读过的不再给
         self.assertEqual(outwin.header_people(m["id"]), ([("我", "me@x.com")], [("李", "li@x.com")]))
 
-    def test_整批读不了要报错_单封读不了跳过(self):
+    def test_整批读不了要报错_单封读不了也收下(self):
         self.inbox("E1", Subject="好的")
         bad = self.inbox("E2")
         del bad.__dict__["Recipients"]
-        self.assertEqual([m["subject"] for b in mail_iter() for m in b], ["好的"])
-        self.box.items.pop("E1")
+        self.assertEqual([(m["subject"], "unreadable" in m) for b in mail_iter() for m in b], [("好的", False), ("", True)])
+        for n in range(5):                                  # 好几封头一次就全读不了：更像 Outlook 出了问题
+            self.inbox(f"N{n}")
+            self.box.items.pop(f"N{n}")
+        known = {i: "" for i in outwin.recent_ids("inbox", 9) if self.entry(i) in ("E1", "E2")}
         with self.assertRaises(RuntimeError):
-            list(mail_iter())
+            list(outwin.iter_new("inbox", known, 7))
+
+    def entry(self, i):
+        with outwin._DB() as d:
+            return d.execute("SELECT entry FROM items WHERE id=?", (int(i),)).fetchone()[0]
+
+    def test_Outlook不让打开的邮件_不影响同步_也不会漏掉(self):
+        """带数字签名又要求回执的邮件：打开它的任何内容都报错。只剩它一封没读过时，以前每次同步都失败。"""
+        class Signed(Mail):
+            def __getattribute__(self, n):
+                if n in ("Recipients", "Attachments", "Body", "HTMLBody") :
+                    raise RuntimeError("此数字签名邮件包含一回执要求，所以无法以无用户界面模式打开。")
+                return super().__getattribute__(n)
+        m = self.inbox("S1", Subject="合同会签", SenderName="王工", SenderEmailAddress="/O=EX/CN=WANG", UnRead=True, ReceivedTime=NOW - dt.timedelta(hours=1),
+                       PropertyAccessor=Props(d={outwin.SENDER_SMTP: "Wang@x.com", outwin.TO_ME: True}))
+        m.__class__ = Signed
+        got = [x for b in mail_iter() for x in b]                   # 头一次就收下标题和发件人，不报错、不漏
+        self.assertEqual([(x["subject"], x["sender"], x["sender_name"], x["to"], x["cc"], x["is_read"], x["unreadable"][:6]) for x in got],
+                         [("合同会签", "wang@x.com", "王工", ["me@x.com"], [], False, "此数字签名邮")])
+        self.assertIn("无法以无用户界面模式打开", got[0]["body"])                 # 正文的位置写明原因
+        self.assertEqual(got[0]["time"], (NOW - dt.timedelta(hours=1)).isoformat(timespec="seconds"))
+        self.assertEqual(list(outwin.iter_new("inbox", {got[0]["id"]: got[0]["time"]}, 7)), [])      # 收下以后不再反复读
+        m.__class__ = Mail                                          # 在 Outlook 里处理过、能打开了：恢复正常
+        self.assertEqual([(x["body"], "unreadable" in x) for b in mail_iter() for x in b], [("", False)])
+        m.__class__ = Signed
+        with mock.patch.object(outwin, "_brief", lambda *a: None):                       # 连列表里都取不到：也要留下一条
+            self.assertEqual([x["subject"] for b in mail_iter() for x in b], ["（标题读不到）"])
+
+    def test_Outlook不让打开_改读原文(self):
+        """直接读原文成功时，和普通邮件一样：有正文、附件、收件人，不标「读不到」。"""
+        class Signed(Mail):
+            def __getattribute__(self, n):
+                if n in ("Recipients", "Attachments", "Body", "HTMLBody"):
+                    raise RuntimeError("此数字签名邮件包含一回执要求，所以无法以无用户界面模式打开。")
+                return super().__getattribute__(n)
+        m = self.inbox("5331", Subject="合同会签", ReceivedTime=NOW - dt.timedelta(hours=1))
+        m.__class__ = Signed
+
+        def run(args, input, **k):
+            q = outwin.json.loads(input)
+            self.assertEqual((q["entry"], q["store"]), ("5331", "S1"))
+            f = ""
+            if q["dest"]:
+                f = os.path.join(q["dest"], "0.bin")
+                with open(f, "wb") as h:
+                    h.write(b"abc")
+            out = {"subject": "合同会签", "sender": "wang@x.com", "sender_name": "王工", "people": [[1, "我", "Me@x.com"], [2, "李", "li@x.com"]],
+                   "body": "请于明天前会签\r\n谢谢", "html": "<p>请于明天前会签</p>", "atts": [{"name": "../合同.docx", "cid": "", "file": f}]}
+            return O(stdout=outwin.json.dumps(out).encode())
+        with mock.patch.object(outwin, "_same_bits", lambda: True), mock.patch.object(outwin.subprocess, "run", run), mock.patch.dict(outwin._raws, clear=True):
+            got = [x for b in mail_iter() for x in b][0]
+            self.assertNotIn("unreadable", got)
+            self.assertEqual((got["body"], got["sender"], got["to"], got["cc"], got["attachments"]),
+                             ("请于明天前会签\n谢谢", "wang@x.com", ["me@x.com"], ["li@x.com"], ["../合同.docx"]))
+            i = got["id"]
+            self.assertEqual(outwin.read_body(i), "请于明天前会签\n谢谢")
+            self.assertEqual(outwin.read_html(i), "<p>请于明天前会签</p>")
+            self.assertEqual(outwin.get_recipients(i), (["me@x.com"], ["li@x.com"]))
+            dest = os.path.join(self.tmp.name, "att2")
+            p, = outwin.save_attachments(i, dest)
+            self.assertEqual(os.path.dirname(p), os.path.abspath(dest))
+            with open(p, "rb") as f:
+                self.assertEqual(f.read(), b"abc")
+        with mock.patch.object(outwin, "_same_bits", lambda: False), mock.patch.dict(outwin._raws, clear=True), \
+                self.assertRaisesRegex(RuntimeError, "无法以无用户界面模式打开"):              # 也读不了：说明原因，不能给一片空白
+            outwin.read_body(i)
+
+    def test_收件人从邮件头里取_发到别名也认得出是我(self):
+        h = "Microsoft Mail Internet Headers Version 2.0\r\nFrom: a@x.com\r\nTo: =?utf-8?B?5byg5LiJ?= <Old.Me@x.com>,\r\n \"Li, Si\" <li@x.com>\r\nCc: b@x.com\r\n\r\n"
+        self.assertEqual(outwin._head_people(h), (["old.me@x.com", "li@x.com"], ["b@x.com"]))
+        self.assertIsNone(outwin._head_people("Received: x\r\nTo: undisclosed-recipients:;\r\n"))
+        self.inbox("E1", PropertyAccessor=Props(d={outwin.HEADERS: h, outwin.TO_ME: True}), Recipients=None)
+        got = [x for b in mail_iter() for x in b][0]
+        self.assertEqual((got["to"], got["cc"]), (["old.me@x.com", "li@x.com", "me@x.com"], ["b@x.com"]))
+
+    def test_你点的操作插到后台读信前面(self):
+        import threading
+        order, gate = [], threading.Event()
+        for i in range(3):
+            self.inbox(f"E{i}", Subject=str(i))
+        heads = outwin._heads("inbox", 7)
+        real = outwin._msg
+
+        def slow(*a, **k):
+            order.append("信")
+            if len(order) == 1:
+                threading.Thread(target=lambda: click()).start()
+                gate.wait(5)
+                outwin.time.sleep(0.05)
+            return real(*a, **k)
+        fast = outwin._com(5)(lambda ns: order.append("点"))
+
+        def click():
+            gate.set()
+            fast()
+        with mock.patch.object(outwin, "_msg", slow):
+            self.assertEqual(len(outwin._load(heads, 100, True)), 3)
+        self.assertEqual(order, ["信", "点", "信", "信"])
+
+    def test_签名邮件的原文拆得开(self):
+        """透明签名、不透明签名（长度写明和不写明两种）、加密，用 openssl 现做现拆。"""
+        import shutil
+        import subprocess
+        from email.message import EmailMessage
+        from mailbot import mapiread
+        m = EmailMessage()
+        m["Subject"] = "合同"
+        m.set_content("请于明天前会签", charset="gb18030")
+        m.add_alternative('<p>会签<img src="cid:p1"></p>', subtype="html")
+        m.add_attachment(b"PK12", maintype="application", subtype="octet-stream", filename="合同.docx")
+        want = ("请于明天前会签", ["合同.docx"], b"PK12")
+        got = lambda raw: (lambda t, h, a: (t.strip(), [x[0] for x in a], a[0][2]))(*mapiread.parts(raw))
+        self.assertEqual(got(m.as_bytes()), want)
+        for bad in (b"", b"0", b"0\x80", os.urandom(200)):
+            with self.assertRaises(mapiread.Unreadable):
+                mapiread.unwrap(bad)
+        exe = shutil.which("openssl")
+        if not exe:
+            self.skipTest("没有 openssl")
+        d = self.tmp.name
+        p = lambda n: os.path.join(d, n)
+        with open(p("in"), "wb") as f:
+            f.write(m.as_bytes())
+        run = lambda *a: subprocess.run([exe, *a], check=True, capture_output=True)
+        with open(p("c.cnf"), "w") as f:
+            f.write("[req]\ndistinguished_name=dn\nprompt=no\n[dn]\nCN=t\n")
+        run("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", p("k"), "-out", p("c"), "-days", "2", "-config", p("c.cnf"))
+        base = ("smime", "-sign", "-in", p("in"), "-signer", p("c"), "-inkey", p("k"), "-binary")
+        run(*base, "-out", p("clear"))
+        run(*base, "-nodetach", "-outform", "DER", "-out", p("der"))
+        run(*base, "-nodetach", "-out", p("opaque"))
+        run("smime", "-encrypt", "-in", p("in"), "-outform", "DER", "-out", p("enc"), p("c"))
+        read = lambda n: open(p(n), "rb").read()
+        self.assertEqual(got(read("clear")), want)
+        self.assertEqual(got(mapiread.unwrap(read("der"))), want)
+        self.assertEqual(got(read("opaque")), want)
+        with self.assertRaisesRegex(mapiread.Unreadable, "加密"):
+            mapiread.unwrap(read("enc"))
+
+    def test_读不了时Outlook断开了_要报错(self):
+        self.inbox("E1")
+        self.box.items.pop("E1")
+        heads = outwin._heads("inbox", 7)
+        with mock.patch.object(outwin, "_store", side_effect=RuntimeError("断开")), self.assertRaisesRegex(RuntimeError, "断开"):
+            outwin._load(heads, 100, True, "inbox")
 
     def test_移到别的文件夹后还认得出(self):
         m = self.inbox("E1", Subject="归档")
@@ -213,6 +363,65 @@ class 经典版Outlook(unittest.TestCase):
         m.Parent = self.box.f[outwin.F_DELETED]
         self.assertTrue(outwin.message_states([i])[i]["deleted"])
 
+    def test_一批邮件移走后_翻一遍文件夹就全找回来(self):
+        ms = [self.inbox(f"E{k}", Subject=str(k)) for k in range(30)]
+        ids = outwin.recent_ids("inbox", 30)
+        [b for b in outwin.iter_folder("inbox", 7)]
+        self.box.f[outwin.F_INBOX].Items.xs.clear()
+        self.box.items.clear()
+        for m in ms:
+            m.EntryID, m.Parent = "N" + m.EntryID, self.box.project
+            self.box.items[m.EntryID] = m
+            self.box.project.Items.xs.append(m)
+        n, real = [], List.Restrict
+
+        def restrict(s, flt):                               # 一次按好几个编号找
+            n.append(1)
+            want = re.findall(r"= '(<[^']*>)'", flt)
+            it = iter([x for x in s.xs if x.PropertyAccessor.d.get(outwin.MSGID) in want])
+            return O(GetFirst=lambda: next(it, None), GetNext=lambda: next(it, None))
+        with mock.patch.object(List, "Restrict", restrict):
+            outwin._seen["at"] = 0
+            st = outwin.message_states(ids)
+        self.assertEqual({x["folder"] for x in st.values()}, {"项目"})
+        self.assertEqual(len(st), 30)
+        self.assertLess(len(n), 20)
+
+    def test_只要标题时_一封都不打开(self):
+        self.inbox("E1", Subject="例会纪要", SenderName="王工", PropertyAccessor=Props(d={outwin.SENDER_SMTP: "Wang@x.com"}), Body="要点", Attachments=List([O(FileName="a.docx", PropertyAccessor=Props(d={}))]))
+        with mock.patch.object(outwin, "_msg", side_effect=AssertionError("不该打开")):
+            m, = [x for b in outwin.iter_folder("inbox", 7, with_body=False) for x in b]
+        self.assertEqual((m["subject"], m["sender"], m["sender_name"], m["partial"]), ("例会纪要", "wang@x.com", "王工", True))
+        m, = outwin.fill([m])
+        self.assertEqual((m["attachments"], m["body"], "partial" in m), (["a.docx"], "要点", False))
+
+    def test_已发送读过一次就存下来(self):
+        self.box.put(outwin.F_SENT, "S1", Subject="报价", Recipients=List([person("a@x.com", 1)]))
+        a = outwin.fetch_sent(2, 7)
+        with mock.patch.object(outwin, "_msg", side_effect=AssertionError("不该再打开")):
+            self.assertEqual(outwin.fetch_sent(2, 7), a)
+        self.assertEqual(a[0]["to"], ["a@x.com"])
+
+    def test_不着急的后台任务排在同步后面(self):
+        import threading
+        order, gate = [], threading.Event()
+        hold = outwin._com(5)(lambda ns: gate.wait(3))
+        job = lambda n: outwin._com(5, bulk=True)(lambda ns: order.append(n))
+
+        def bg():
+            with outwin.low():
+                job("补收")()
+        ts = [threading.Thread(target=hold)]
+        ts[0].start()
+        outwin.time.sleep(0.1)
+        for f in (bg, job("同步"), outwin._com(5)(lambda ns: order.append("点"))):
+            ts.append(threading.Thread(target=f))
+            ts[-1].start()
+            outwin.time.sleep(0.05)
+        gate.set()
+        [t.join() for t in ts]
+        self.assertEqual(order, ["点", "同步", "补收"])
+
     def test_禁止的指令一律拦截(self):
         m = outwin._Safe(self.inbox("E1"))
         for n in ("Send", "Delete", "Move", "Reply", "ReplyAll", "Forward", "send"):
@@ -227,7 +436,17 @@ class 经典版Outlook(unittest.TestCase):
         with open(outwin.__file__, encoding="utf-8") as f:
             src = f.read()
         self.assertEqual(len(re.findall(r"\.Send\(", src)), 1)
-        self.assertEqual(re.findall(r"\._o\.(\w+)", src), ["Send"])
+        self.assertEqual(sorted(set(re.findall(r"\._o\.(\w+)", src))), ["GetIDsOfNames", "Invoke", "Send"])
+        self.assertEqual(len(re.findall(r'"Send"', src)), 1)
+        self.assertEqual(len(re.findall(r"\.Invoke\b", src)), 2)              # 一处是带检查的通用调用，一处是核对过收件人的发送
+        used = set(re.findall(r"\.([A-Z][A-Za-z]+)\(", src)) - set("""CloseHandle CoInitialize CreateKey DWORD Dispatch EnumWindows Event GetClassNameW GetWindowTextW
+            GetWindowThreadProcessId IsWindowVisible Lock OpenKey OpenProcess POINTER QueryFullProcessImageNameW QueryValueEx Queue PriorityQueue Thread WINFUNCTYPE WinDLL
+            Invoke GetIDsOfNames Send CloseKey TimeoutExpired TemporaryDirectory""".split())
+        self.assertEqual(used - outwin._METHODS, set())                         # 用到的 Outlook 方法都登记过，不然会被当成属性
+        with open(os.path.join(os.path.dirname(outwin.__file__), "mapiread.py"), encoding="utf-8") as f:
+            raw = f.read()                                                      # 直接读原文的那一个：只能读
+        for n in ("SubmitMessage", "SaveChanges", "SetProps", "DeleteMessages", "CopyMessages", "CreateMessage", "SetReadFlag", "MAPI_MODIFY", "MDB_WRITE", "BEST_ACCESS", "LOGON_UI"):
+            self.assertNotIn(n, raw)
         self.assertEqual(len(re.findall(r"(?<!def )\b_submit\(", src)), 2)      # 只有确认发送、发给自己两处
 
     def test_写草稿(self):
@@ -289,6 +508,14 @@ class 经典版Outlook(unittest.TestCase):
         self.assertEqual(outwin.detect_ids("me@x.com"), {"sent_folder_id": 2, "calendar_id": 1})
         with self.assertRaises(RuntimeError):
             outwin.detect_ids("nobody@x.com")
+
+    def test_日历里有一个读不了_别的照常(self):
+        s = NOW.replace(hour=9, minute=0, second=0)
+        ok = O(Start=s, End=s + dt.timedelta(hours=1), EntryID="C2", Subject="周会", Body="")
+        it = iter([O(EntryID="C1", Subject="坏的"), ok])
+        items = O(Sort=lambda *a: None, IncludeRecurrences=False, Restrict=lambda f: O(GetFirst=lambda: next(it, None), GetNext=lambda: next(it, None)))
+        self.box.f[outwin.F_CALENDAR].Items = items
+        self.assertEqual([x["subject"] for x in outwin.fetch_calendar(1, s, s + dt.timedelta(hours=2))], ["周会"])
 
     def test_日历(self):
         s = NOW + dt.timedelta(hours=1)
@@ -455,7 +682,10 @@ class 经典版Outlook(unittest.TestCase):
         p = os.path.join(self.tmp.name, "a.txt")
         with open(p, "w", encoding="utf-8") as f:
             f.write("x")
-        fs = outwin._Safe(dyn.Dispatch("Scripting.FileSystemObject"))
+        p1 = mock.patch.object(outwin, "_METHODS", outwin._METHODS | {"GetFile"})
+        p1.start()
+        self.addCleanup(p1.stop)
+        fs = outwin._Safe(dyn.Dispatch("Scripting.FileSystemObject")._oleobj_)
         f = fs.GetFile(p)
         self.assertLess(abs((outwin._time(f.DateLastModified) - dt.datetime.fromtimestamp(os.path.getmtime(p))).total_seconds()), 3)
         f.Name = "b.txt"                                       # 能改属性

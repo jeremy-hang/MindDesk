@@ -44,6 +44,8 @@ def capture(msgs):
     todo = [m for m in msgs if is_minutes(m) and m["id"] not in have]
     if not todo:
         return 0
+    from . import mail
+    todo = mail.fill(todo)
     got = {m["id"]: {"subject": m.get("subject", ""), "sender_name": m.get("sender_name", ""), "sender": m.get("sender", ""),
                      "time": m["time"], "attachments": list(m.get("attachments") or []), "text": _read_text(m)} for m in todo}
     with engine._lock:
@@ -62,8 +64,9 @@ def backfill(days=BACKFILL_DAYS):
     from . import mail
     cfg = engine.load_config()
     n = 0
-    for batch in mail.iter_folder(mail.inbox_expr(cfg["account"]), days, with_body=False, batch=100):
-        n += capture(batch)
+    with mail.low():
+        for batch in mail.iter_folder(mail.inbox_expr(cfg["account"]), days, with_body=False, batch=100):
+            n += capture(batch)
     with engine._lock:
         st = engine.load_state()
         st["kb_backfill"] = engine.now().isoformat(timespec="seconds")

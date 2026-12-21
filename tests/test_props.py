@@ -111,6 +111,196 @@ class 不漏邮件(unittest.TestCase):
         self.assertEqual({m for t in st["todos"].values() for m in t["msg_ids"]}, {"1", "2", "3"})
         self.assertEqual(engine.late_list(st), [])
 
+    def test_读不到正文的邮件_先收下并提醒_能读了自动补上(self):
+        now, why = dt.datetime.now(), "数字签名邮件包含回执要求"
+        box = FakeBox()
+        box.add(1, now - dt.timedelta(hours=1), subject="合同会签", body=outwin.unread_text(why), unreadable=why)
+        r, st = self.scan(box, {"last_scan": iso(now - dt.timedelta(hours=2)), "messages": {}, "todos": {}, "drafts": [], "briefings": {}})
+        rec = st["messages"]["1"]
+        self.assertEqual((rec["subject"], rec["unreadable"]), ("合同会签", why))
+        self.assertIn(why, rec["snippet"])
+        self.assertEqual([n["go"]["mid"] for n in st["notices"] if "读不到正文" in n["text"]], ["1"])
+        with mock.patch.object(engine, "_TRIED", set()):
+            r, st = self.scan(box, st)                          # 还读不到：不重复收、不重复提醒
+            self.assertEqual((len(st["messages"]), len([n for n in st["notices"] if "读不到正文" in n["text"]])), (1, 1))
+            box.add(1, now - dt.timedelta(hours=1), subject="合同会签", body="请于明天前反馈合同意见")
+            r, st = self.scan(box, st)
+        rec = st["messages"]["1"]
+        self.assertNotIn("unreadable", rec)
+        self.assertIn("合同意见", rec["snippet"])
+        self.assertEqual([t["msg_ids"] for t in st["todos"].values()], [["1"]])
+
+    def test_Mac_一封读不了_同批的照常_这封也收下(self):
+        rnd = random.Random(5)
+        for case in range(60):
+            n = rnd.randint(1, 40)
+            bad = set(rnd.sample(range(1, n + 1), rnd.randint(0, min(n, 3))))
+
+            def part(f, a, b, *k, **kw):
+                if bad & set(range(a, b + 1)):
+                    raise RuntimeError("AppleScript 出错: 坏了一封。")
+                return [{"id": str(i), "time": iso(REF)} for i in range(a, b + 1)]
+            with mock.patch.object(outlook, "_fetch_part", part), mock.patch.object(outlook, "recent_ids", lambda f, k, s=1: [str(i) for i in range(s, min(s + k, n + 1))]), \
+                    mock.patch.object(outlook, "_time_of", lambda *a: iso(REF)):
+                got = outlook._fetch_range("x", 1, n, 100)
+            self.assertEqual([m["id"] for m in got], [str(i) for i in range(1, n + 1)])
+            self.assertEqual({int(m["id"]) for m in got if m.get("unreadable")}, bad)
+        with mock.patch.object(outlook, "_fetch_part", side_effect=RuntimeError("断开")), mock.patch.object(outlook, "recent_ids", side_effect=RuntimeError("断开")), \
+                self.assertRaises(RuntimeError):
+            outlook._fetch_range("x", 1, 9, 100)
+        with mock.patch.object(outlook, "_fetch_part", side_effect=RuntimeError("全坏")), mock.patch.object(outlook, "recent_ids", lambda f, k, s=1: ["1"] * k), \
+                mock.patch.object(outlook, "_time_of", lambda *a: iso(REF)), self.assertRaises(RuntimeError):
+            outlook._fetch_range("x", 1, 9, 100)
+        F, R = "\x1f", "\x1e"
+        ok = F.join(["1", "2026-12-16T10:00:00", "好的", "甲", "A@x.cn", "", "", "", "true,false,false", "c", "正文"])
+        no = F.join(["2", "2026-12-16T09:00:00", "坏的", "", "", "", "", "", "false,false,false,bad", "", "取不到会话"])
+        a, b = outlook._parse(ok + R + no)
+        self.assertEqual((a["body"], "unreadable" in a, b["subject"], b["unreadable"]), ("正文", False, "坏的", "取不到会话"))
+
+    def test_读到一半断开_已读到的照常处理完_下次接着读(self):
+        now, box, made = dt.datetime.now(), FakeBox(), []
+        for k in range(1, 81):
+            box.add(k, now - dt.timedelta(hours=k))
+        real, n = box.fetch, []
+
+        def fetch(*a, **k):
+            n.append(1)
+            if len(n) == 2:
+                raise RuntimeError("Outlook 正忙")
+            return real(*a, **k)
+        old = {"last_scan": iso(now - dt.timedelta(hours=100)), "messages": {}, "todos": {}, "drafts": [], "briefings": {}}
+        notify = lambda ids: made.extend(ids)
+        box.fetch = fetch
+        with mock.patch.object(engine, "_TRIED", set()), self.assertRaisesRegex(RuntimeError, "正忙"):
+            engine.save_state(old)
+            cfg = dict(core.CFG, setup_done=True, sent_folder_id=1, scan_days=30, ai={"enabled": False})
+            with mock.patch.object(outlook, "recent_ids", box.recent_ids), mock.patch.object(outlook, "_fetch_range", box.fetch), mock.patch.object(mail, "backend", lambda *a: outlook), \
+                    mock.patch.object(engine, "load_config", lambda: defaults.fill_defaults(json.loads(json.dumps(cfg)))), mock.patch.object(engine, "sync_status", lambda *a, **k: None), \
+                    mock.patch.object(engine, "notify_new", notify), mock.patch.object(engine, "daily_backup", lambda: None), mock.patch.object(engine, "refresh_style", lambda: None), \
+                    mock.patch.object(outlook, "message_flags", lambda ids: {}), mock.patch.object(outlook, "set_category", lambda *a: None), mock.patch.object(outlook, "create_event", lambda *a, **k: "1"):
+                engine.scan()
+        st = engine.load_state()
+        self.assertEqual((len(st["messages"]), st["last_scan"]), (50, old["last_scan"]))      # 没读完，不算扫过
+        self.assertEqual(len(made), len(st["todos"]))                                          # 前一批的收尾没有漏做
+        box.fetch = real
+        self.assertEqual(len(self.scan(box)[1]["messages"]), 80)
+
+    def test_待办进不进日历由你定_关了也能单条加(self):
+        from mailbot import manual
+        self.assertFalse(defaults.fill_defaults({"calendar_sync": False})["meeting_sync"])      # 以前关着的，拆成两个以后都还是关
+        self.assertTrue(defaults.fill_defaults({})["meeting_sync"])
+        self.assertTrue(defaults.fill_defaults({"calendar_sync": False, "meeting_sync": True})["meeting_sync"])
+        made, soon = [], iso(dt.datetime.now() + dt.timedelta(days=2))
+        cfg = {"calendar_sync": False, "calendar_id": 1, "account": "me@test.cn"}
+        T = lambda **k: dict({"id": "t", "title": "交报告", "status": "open", "deadline": soon, "manual": True, "msg_ids": []}, **k)
+        box = mock.Mock(create_event=lambda *a: made.append(a) or 77)
+        with mock.patch.object(mail, "backend", lambda *a: box), mock.patch.object(engine, "load_config", lambda: cfg):
+            engine.save_state({"v": 2, "messages": {}, "todos": {"t": T(), "old": T(id="old", deadline="2020-01-01T10:00:00"), "no": T(id="no", deadline=None)}})
+            manual._calendar(T(), cfg)
+            self.assertEqual(made, [])                                                          # 关了：不自动写
+            manual.to_calendar("t"), manual.to_calendar("t")
+            self.assertEqual((len(made), engine.load_state()["todos"]["t"]["event_id"]), (1, "77"))      # 点两次只建一条
+            manual._calendar_follow(engine.load_state()["todos"]["t"], cfg, True)
+            self.assertTrue(box.set_event_time.called and box.set_event_subject.called)         # 关着也照样跟着变
+            for i, why in (("old", "已经过了"), ("no", "截止时间"), ("x", "找不到")):
+                with self.assertRaisesRegex(ValueError, why):
+                    manual.to_calendar(i)
+            self.assertEqual(len(made), 1)
+
+    def test_页面发来的内容不对_不会存进去把页面弄坏(self):
+        from mailbot import waits, web
+        for bad in ([], "x", None, {"title": ["a"]}, {"key": {"a": 1}}, {"text": True}):
+            with self.assertRaises(ValueError):
+                web._tidy("/api/x", bad)
+        self.assertEqual(web._tidy("/api/x", {"id": 5, "text": None}), {"id": "5", "text": None})
+        with mock.patch.object(engine, "load_config", lambda: {"ai": {}, "groups": [], "my_name": "甲"}), mock.patch.object(engine, "save_config", side_effect=AssertionError("不该保存")):
+            for bad in ({"ai": []}, {"ai": None}, {"ai": "x"}):
+                with self.assertRaisesRegex(ValueError, "没有保存"):
+                    web._p_config(dict(bad, my_name="甲"))
+        for f in (lambda: waits.set_deadline("1", "乱写"), lambda: waits.set_status("1", "乱写"), lambda: engine.set_todo_status("1", "乱写"), lambda: engine.put_edit("cmp:1", "乱写")):
+            self.assertRaises(ValueError, f)
+        with mock.patch.object(engine, "log"):
+            self.assertIn("没有做成", web._oops("/x", AttributeError("'str' object has no attribute 'get'")))
+            self.assertEqual(web._oops("/x", ValueError("姓名不能空着")), "姓名不能空着")
+
+    def test_更新时有文件正被占用_程序原样留着(self):
+        import tempfile
+        from mailbot import osutil, update
+        with tempfile.TemporaryDirectory() as d:
+            def make(root, v):
+                for n in ("a.txt", "mailbot/x.py", "z.txt"):
+                    p = os.path.join(root, n)
+                    os.makedirs(os.path.dirname(p), exist_ok=True)
+                    with open(p, "w") as f:
+                        f.write(v)
+            see = lambda root: {n: open(os.path.join(root, n)).read() for n in ("a.txt", "mailbot/x.py", "z.txt")}
+            app, new = os.path.join(d, "app"), os.path.join(d, "new")
+            make(app, "旧"), make(new, "新")
+            real = osutil.replace
+
+            def busy(a, b):
+                if a.endswith("mailbot"):
+                    raise PermissionError("被占用")
+                return real(a, b)
+            with mock.patch.object(engine, "ROOT", app), mock.patch.object(engine, "DATA", os.path.join(d, "data")):
+                with mock.patch.object(osutil, "replace", busy), self.assertRaises(PermissionError):
+                    update._replace(new)
+                self.assertEqual(set(see(app).values()), {"旧"})
+                make(new, "新")
+                bak = update._replace(new)
+                self.assertEqual((set(see(app).values()), set(see(bak).values())), ({"新"}, {"旧"}))
+                self.assertEqual(sorted(os.listdir(app)), ["a.txt", "mailbot", "z.txt"])
+
+    def test_边读边存_不丢不坏_读到的都是完整的一份(self):
+        import threading
+        engine.save_state({"v": 2, "messages": {}, "todos": {}, "n": 0})
+        stop, bad = threading.Event(), []
+
+        def rd():
+            last = 0
+            while not stop.is_set():
+                try:
+                    s = engine.load_state()
+                    if s["n"] < last or len(s["messages"]) != s["n"]:
+                        bad.append((last, s["n"], len(s["messages"])))
+                    last = s["n"]
+                    s["messages"]["乱改"] = 1                    # 改自己手上这份，不能影响别人
+                except Exception as e:
+                    bad.append(repr(e))
+        ts = [threading.Thread(target=rd) for _ in range(4)]
+        [t.start() for t in ts]
+        for k in range(1, 80):
+            with engine._lock:
+                st = engine.load_state()
+                st["n"], st["messages"] = k, {str(i): {} for i in range(k)}
+                engine.save_state(st)
+            self.assertEqual(engine.load_state()["n"], k)         # 存完马上读，必须是新的
+        stop.set()
+        [t.join() for t in ts]
+        self.assertEqual(bad, [])
+        self.assertEqual([n for n in os.listdir(os.path.dirname(engine.STATE)) if n.endswith(".tmp")], [])
+
+    def test_IMAP_格式解析不了的邮件也收下(self):
+        raw = b"From: =?utf-8?B?5byg5LiJ?= <Zhang@x.cn>\r\nSubject: =?utf-8?B?5ZCI5ZCM?=\r\n\r\n"
+        r = {b"UID": b"77", b"BODY[HEADER.FIELDS (FROM)]": raw, b"INTERNALDATE": b"bad"}
+        with imapbox._DB() as d:
+            d.execute("DELETE FROM msgs")
+            imapbox._store_bad(d, "inbox", r, "坏掉的结构")
+            m = imapbox._msg(d.execute("SELECT * FROM msgs").fetchone())
+            d.execute("DELETE FROM msgs")
+        self.assertEqual((m["subject"], m["sender"], m["sender_name"], m["unreadable"]), ("合同", "zhang@x.cn", "张三", "坏掉的结构"))
+        self.assertIn("坏掉的结构", m["body"])
+
+    def test_批量完成和撤销(self):
+        t = lambda i, s: {"id": i, "kind": "todo", "title": i, "status": s, "msg_ids": [], "done_at": None}
+        engine.save_state({"messages": {}, "todos": {i: t(i, s) for i, s in (("a", "open"), ("b", "suspected"), ("c", "done"))}})
+        with mock.patch.object(engine, "_after_many", lambda ids: None):
+            u = engine.set_many({i: "done" for i in ("a", "b", "c", "没有的")})
+            self.assertEqual({x["id"]: x["prev"] for x in u}, {"a": "open", "b": "suspected"})       # 本来就完成的不算
+            self.assertEqual({x["status"] for x in engine.load_state()["todos"].values()}, {"done"})
+            self.assertEqual(engine.undo_batch({"todos": u}), 2)
+        self.assertEqual({i: x["status"] for i, x in engine.load_state()["todos"].items()}, {"a": "open", "b": "suspected", "c": "done"})
+
     def test_没有新邮件时不再反复触发(self):
         box = FakeBox()
         box.add(1, dt.datetime.now())

@@ -5,13 +5,13 @@
 ### How do I quit? Does closing the page quit?
 No. Closing the page leaves MindDesk running in the background. To quit:
 - Double-click `启动MindDesk` again
-- Or choose Quit MindDesk in Settings → Running & storage
+- Or choose Quit MindDesk in Settings → Running & updates
 
 ### What is the background process called?
 In Windows Task Manager it is `pythonw.exe` or `python.exe`, located in the MindDesk folder (or in your Python install folder if you run from source). On a Mac it is `Python`.
 
 ### How do I stop it from starting at login?
-Turn off Start at login in Settings → Running & storage. MindDesk then runs only when you double-click `启动MindDesk`.
+Turn off Start at login in Settings → Running & updates. MindDesk then runs only when you double-click `启动MindDesk`.
 
 ### How do I uninstall it?
 Double-click `卸载MindDesk` in the MindDesk folder. It quits the app, turns off start at login, and asks whether to delete the local data. Then delete the MindDesk folder. Mail in your mailbox is not affected.
@@ -42,6 +42,10 @@ Then click the sync button at the bottom left of MindDesk. Auto sync resumes aft
 - The first sync reads a longer period and can be slow with a lot of mail. Results appear as they are read
 - Hover over the sync status at the bottom left to see the error
 
+### An email is marked "Text unavailable"
+
+Outlook doesn't let other programs open some emails, such as signed mail that asks for a read receipt. On Windows, MindDesk then reads the original message directly, which works for most of them. For encrypted mail, or if that fails too, it still saves the subject, sender and time, shows the reason and reminds you, so nothing is missed. Open it in Outlook to see the text and attachments. If it becomes readable, it is filled in here.
+
 ### Sign-in says the password is wrong
 QQ, NetEase, Gmail, iCloud and others need an app password, not your normal password. Turn on IMAP in webmail first, then create one. Outlook.com and Microsoft 365 cannot connect this way; choose to read Outlook on your computer.
 
@@ -56,18 +60,18 @@ Yes. With AI mode off, local rules find tasks and deadlines, and mail never leav
 ## Data and safety
 
 ### Where is my data?
-In the MindDesk folder by default. Settings → Running & storage shows the location and can open it.
+In the MindDesk folder by default. Settings → Running & updates shows the location and can open it.
 - `config.json`: settings, including API keys and mailbox passwords. Do not share it
 - `data`: tasks, library, attachments and backups. Do not delete it directly
 
 ### Can I keep the data somewhere else?
-Yes. Choose Change in Settings → Running & storage and pick a folder. MindDesk moves the data, restarts, and removes the old copy only after checking the new one.
+Yes. Choose Change in Settings → Running & updates and pick a folder. MindDesk moves the data, restarts, and removes the old copy only after checking the new one.
 - If the folder already holds MindDesk data, you are asked whether to use that instead
 - Do not use a cloud-synced folder. Syncing can damage data that is in use
 - If it is on an external drive, connect the drive before opening MindDesk
 
 ### How do I clear the cache?
-Choose Clear cache in Settings → Running & storage. It removes only files that can be rebuilt and old program copies. Tasks, library and original attachments stay.
+Choose Clear cache in Settings → Running & updates. It removes only files that can be rebuilt and old program copies. Tasks, library and original attachments stay.
 
 ### Is my mail uploaded anywhere?
 MindDesk has no server of its own, and your data stays on your computer. Only when AI mode is on is relevant mail and attachment content sent to the model you chose.

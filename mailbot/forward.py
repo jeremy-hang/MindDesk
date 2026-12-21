@@ -4,11 +4,11 @@ import json
 import os
 import re
 
-import openpyxl
-
 from . import engine, llm, mail, osutil, memory, quote, splitrules, tables, writer
 from .analyzer import clean_subject, real_attachments, strip_quoted
 from .splitter import ALL_REGIONS, IGNORE, SPLIT_VERSION, SUMMARY_RE, Matcher, column_values, norm_prov, split_excel
+
+openpyxl = osutil.lazy("openpyxl")
 
 EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
 
@@ -43,8 +43,7 @@ def split_cached(path, provs, out_dir, opts):
         pass
     r = split_excel(path, provs, out_dir, opts=opts)
     try:
-        with open(cache_f, "w", encoding="utf-8") as fh:
-            json.dump({"key": key, "result": r}, fh, ensure_ascii=False)
+        osutil.write_json(cache_f, {"key": key, "result": r})
     except Exception:
         pass
     return r

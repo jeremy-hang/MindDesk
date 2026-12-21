@@ -15,7 +15,7 @@ import time
 import uuid
 from html.parser import HTMLParser
 
-from . import engine
+from . import engine, osutil
 
 TABLE = (".xlsx", ".xlsm", ".xls", ".csv")
 HTML = (".html", ".htm")
@@ -214,7 +214,5 @@ def load(b):
             text = ""
         d = {"headers": [], "rows": [], "metrics": [], "more": False, "text": (text or "").strip()[:6000]}
     d["as_of"] = as_of
-    with open(memo, "w", encoding="utf-8") as f:
-        json.dump(d, f, ensure_ascii=False)
-    os.chmod(memo, 0o600)
+    osutil.write_json(memo, d)
     return d

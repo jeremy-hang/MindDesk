@@ -9,7 +9,7 @@
   python3 run.py serve         启动看板服务
   python3 run.py install       安装：看板常驻（开机自动启动，按设置的间隔自动扫描）
   python3 run.py uninstall     卸载：退出后台、取消开机启动，再问要不要删除本机数据
-  python3 run.py demo [场景]  演示：虚构邮箱，不用填任何东西，不碰你的数据（场景：pm、teacher、sales、hr、service、freelancer）
+  python3 run.py demo [场景]  开发用：虚构邮箱，自动检查也靠它，不碰你的数据（场景：pm、teacher、sales、hr、service、freelancer）
   python3 run.py check         自动检查：改完代码后核对以前出过的问题有没有再出现（不联网、不碰邮箱和数据）
 """
 import json
@@ -33,6 +33,8 @@ def _port():
 
 
 def _server_up():
+    if osutil.port_idle(_port()):
+        return False
     try:
         urllib.request.urlopen(f"http://127.0.0.1:{_port()}/api/scan_status", timeout=2)
         return True
@@ -58,13 +60,13 @@ def ensure_server():
         _wait_down(5)
     from mailbot import schedule
     schedule.install_web(engine.load_config())
-    for _ in range(20):
-        time.sleep(0.5)
+    for _ in range(50):
+        time.sleep(0.2)
         if _server_up():
             return True
     osutil.spawn([sys.executable, os.path.abspath(__file__), "serve"])      # 常驻服务不可用时，直接后台启动
-    for _ in range(20):
-        time.sleep(0.5)
+    for _ in range(50):
+        time.sleep(0.2)
         if _server_up():
             return True
     return False
@@ -88,6 +90,8 @@ def _others():
     """占着端口的、别的文件夹里的 MindDesk（多半是以前下载的旧版）：[(进程号, 文件夹)]，文件夹已经删了的是空。"""
     import socket
     from mailbot import schedule
+    if osutil.port_idle(_port()):
+        return []
     try:                            # 端口上什么都没有就不用细查（在 Windows 上查进程要一两秒）
         socket.create_connection(("127.0.0.1", _port()), timeout=2).close()
     except OSError:
@@ -151,9 +155,7 @@ def _take_over():
         except (OSError, ValueError) as e:
             print(f"没有复制成功：{e}\n先不打开新版，免得从头开始。原来的数据没有动。")
             return False
-        engine.HOME = engine._home()
-        engine.DATA, engine.CONFIG = os.path.join(engine.HOME, "data"), os.path.join(engine.HOME, "config.json")
-        engine.STATE = os.path.join(engine.DATA, "state.json")
+        engine.use_home()
     return True
 
 
@@ -195,7 +197,7 @@ def stop_server():
 def _stale():
     """正在运行的后台是不是旧版本（启动之后代码又更新过）。"""
     try:
-        with urllib.request.urlopen(f"http://127.0.0.1:{_port()}/api/data", timeout=20) as r:
+        with urllib.request.urlopen(f"http://127.0.0.1:{_port()}/api/ping", timeout=20) as r:
             return json.loads(r.read().decode()).get("stale", True)
     except Exception:
         return False

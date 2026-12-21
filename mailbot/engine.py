@@ -2,6 +2,7 @@
 import datetime as dt
 import html
 import json
+import marshal
 import os
 import sys
 import re
@@ -31,12 +32,22 @@ def _home():
         sys.exit(f"读不出数据位置，请检查 {POINTER}：{e}")
 
 
+def use_home():
+    """换了数据文件夹以后，几个位置要一起换，日志也不能还写在旧地方。"""
+    global HOME, DATA, CONFIG, STATE, LOG
+    HOME = _home()
+    DATA, CONFIG = os.path.join(HOME, "data"), os.path.join(HOME, "config.json")
+    STATE = os.path.join(DATA, "state.json")
+    LOG = os.path.join(DATA, "run.log")
+
+
 HOME = _home()
 DATA = os.path.join(HOME, "data")
 STATE = os.environ.get("MAILBOT_STATE") or os.path.join(DATA, "state.json")
 CONFIG = os.path.join(HOME, "config.json")
 LOG = os.path.join(os.path.dirname(STATE), "run.log")
 _lock = threading.RLock()
+_st_lock = threading.Lock()
 
 
 # ---------------- 配置 / 状态 ----------------
@@ -56,8 +67,7 @@ def load_config():
     if not os.path.exists(CONFIG):            # 第一次运行：用默认配置建一个，等向导填写
         save_config(defaults.fill_defaults({}))
     try:
-        with open(CONFIG, encoding="utf-8") as f:
-            cfg = json.load(f)
+        cfg = json.loads(osutil.read_text(CONFIG))
     except ValueError:
         cfg = _rescue(CONFIG) or defaults.fill_defaults({})
         cfg.pop("rescued", None)
@@ -102,11 +112,7 @@ def ai_conf(cfg):
 
 
 def save_config(cfg):
-    tmp = f"{CONFIG}.{os.getpid()}.tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(cfg, f, ensure_ascii=False, indent=2)
-    os.chmod(tmp, 0o600)  # 含 API Key / 授权码：只有本人可读
-    os.replace(tmp, CONFIG)
+    osutil.write_json(CONFIG, cfg, indent=2)       # 含 API Key / 授权码：只有本人可读
 
 
 def _rescue(path):
@@ -131,11 +137,21 @@ def _rescue(path):
     return None
 
 
+_st_cache = {"key": None, "gen": 0, "raw": b""}
+
+
 def load_state():
-    if os.path.exists(STATE):
+    """每次都给一份新的，改它不影响别处。文件没变过就不再重读：页面一次刷新要用好几回，文件又可能有好几兆。"""
+    gen, key = _st_cache["gen"], osutil.sig(STATE)
+    if key:
         try:
-            with open(STATE, encoding="utf-8") as f:
-                st = json.load(f)
+            if key == _st_cache["key"]:
+                return marshal.loads(_st_cache["raw"])
+            st = json.loads(osutil.read_text(STATE))
+            raw = marshal.dumps(st)
+            with _st_lock:
+                if gen == _st_cache["gen"] and key == osutil.sig(STATE) and st.get("v", 1) >= 2:      # 读的时候又被改过，就不记
+                    _st_cache.update(key=key, raw=raw)
             if st.get("v", 1) < 2:
                 st = dict(rename_old(st), v=2)
             return st
@@ -148,12 +164,9 @@ def load_state():
 
 
 def save_state(st):
-    os.makedirs(os.path.dirname(STATE), exist_ok=True)
-    tmp = f"{STATE}.{os.getpid()}.tmp"                 # 带进程号：命令行和后台同时保存也不会写到同一个临时文件
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(st, f, ensure_ascii=False, indent=1)
-    os.chmod(tmp, 0o600)  # 含邮件摘要：只有本人可读
-    os.replace(tmp, STATE)
+    osutil.write_json(STATE, st)                       # 含邮件摘要：只有本人可读
+    with _st_lock:
+        _st_cache.update(key=None, gen=_st_cache["gen"] + 1)
 
 
 def secure_data_dirs():
@@ -202,7 +215,6 @@ def finish_switch():
 
 
 def log(msg):
-    os.makedirs(DATA, exist_ok=True)
     line = f"[{dt.datetime.now():%Y-%m-%d %H:%M:%S}] {msg}"
     if sys.stdout and sys.stdout.isatty():       # 只在终端里运行时打印；后台服务的输出会被写进 web.log，再打印就记了两份
         print(line, flush=True)
@@ -211,8 +223,12 @@ def log(msg):
             os.replace(LOG, LOG + ".1")
     except OSError:
         pass
-    with open(LOG, "a", encoding="utf-8") as f:
-        f.write(line + "\n")
+    try:                                          # 记不了日志（磁盘满、文件被占用）不能连累正在做的事
+        os.makedirs(os.path.dirname(LOG), exist_ok=True)
+        with open(LOG, "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+    except OSError:
+        pass
 
 
 def now():
@@ -295,20 +311,73 @@ def upsert_todo(st, msg, res):
     return td, True
 
 
-def set_todo_status(todo_id, status):
+def _mark(td, status):
+    if status == "open" and td["status"] in ("suspected", "done"):
+        td["not_done_at"] = now().isoformat()            # 你说了没办完：在这之前的回复、转发不再当作办完的依据
+    td["status"] = status
+    td["done_at"] = now().isoformat() if status == "done" else None
+    if status != "suspected":
+        td["suspect_reason"] = "" if status == "open" else td.get("suspect_reason", "")
+
+
+def set_many(want):
+    """一次改很多件待办 {编号: 状态}：只存一次盘，页面马上能用；邮箱里的分类、旗标在后台慢慢改。返回撤销用的 [{id, prev}]。"""
     with _lock:
+        st, out = load_state(), []
+        for i, s in want.items():
+            td = st["todos"].get(str(i))
+            if td and td["status"] != s and s in ("open", "done", "suspected"):
+                out.append({"id": td["id"], "prev": td["status"]})
+                _mark(td, s)
+        save_state(st)
+    ids = [x["id"] for x in out]
+    if ids:
+        threading.Thread(target=_after_many, args=(ids,), daemon=True).start()
+    return out
+
+
+_after_lock = threading.Lock()
+
+
+def _after_many(ids):
+    with _after_lock:                                    # 刚完成又撤销：一批批按顺序来，以最后的状态为准
         cfg = load_config()
+        for i in ids:
+            td = load_state()["todos"].get(i)
+            if td:
+                _next_round(td, td["status"])
+                try:
+                    _after_status(cfg, td, td["status"])
+                except Exception as e:
+                    log(f"同步待办状态到邮箱失败：{e}")
+
+
+def set_todo_status(todo_id, status):
+    """改一件待办。存好就返回，邮箱里的分类、旗标、日历在后台改：Outlook 正忙时，点一下「完成」不用跟着等。"""
+    if status not in ("open", "done", "suspected"):
+        raise ValueError("待办状态不对，请刷新页面后重试")
+    with _lock:
         st = load_state()
         td = st["todos"].get(todo_id)
         if not td:
             return False
-        if status == "open" and td["status"] in ("suspected", "done"):
-            td["not_done_at"] = now().isoformat()            # 你说了没办完：在这之前的回复、转发不再当作办完的依据
-        td["status"] = status
-        td["done_at"] = now().isoformat() if status == "done" else None
-        if status != "suspected":
-            td["suspect_reason"] = "" if status == "open" else td.get("suspect_reason", "")
+        _mark(td, status)
         save_state(st)
+    _next_round(td, status)                              # 重复待办的下一次要马上出现在列表里
+    threading.Thread(target=_after_many, args=([todo_id],), daemon=True).start()
+    return True
+
+
+def _next_round(td, status):
+    if status == "done" and td.get("manual") and td.get("repeat"):
+        try:
+            from . import manual
+            manual.on_done(td)
+        except Exception as e:
+            log(f"生成下一次重复待办失败：{e}")
+
+
+def _after_status(cfg, td, status):
     if cfg.get("outlook_categories"):
         cat = cfg["category_forward"] if td["kind"] == "forward" else cfg["category_todo"]
         for mid in td["msg_ids"]:
@@ -319,13 +388,6 @@ def set_todo_status(todo_id, status):
         except Exception as e:
             log(f"同步日历标题失败：{e}")
     _push_flags(td, status)
-    if status == "done" and td.get("manual") and td.get("repeat"):
-        try:
-            from . import manual
-            manual.on_done(td)
-        except Exception as e:
-            log(f"生成下一次重复待办失败：{e}")
-    return True
 
 
 def _push_flags(td, status):
@@ -605,20 +667,14 @@ def confirm_all_suspected():
     """把所有「可能已办完」的标为完成。返回撤销用的记录 [{id, prev}]。"""
     with _lock:
         st = load_state()
-        ids = [t["id"] for t in st["todos"].values() if t["status"] == "suspected"]
-    for i in ids:
-        set_todo_status(i, "done")
-    return [{"id": i, "prev": "suspected"} for i in ids]
+    return set_many({t["id"]: "done" for t in st["todos"].values() if t["status"] == "suspected"})
 
 
 def complete_group(kind):
     """把某一类没做完的待办全部标为完成。返回撤销用的记录 [{id, prev}]。"""
     with _lock:
         st = load_state()
-        items = [{"id": t["id"], "prev": t["status"]} for t in st["todos"].values() if t["kind"] == kind and t["status"] != "done"]
-    for x in items:
-        set_todo_status(x["id"], "done")
-    return items
+    return set_many({t["id"]: "done" for t in st["todos"].values() if t["kind"] == kind and t["status"] != "done"})
 
 
 def undo_batch(undo):
@@ -635,11 +691,7 @@ def undo_batch(undo):
     if undo.get("skips"):
         from . import flow
         flow.unskip([str(m) for m in undo["skips"]])
-    n = 0
-    for x in undo.get("todos") or []:
-        if x.get("id") and x.get("prev") in ("open", "suspected") and set_todo_status(str(x["id"]), x["prev"]):
-            n += 1
-    return n
+    return len(set_many({str(x["id"]): x["prev"] for x in undo.get("todos") or [] if x.get("id") and x.get("prev") in ("open", "suspected")}))
 
 
 def _detect_handled(st, cfg, sent_msgs, flags=None):
@@ -736,6 +788,26 @@ def has_new(cfg):
     return len(miss)
 
 
+def _fill_unread(cfg, msgs, created_ids):
+    """以前读不到正文、现在读得到的邮件：补全内容，重新判断一次。你已经处理过的只补内容，不动待办。"""
+    if not msgs:
+        return
+    got = [(m, analyze(m, cfg)) for m in msgs]
+    with _lock:
+        st = load_state()
+        for m, res in got:
+            rec = st["messages"].get(m["id"])
+            if not rec or not rec.pop("unreadable", None):
+                continue
+            rec.update({k: m[k] for k in ("subject", "sender_name", "sender", "attachments", "conversation")}, snippet=strip_quoted(m["body"])[:400],
+                       to_me=cfg["account"].lower() in m["to"], cc_me=cfg["account"].lower() in m["cc"])
+            td = st["todos"].get(rec.get("todo_id") or "")
+            if not (rec.get("manual_done") or rec.get("late") or str(rec.get("reason", "")).startswith("你改为") or (td and td["status"] == "done")):
+                _reapply(st, rec, m, res, created_ids)
+        save_state(st)
+    log(f"补全 {len(msgs)} 封以前读不到正文的邮件")
+
+
 def _retry_ai(cfg, created_ids, limit=40):
     """上次连不上 AI、先用规则分类的邮件：现在连上了就补做。你已经处理过或改过的不动。"""
     st = load_state()
@@ -748,7 +820,14 @@ def _retry_ai(cfg, created_ids, limit=40):
             todo.append((i, None))
             continue
         me = cfg["account"].lower()
-        m = dict(_msg_of(r), body=mail.read_body(i, 3000), attachments=r.get("attachments") or [], to=[me] if r.get("to_me") else [], cc=[me] if r.get("cc_me") else [])
+        try:
+            body = mail.read_body(i, 3000)
+        except Exception as e:                             # 这一封读不了，不耽误后面的
+            if type(e).__name__ == "Blocked":              # Outlook 弹窗拦住了：别再一封封试
+                raise
+            log(f"补做 AI 分类时有一封读不了（编号 {i}）：{e}")
+            continue
+        m = dict(_msg_of(r), body=body, attachments=r.get("attachments") or [], to=[me] if r.get("to_me") else [], cc=[me] if r.get("cc_me") else [])
         res = analyze(m, cfg)
         if res.get("ai_failed"):                           # 还是连不上：这次不再试了
             break
@@ -799,12 +878,23 @@ def late_decide(ids, add):
     return n
 
 
+def _till_broken(batches, broke):
+    """读到一半断开（Outlook 正忙、网络断了）时，先把已经读到的处理完，错误留到最后再报。
+    不然前面几批存下来以后就算「读过」了，它们的自动转发、写日历再也不会补做。"""
+    try:
+        yield from batches
+    except mail.SafetyViolation:
+        raise
+    except Exception as e:
+        broke.append(e)
+
+
 def _scan(full, progress, dry_run=False):
     cfg = load_config()
     if not cfg.get("setup_done") or not cfg.get("account"):
         raise ValueError("还没有完成首次设置：请在网页上选择邮箱账号")
     if dry_run:  # 试运行：不写日历、不打分类、不建草稿
-        cfg.update(calendar_sync=False, outlook_categories=False, auto_create_forward_drafts=False)
+        cfg.update(calendar_sync=False, meeting_sync=False, outlook_categories=False, auto_create_forward_drafts=False)
     st = load_state()
     first_run = not st.get("last_scan")
     scan_days = float(cfg.get("scan_days", 30))
@@ -820,7 +910,7 @@ def _scan(full, progress, dry_run=False):
     log(f"开始扫描：最近 {days:.0f} 天")
     SCAN_STATUS.update(stage="read", pct=2, msg="正在读取最新邮件……")
 
-    created_ids, auto_forward, follow, starred = [], [], [], []
+    created_ids, auto_forward, follow, starred, unread_new = [], [], [], [], []
     fetched = new_count = 0
     from . import llm
     ai_on = llm.ready(ai_conf(cfg))
@@ -830,8 +920,12 @@ def _scan(full, progress, dry_run=False):
     # 读邮件、AI 分析在锁外做；写入时重新读取最新状态再合并，避免覆盖你在看板上同时做的修改。
     all_new = []
     late_n = 0
-    for batch in mail.iter_new(mail.inbox_expr(cfg["account"]), {i: r["time"] for i, r in st["messages"].items()}, days):
+    unread = {i for i, r in st["messages"].items() if r.get("unreadable")}       # 上次读不到正文的，这次再试
+    broke = []
+    for batch in _till_broken(mail.iter_new(mail.inbox_expr(cfg["account"]), {i: r["time"] for i, r in st["messages"].items() if i not in unread}, days), broke):
         fetched += len(batch)
+        if unread and not dry_run:
+            _fill_unread(cfg, [m for m in batch if m["id"] in unread and not m.get("unreadable")], created_ids)
         known = set(load_state()["messages"])
         new_msgs = [m for m in batch if m["id"] not in known]
         new_count += len(new_msgs)
@@ -840,7 +934,7 @@ def _scan(full, progress, dry_run=False):
         if ai_on and ordered:
             SCAN_STATUS["msg"] = f"AI 正在分类 {len(ordered)} 封邮件……"
         with ThreadPoolExecutor(max_workers=6 if ai_on else 1) as pool:
-            results = list(pool.map(lambda x: analyze(x, cfg), ordered))
+            results = list(pool.map(lambda x: analyze(dict(x, body="") if x.get("unreadable") else x, cfg), ordered))
         # 每封新邮件写一张资料库卡片（长期保存，不随邮件记录清理）
         if not dry_run:
             try:
@@ -876,6 +970,11 @@ def _scan(full, progress, dry_run=False):
                            todo_id=None)
                 if res.get("ai_failed"):
                     rec["ai_failed"] = True                 # 连不上 AI 时先用规则分的，下次扫描再补
+                if m.get("unreadable"):                     # 正文读不到：照样收下，写明原因，提醒你去看
+                    rec["unreadable"] = str(m["unreadable"])[:200]
+                    rec["snippet"] = m["body"][:400]
+                    if not first_run and not dry_run:
+                        unread_new.append((m["id"], m["subject"]))
                 st["messages"][m["id"]] = rec
                 if m.get("sender", "").lower() != cfg["account"].lower():
                     try:
@@ -916,13 +1015,18 @@ def _scan(full, progress, dry_run=False):
                         td["forward_groups"] = res["forward"]["groups"]
                         frule = rule if rule and rule.get("action", "split") in ("split", "forward_to") else None
                         if ((cfg.get("auto_create_forward_drafts") or frule) and not first_run and m["time"] >= recent_cut
-                                and not m.get("forwarded")):
+                                and not m.get("forwarded") and not m.get("unreadable")):
                             auto_forward.append((m["id"], frule, m["subject"]))
             save_state(st)
         oldest = dt.datetime.fromisoformat(min(m["time"] for m in batch))
         covered = (now() - oldest).total_seconds() / 86400
         SCAN_STATUS.update(pct=min(85, int(5 + 80 * covered / max(days, 0.01))),
                            msg=f"新邮件 {new_count} 封（到 {oldest.month}月{oldest.day}日）")
+    if broke and not new_count:                              # 一封新的都没读到：没有要善后的，直接报错
+        raise broke[0]
+    for mid, subj in unread_new:
+        from . import notices
+        notices.safe("remind", f"「{clean_subject(subj)[:30]}」读不到正文，请在邮箱里打开看", {"mid": mid, "tab": "reply"}, key=f"unread:{mid}")
     log(f"新邮件 {new_count} 封" + (f"，其中 {late_n} 封以前漏掉的旧邮件放进「补收」" if late_n else ""))
     if ai_on and not dry_run:
         try:
@@ -1002,12 +1106,10 @@ def _scan(full, progress, dry_run=False):
         td = st0["todos"].get(tid)
         if not td or td["status"] != "open":
             continue
-        if cfg.get("calendar_sync") and td.get("deadline") and td["deadline"] >= now().isoformat():
+        if cfg.get("calendar_sync") and cfg.get("calendar_id") and td.get("deadline") and td["deadline"] >= now().isoformat() and not td.get("event_id"):
             try:
-                start = dt.datetime.fromisoformat(td["deadline"]) - dt.timedelta(minutes=30)
-                notes = f"来自邮件：{td['subject']}\n发件人：{td['sender_name']}\n{td.get('deadline_text') or ''}\n{td.get('detail') or ''}"
-                event_ids[tid] = mail.create_event(cfg["calendar_id"], "[待办] " + td["title"], start, 30,
-                                                      notes, cfg.get("reminder_minutes", 1440))
+                from . import manual
+                event_ids[tid] = manual.make_event(td, cfg)
                 events += 1
             except Exception as e:
                 log(f"写日历失败：{e}")
@@ -1018,7 +1120,7 @@ def _scan(full, progress, dry_run=False):
 
     # 会议 / 培训通知（不是 Outlook 会议邀请的那种）：识别出时间就加进日历，提前 30 分钟提醒
     meet_events = {}
-    if cfg.get("calendar_sync") and cfg.get("calendar_id") and cfg.get("meeting_to_calendar", True):
+    if cfg.get("meeting_sync") and cfg.get("calendar_id"):
         from .dates import find_meeting_time
         for m in all_new:
             rec0 = st0["messages"].get(m["id"]) or {}
@@ -1046,9 +1148,10 @@ def _scan(full, progress, dry_run=False):
         for tid, eid in event_ids.items():
             if tid in st["todos"]:
                 st["todos"][tid]["event_id"] = eid
-        st["last_scan"] = started.isoformat()
-        if days >= scan_days:
-            st["audit_day"] = today
+        if not broke:                                        # 没读完就不算扫过，下次从头核对
+            st["last_scan"] = started.isoformat()
+            if days >= scan_days:
+                st["audit_day"] = today
         _prune(st, cfg)
         save_state(st)
 
@@ -1117,6 +1220,9 @@ def _scan(full, progress, dry_run=False):
                 log(f"{fn.__name__} 失败：{e}")
     summary = {"fetched": fetched, "new": new_count, "late": late_n, "new_todos": len(created_ids),
                "suspected": suspected, "events": events, "drafts": drafts}
+    if broke:
+        log(f"只读到一部分（已处理 {new_count} 封），下次接着读：" + json.dumps(summary, ensure_ascii=False))
+        raise broke[0]
     log("扫描完成：" + json.dumps(summary, ensure_ascii=False))
     SCAN_STATUS["pct"] = 100
     SCAN_STATUS["finished"] = now().isoformat()
@@ -1597,6 +1703,8 @@ def get_edit(key):
 
 
 def put_edit(key, data):
+    if data is not None and not isinstance(data, dict):
+        raise ValueError("草稿内容不对，没有保存")
     kind, _, mid = str(key).partition(":")
     if kind in ("cmp", "fwd") and isinstance(data, dict) and data.get("mid") and str(data["mid"]) != mid:
         raise ValueError("这份草稿属于另一封邮件，没有保存")      # 最后一道关：页面万一弄混了，也存不进来

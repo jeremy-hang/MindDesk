@@ -136,8 +136,8 @@ def packs():
 
 def _save(x):
     os.makedirs(_mine(), exist_ok=True)
-    with open(os.path.join(_mine(), x["id"] + ".json"), "w", encoding="utf-8") as f:
-        json.dump(x, f, ensure_ascii=False, indent=1)
+    from . import osutil
+    osutil.write_json(os.path.join(_mine(), x["id"] + ".json"), x, indent=1)
     return x["id"]
 
 
@@ -227,12 +227,13 @@ def export(cfg):
 def scene(cfg=None):
     if cfg is not None:
         return cfg.get("scene") or {}
-    from . import engine
+    from . import engine, osutil
     try:
-        sig = os.stat(engine.CONFIG).st_mtime_ns
+        sig = osutil.sig(engine.CONFIG)
+        if not sig:
+            return {}
         if _cache["sig"] != sig:
-            with open(engine.CONFIG, encoding="utf-8") as f:
-                _cache.update(scene=json.load(f).get("scene") or {}, sig=sig)
+            _cache.update(scene=json.loads(osutil.read_text(engine.CONFIG)).get("scene") or {}, sig=sig)
     except (OSError, ValueError):
         return {}
     return _cache["scene"]

@@ -139,7 +139,8 @@ def capture_sent(days, source="scan", heads=()):
         return 0
     n = 0
     got = have([m["id"] for m in heads]) if heads else ()
-    for batch in mail.iter_new(mail.sent_expr(cfg), {m["id"]: m["time"] for m in heads if m["id"] in got}, days, max_body=BODY_MAX):
+    known = {m["id"]: m["time"] for m in heads if m["id"] in got} if heads else _times() if source == "backfill" else {}
+    for batch in mail.iter_new(mail.sent_expr(cfg), known, days, max_body=BODY_MAX):
         known = have([m["id"] for m in batch])
         n += add([sent_card(m, cfg, source) for m in batch if m["id"] not in known])
         if source == "backfill":
@@ -161,6 +162,15 @@ def add(cards):
         finally:
             c.close()
     return len(cards)
+
+
+def _times():
+    """已经收进来的 {编号: 时间}。"""
+    c = _conn()
+    try:
+        return {r[0]: r[1] for r in c.execute("SELECT id, time FROM cards")}
+    finally:
+        c.close()
 
 
 def have(ids):
@@ -318,7 +328,8 @@ def backfill(days=BACKFILL_DAYS):
     n = 0
     STATUS.update(running=True, msg="正在从 Outlook 补收过去半年的邮件……")
     try:
-        for batch in mail.iter_folder(mail.inbox_expr(cfg["account"]), days, max_body=BODY_MAX, batch=50):
+        # 已经收过的不再读：补到一半关机、重启，下次接着补，不从头来
+        for batch in mail.iter_new(mail.inbox_expr(cfg["account"]), _times(), days, max_body=BODY_MAX, batch=50):
             known = have([m["id"] for m in batch])
             cards = []
             for m in batch:
@@ -436,6 +447,12 @@ def enrich(max_batches=40):
 
 
 def background():
+    from . import mail
+    with mail.low():
+        _background()
+
+
+def _background():
     """看板后台调用：先补收历史（只做一次），再分批整理。Outlook 没开时不补收。"""
     from . import mail
     if not engine.load_config().get("setup_done") or not _job.acquire(blocking=False):

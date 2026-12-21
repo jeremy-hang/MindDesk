@@ -95,16 +95,6 @@ MindDesk sees all of your mail, so its limits are written into the code and guar
 
 ## Getting started
 
-### Try the demo
-
-No mailbox and no AI needed. Every email is made up and nothing is really sent.
-
-```bash
-python3 run.py demo
-```
-
-Add a role if you like: `pm`, `teacher`, `sales`, `hr`, `service` or `freelancer`. On macOS you can also double-click `演示MindDesk.command`, on Windows `演示MindDesk.bat`. The demo emails are in Chinese; the interface follows your browser language and can be changed in Settings.
-
 ### Install
 
 | System | Download | Open |

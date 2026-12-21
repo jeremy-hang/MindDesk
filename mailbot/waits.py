@@ -181,6 +181,8 @@ def mark_reminded(msg_id, to, draft_ids=None):
 
 
 def set_status(msg_id, status):
+    if status not in ("open", "closed", "ignored"):
+        raise ValueError("状态不对，请刷新页面后重试")
     with engine._lock:
         st = engine.load_state()
         w = (st.get("waits") or {}).get(str(msg_id))
@@ -215,6 +217,11 @@ def ack(ids):
 
 
 def set_deadline(msg_id, deadline):
+    if deadline:                                 # 存进一个不对的日期，跟进页以后每次都打不开
+        try:
+            deadline = dt.datetime.fromisoformat(str(deadline)[:19]).isoformat(timespec="seconds")
+        except ValueError:
+            raise ValueError("截止时间写得不对")
     with engine._lock:
         st = engine.load_state()
         w = (st.get("waits") or {}).get(str(msg_id))

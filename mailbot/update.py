@@ -189,7 +189,8 @@ def _unpack(raw, dest):
 
 
 def _replace(root):
-    """逐项换成新的，旧的先移到备份文件夹；中途出错就全部换回来。"""
+    """逐项换成新的，旧的先在原地改个名，全部换好再收进备份；中途出错就全部改回来。
+    改名要么成功要么没动。直接搬去备份的话，Windows 上有文件正被占用时会搬一半删一半，程序就坏了。"""
     bak = os.path.join(engine.DATA, "backup", f"程序-{__version__}")
     if os.path.exists(bak):
         bak += f"-{dt.datetime.now():%m%d%H%M%S}"
@@ -206,23 +207,38 @@ def _replace(root):
                 subs = [(src, dst, os.path.join(bak, n))]
             for s, d, b in subs:
                 os.makedirs(os.path.dirname(b), exist_ok=True)
+                old = d + ".旧版"
+                _drop(old)                                     # 上次更新没收走的
                 had = os.path.exists(d)
                 if had:
-                    shutil.move(d, b)
-                done.append((d, b if had else None))
+                    osutil.replace(d, old)
+                done.append((d, old if had else None, b))
                 shutil.move(s, d)
                 if d.endswith(".command"):
                     os.chmod(d, 0o755)
     except Exception:
-        for d, b in reversed(done):
-            if os.path.isdir(d):
-                shutil.rmtree(d, ignore_errors=True)
-            elif os.path.exists(d):
-                os.remove(d)
-            if b:
-                shutil.move(b, d)
+        for d, old, _ in reversed(done):
+            try:
+                _drop(d)
+                if old:
+                    osutil.replace(old, d)
+            except OSError as e:                               # 一项换不回来，别的照样换回来
+                engine.log(f"更新没有成功，{os.path.basename(d)} 也没有换回来：{e}")
         raise
+    for d, old, b in done:
+        if old:
+            try:
+                shutil.move(old, b)
+            except (OSError, shutil.Error) as e:               # 新版已经装好，旧的收不走不要紧
+                engine.log(f"旧程序没有全部收进备份：{e}")
     return bak
+
+
+def _drop(p):
+    if os.path.isdir(p):
+        shutil.rmtree(p, ignore_errors=True)
+    elif os.path.exists(p):
+        os.remove(p)
 
 
 def install(tag):

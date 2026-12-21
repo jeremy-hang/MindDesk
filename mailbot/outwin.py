@@ -6,14 +6,21 @@
 所有 Outlook 对象都包在 _Safe 里，碰到发送、删除、移动、回复、转发等指令直接拦截，不可关闭。
 例外只有两处：send_to_self()（收件人锁死为你自己）和 send_confirmed_draft()（你在界面上二次确认之后，或你单独打开了直接发出的自动化）。
 """
+import contextlib
 import datetime as dt
+import email
+import email.utils
 import hashlib
 import html as _html
+import json
 import os
 import queue
 import re
+import shutil
 import sqlite3
 import subprocess
+import sys
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -27,6 +34,8 @@ SENT, CALENDAR = 2, 1                     # 上层按编号取「已发送」和
 F_DELETED, F_SENT, F_INBOX, F_CALENDAR, F_CONTACTS, F_DRAFTS, F_JUNK = 3, 5, 6, 9, 10, 16, 23
 P = "http://schemas.microsoft.com/mapi/proptag/0x"
 SMTP, CID, HIDDEN, MSGID, VERB = P + "39FE001F", P + "3712001F", P + "7FFE000B", P + "1035001F", P + "10810003"
+TO_ME, CC_ME = P + "0057000B", P + "0058000B"
+HEADERS, HAS_ATT = P + "007D001F", P + "0E1B000B"
 SENDER_SMTP, REPLY_TO, REFS = P + "5D01001F", P + "1042001F", P + "1039001F"
 NEW_OUTLOOK_MSG = ("连不上 Outlook 经典版。请确认电脑上装的是「Outlook（classic）」并且已经登录邮箱；"
                    "如果打开的是新版 Outlook，请关掉窗口右上角的「新 Outlook」开关，切回经典版")
@@ -77,12 +86,35 @@ def _patient(f, *a):
             time.sleep(0.25)
 
 
+# 读一个属性要跨进程问 Outlook，来回次数就是读信快慢的关键。通用的写法每拿到一个对象，都要先问三四次「你是什么类型」，
+# 每个属性再问一次编号。这里直接调用：同一类对象的属性编号是固定的，问过一次就记住。
+_METHODS = set("""Activate Add ClearTaskFlag CreateRecipient Display GetArray GetDefaultFolder GetExchangeDistributionList GetExchangeUser GetFirst GetItemFromID
+    GetNamespace GetNext GetOrganizer GetProperty GetRootFolder GetTable Item MarkAsTask Resolve ResolveAll Restrict Save SaveAsFile SetProperty Sort""".split())
+_TYPES = {"GetNamespace": "ns", "Accounts": "accs", "DeliveryStore": "store", "GetDefaultFolder": "folder", "GetRootFolder": "folder", "GetTable": "table",
+          "Columns": "cols", "Recipients": "rcps", "Attachments": "atts", "PropertyAccessor": "pa", "Items": "items", "Restrict": "items", "Folders": "folders",
+          "AddressEntry": "ae", "Sender": "ae", "GetOrganizer": "ae", "GetExchangeUser": "eu", "GetExchangeDistributionList": "edl", "CreateRecipient": "rcp"}
+_MEMBER = {"accs": "acc", "cols": "col", "rcps": "rcp", "atts": "att", "folders": "folder"}      # 集合里取出来的是哪一类；邮件夹里什么都有，不记
+_dispid = {}
+
+
+def _is_raw(o):
+    return type(o).__name__ == "PyIDispatch"
+
+
 class _Safe:
     """包住一个 Outlook 对象：取到的下一级对象也会自动包住，禁止的指令在这里就停下。"""
-    __slots__ = ("_o",)
+    __slots__ = ("_o", "_t", "_own")
 
-    def __init__(self, o):
+    def __init__(self, o, t=None):
         object.__setattr__(self, "_o", o)
+        object.__setattr__(self, "_t", t)
+        object.__setattr__(self, "_own", {} if t is None else _dispid.setdefault(t, {}))
+
+    def _ask(self, name, flags, *a):
+        i = self._own.get(name)
+        if i is None:
+            i = self._own[name] = _patient(self._o.GetIDsOfNames, 0, name)
+        return _patient(self._o.Invoke, i, 0, flags, flags != 4, *a)
 
     @staticmethod
     def _check(name):
@@ -91,6 +123,11 @@ class _Safe:
 
     def __getattr__(self, name):
         self._check(name)
+        if _is_raw(self._o):
+            t = _TYPES.get(name) or (_MEMBER.get(self._t) if name in ("Item", "Add") else None)
+            if name in _METHODS:
+                return lambda *a: _wrap(self._ask(name, 3, *[x._o if isinstance(x, _Safe) else x for x in a]), t)
+            return _wrap(self._ask(name, 2), t)
         v = _patient(getattr, self._o, name)
         if callable(v) and not hasattr(v, "_oleobj_"):
             return lambda *a: _wrap(_patient(v, *[x._o if isinstance(x, _Safe) else x for x in a]))
@@ -98,15 +135,19 @@ class _Safe:
 
     def __setattr__(self, name, value):
         self._check(name)
+        if _is_raw(self._o):
+            self._ask(name, 4, value._o if isinstance(value, _Safe) else value)
+            return
         _patient(setattr, self._o, name, value._o if isinstance(value, _Safe) else value)
 
 
-def _wrap(v):
-    return _Safe(v) if hasattr(v, "_oleobj_") else v
+def _wrap(v, t=None):
+    return _Safe(v, t) if _is_raw(v) or hasattr(v, "_oleobj_") else v
 
 
 # ---------------- 连接：所有 Outlook 操作排队在同一个线程里做（COM 的要求，也免得互相打架） ----------------
-_jobs, _state, _start = queue.Queue(), {"thread": None, "app": None}, threading.Lock()
+# 你在界面上点的排在前面，后台成批读取的排在后面；后台每读完一封，也会先让出来
+_jobs, _state, _start = queue.PriorityQueue(), {"thread": None, "app": None, "n": 0}, threading.Lock()
 
 
 # 弹过安全提示就记下来（存成文件，重启电脑也算数）：后台不再自己去读，等本人点「立即同步」
@@ -208,7 +249,8 @@ def _connect():
     except ImportError as e:
         raise OutlookError("缺少连接 Outlook 的组件，请关掉 MindDesk，重新双击「启动MindDesk.bat」，它会自动安装") from e
     try:
-        return dyn.Dispatch("Outlook.Application")
+        o = dyn.Dispatch("Outlook.Application")
+        return getattr(o, "_oleobj_", None) or o
     except Exception as e:
         raise OutlookError(NEW_OUTLOOK_MSG) from e
 
@@ -216,7 +258,7 @@ def _connect():
 def _app():
     if _state["app"] is not None:
         try:
-            _patient(getattr, _state["app"], "Version")
+            _Safe(_state["app"], "app").Version
             return _state["app"]
         except Exception:                 # Outlook 被关掉过，重新连
             _state["app"] = None
@@ -231,20 +273,59 @@ def _loop():
     except ImportError:
         pass
     while True:
-        job = _jobs.get()
-        if not job["lock"].acquire(blocking=False):        # 等太久，调用的人已经放弃了：不要再做
-            continue
+        level, _, job = _jobs.get()
+        _state["level"] = level
+        _do(job)
+
+
+def _do(job):
+    if not job["lock"].acquire(blocking=False):            # 等太久，调用的人已经放弃了：不要再做
+        return
+    try:
+        job["result"] = job["f"](_ns(), *job["a"], **job["k"])
+    except SafetyViolation as e:
+        job["error"] = e
+    except Exception as e:
+        if isinstance(e, Blocked) or _denied(e):            # 点了「拒绝」：别再接着读，免得一直弹
+            _hold()
+            _user["on"] = False
+            e = Blocked(BLOCKED_MSG)
+        job["error"] = e if isinstance(e, (RuntimeError, ValueError)) else OutlookError("Outlook 出错：" + _why(e))
+    job["done"].set()
+
+
+def _ns():
+    return _Safe(_app(), "app").GetNamespace("MAPI")
+
+
+def _let():
+    """后台每读一封就看一下：有更要紧的（你点的操作、正在同步的新邮件）在等，先做它。
+    Outlook 一次只能做一件事，一直不停地问，它自己的窗口也会卡，所以顺便歇一下。"""
+    me = _state.get("level", 0)
+    while me:
         try:
-            job["result"] = job["f"](_Safe(_app()).GetNamespace("MAPI"), *job["a"], **job["k"])
-        except SafetyViolation as e:
-            job["error"] = e
-        except Exception as e:
-            if isinstance(e, Blocked) or _denied(e):        # 点了「拒绝」：别再接着读，免得一直弹
-                _hold()
-                _user["on"] = False
-                e = Blocked(BLOCKED_MSG)
-            job["error"] = e if isinstance(e, (RuntimeError, ValueError)) else OutlookError("Outlook 出错：" + _why(e))
-        job["done"].set()
+            x = _jobs.get_nowait()
+        except queue.Empty:
+            break
+        if x[0] >= me:
+            _jobs.put(x)
+            break
+        _do(x[2])
+        _state["level"] = me
+    time.sleep(0.04 if me == 2 else 0.002)
+
+
+_mine = threading.local()
+
+
+@contextlib.contextmanager
+def low():
+    """不着急的后台任务（补收半年的历史邮件这些）包在里面：排在最后，让着同步和你点的操作。"""
+    _mine.low = True
+    try:
+        yield
+    finally:
+        _mine.low = False
 
 
 def _why(e):
@@ -261,7 +342,7 @@ def _com(wait=300, bulk=False):
         @functools.wraps(f)
         def run(*a, **k):
             if threading.current_thread() is _state["thread"]:
-                return f(_Safe(_app()).GetNamespace("MAPI"), *a, **k)
+                return f(_ns(), *a, **k)
             if bulk and held() and not _user["on"]:
                 raise Blocked(BLOCKED_MSG)
             with _start:
@@ -269,7 +350,9 @@ def _com(wait=300, bulk=False):
                     _state["thread"] = threading.Thread(target=_loop, daemon=True, name="outlook")
                     _state["thread"].start()
             job = {"f": f, "a": a, "k": k, "done": threading.Event(), "lock": threading.Lock()}
-            _jobs.put(job)
+            with _start:
+                _state["n"] += 1
+                _jobs.put((2 if bulk and getattr(_mine, "low", False) else int(bulk), _state["n"], job))
             late = _await(job, wait)
             if late:
                 began = not job["lock"].acquire(blocking=False)
@@ -306,6 +389,8 @@ class _DB:
         if p not in _ready:
             self.c.executescript("""
             CREATE TABLE IF NOT EXISTS items(id INTEGER PRIMARY KEY AUTOINCREMENT, entry TEXT UNIQUE, store TEXT, mid TEXT, lost TEXT);
+            CREATE TABLE IF NOT EXISTS bad(id INTEGER PRIMARY KEY, n INTEGER);
+            CREATE TABLE IF NOT EXISTS heads(id INTEGER PRIMARY KEY, time TEXT, j TEXT);
             """)
             if not self.c.execute("SELECT 1 FROM sqlite_sequence WHERE name='items'").fetchone():
                 # 每个账号的编号错开，附件文件夹不会和别的账号混在一起
@@ -358,23 +443,48 @@ def _time(v):
     return dt.datetime(v.year, v.month, v.day, v.hour, v.minute, v.second)
 
 
-def _find(ns, mid):
-    """邮件被移到别的文件夹后编号会变：按邮件自带的 Message-ID 找回来。"""
-    flt = "@SQL=\"" + MSGID + "\" = '" + mid.replace("'", "''") + "'"
+def _find(ns, mids):
+    """邮件被移到别的文件夹后编号会变：按邮件自带的 Message-ID 找回来。{Message-ID: 邮件}。
+    一次找一批：翻一遍文件夹就够，不用每封都从头翻。"""
+    want, got = list(dict.fromkeys(mids)), {}
     st = _store(ns)
     todo, seen = [_try(lambda k=k: st.GetDefaultFolder(k)) for k in (F_INBOX, F_DELETED, F_JUNK)] + [_try(lambda: st.GetRootFolder())], set()
-    while todo and len(seen) < 150:
+    while todo and len(seen) < 150 and len(got) < len(want):
+        _let()
         f = todo.pop(0)
         if f is None or f.EntryID in seen:
             continue
         seen.add(f.EntryID)
         if _try(lambda: f.DefaultItemType, 0) == 0:
-            hit = _try(lambda: f.Items.Restrict(flt).GetFirst())
-            if hit is not None:
-                return hit
+            left = [m for m in want if m not in got]
+            for k in range(0, len(left), 20):
+                flt = "@SQL=" + " OR ".join("\"" + MSGID + "\" = '" + m.replace("'", "''") + "'" for m in left[k:k + 20])
+                hits = _try(lambda: f.Items.Restrict(flt))
+                it = _try(lambda: hits.GetFirst()) if hits is not None else None
+                while it is not None:
+                    got.setdefault(left[0] if len(left) == 1 else _prop(it, MSGID), it)
+                    it = _try(lambda: hits.GetNext())
         subs = _try(lambda: f.Folders)
         todo += [subs.Item(i) for i in range(1, subs.Count + 1)] if subs is not None else []
-    return None
+    return got
+
+
+def _refind(ns, rows):
+    """编号失效的几封按 Message-ID 一起找回来，换成新编号。今天找过没找到的，不再反复翻所有文件夹。{编号: 邮件}"""
+    today, out = dt.date.today().isoformat(), {}
+    rows = [r for r in rows if r["mid"] and r["lost"] != today]
+    got = _find(ns, [r["mid"] for r in rows]) if rows else {}
+    with _DB() as d:
+        for r in rows:
+            it = got.get(r["mid"])
+            if it is None:
+                d.execute("UPDATE items SET lost=? WHERE id=?", (today, r["id"]))
+            else:
+                e = it.EntryID
+                d.execute("DELETE FROM items WHERE entry=? AND id<>?", (e, r["id"]))
+                d.execute("UPDATE items SET entry=?, lost=NULL WHERE id=?", (e, r["id"]))
+                out[str(r["id"])] = it
+    return out
 
 
 def _item(ns, i, find=True):
@@ -383,15 +493,8 @@ def _item(ns, i, find=True):
     if not r:
         raise OutlookError("找不到这封邮件，它可能属于之前用的邮箱")
     it = _try(lambda: ns.GetItemFromID(r["entry"], r["store"]))
-    today = dt.date.today().isoformat()
-    if it is None and find and r["mid"] and r["lost"] != today:
-        it = _find(ns, r["mid"])
-        with _DB() as d:
-            if it is None:                                 # 今天找过、没有：不反复翻所有文件夹
-                d.execute("UPDATE items SET lost=? WHERE id=?", (today, r["id"]))
-            else:
-                d.execute("DELETE FROM items WHERE entry=? AND id<>?", (it.EntryID, r["id"]))
-                d.execute("UPDATE items SET entry=?, lost=NULL WHERE id=?", (it.EntryID, r["id"]))
+    if it is None and find:
+        it = _refind(ns, [r]).get(str(r["id"]))
     if it is None:
         raise OutlookError("这封邮件在 Outlook 里找不到了，可能已经删除，或者移到了别的邮箱")
     return it
@@ -419,10 +522,10 @@ def _addr(r):
     return _ex[a]
 
 
-def _people(it):
+def _people(it, names=True):
     """[(种类, 姓名, 邮箱)]，种类 1 收件人、2 抄送、3 密送。"""
     rs = it.Recipients
-    return [(r.Type, _ctl(_try(lambda: r.Name, "")), _addr(r)) for r in (rs.Item(i) for i in range(1, rs.Count + 1))]
+    return [(r.Type, _ctl(_try(lambda: r.Name, "")) if names else "", _addr(r)) for r in (rs.Item(i) for i in range(1, rs.Count + 1))]
 
 
 def _sender(it):
@@ -442,13 +545,14 @@ def _atts(it, html=None):
     at = it.Attachments
     if not at.Count:
         return []
-    html = (_try(lambda: it.HTMLBody, "") if html is None else html) or ""
     out = []
     for i in range(1, at.Count + 1):
         a = at.Item(i)
         cid = _prop(a, CID)
+        if cid and html is None:                               # 有图片编号才需要看正文，正文可能很大
+            html = _try(lambda: it.HTMLBody, "") or ""
         out.append((a, _ctl(_try(lambda: a.FileName, "") or _try(lambda: a.DisplayName, "") or "附件"),
-                    cid if cid and (("cid:" + cid) in html or _prop(a, HIDDEN, False)) else ""))
+                    cid if cid and (("cid:" + cid) in (html or "") or _prop(a, HIDDEN, False)) else ""))
     return out
 
 
@@ -456,54 +560,264 @@ def _flag(it):
     return {1: "completed", 2: "not completed"}.get(_try(lambda: it.FlagStatus, 0), "not flagged")
 
 
-def _msg(it, i, t, max_body, with_body):
-    ps, verb = _people(it), _prop(it, VERB, 0)
-    mid = _prop(it, MSGID)
-    if mid:
-        with _DB() as d:
-            d.execute("UPDATE items SET mid=? WHERE id=?", (mid, int(i)))
-    return {"id": i, "time": t, "subject": _ctl(_try(lambda: it.Subject, "")), "sender_name": _ctl(_try(lambda: it.SenderName, "")),
-            "sender": _sender(it), "to": [a for k, _, a in ps if k == 1 and a], "cc": [a for k, _, a in ps if k == 2 and a],
-            "attachments": [n for _, n, cid in _atts(it) if not cid], "is_read": not _try(lambda: it.UnRead, False),
+def _head_people(h):
+    """从邮件头里一次取出收件人和抄送：几十个收件人一个个问 Outlook 很慢，公司内部地址还要联网查。取不到就是 None。"""
+    k = re.search(r"(?m)^[A-Za-z][\w-]*:", h or "")           # 有的开头多一行说明
+    if not k:
+        return None
+    try:
+        m = email.message_from_string(h[k.start():])
+        to, cc = ([a.lower() for _, a in email.utils.getaddresses([str(v) for v in m.get_all(n, [])]) if "@" in a] for n in ("To", "Cc"))
+    except (ValueError, TypeError, IndexError):
+        return None
+    return (to, cc) if to or cc else None
+
+
+def _msg(it, i, t, max_body, with_body, meta=None):
+    """meta：列表里已经取到的内容，有的就不再打开邮件问一遍。"""
+    m, pa = meta or {}, it.PropertyAccessor
+    body = _clean(it.Body)[:max_body] if with_body else ""       # 打不开的邮件在这里就会报错
+    have = lambda k: m.get(k) is not None
+    ps = _head_people(_try(lambda: pa.GetProperty(HEADERS), "")) if with_body else None
+    if ps is None:
+        ps = [[], []]
+        for k, _, a in _people(it, False):
+            if k in (1, 2) and a:
+                ps[k - 1].append(a)
+    me = _account()
+    if me and me not in ps[0] + ps[1]:                           # 发到我的别名时，邮件头里不是我的主地址
+        for k, lst in (("to_me", ps[0]), ("cc_me", ps[1])):
+            if m.get(k):
+                lst.append(me)
+                break
+    verb = (m["verb"] if have("verb") else _prop(it, VERB, 0)) or 0
+    subj = str(m.get("subject") or "")
+    addr = str(m.get("smtp") or m.get("addr") or "").lower()
+    return {"id": i, "time": t, "subject": _ctl(subj if subj and len(subj) < 250 else _try(lambda: it.Subject, "")),      # 列表里的文字最多 255 个字
+            "sender_name": _ctl(str(m.get("name") or "") or _try(lambda: it.SenderName, "")),
+            "sender": addr if "@" in addr and not addr.startswith("/") else _sender(it), "to": ps[0], "cc": ps[1],
+            "attachments": [] if m.get("att") is False else [n for _, n, cid in _atts(it) if not cid],
+            "is_read": not (m["unread"] if have("unread") else _try(lambda: it.UnRead, False)),
             "replied": verb in (102, 103), "forwarded": verb == 104,
-            "conversation": str(_try(lambda: it.ConversationID, "") or _try(lambda: it.ConversationTopic, "")),
-            "body": _text(it)[:max_body] if with_body else ""}
+            "conversation": str(_try(lambda: it.ConversationID, "") or _try(lambda: it.ConversationTopic, "")), "body": body,
+            "_mid": m.get("mid") if m.get("mid") and len(m["mid"]) < 250 else _try(lambda: pa.GetProperty(MSGID), "")}
+
+
+def _clean(s):
+    return _ctl((s or "").replace("\r\n", "\n").replace("\r", "\n"))
 
 
 def _text(it):
-    return _ctl((_try(lambda: it.Body, "") or "").replace("\r\n", "\n").replace("\r", "\n"))
+    return _clean(_try(lambda: it.Body, ""))
+
+
+# 列表里能一次取到的内容。有的邮箱不支持其中几列，取不到的读邮件时再问
+_COLS = {"subject": "Subject", "name": "SenderName", "addr": "SenderEmailAddress", "smtp": SENDER_SMTP, "unread": "UnRead", "to_me": TO_ME, "cc_me": CC_ME,
+         "verb": VERB, "mid": MSGID, "att": HAS_ATT, "talk": "ConversationTopic"}
+_meta = {}
 
 
 @_com(bulk=True)
-def _heads(ns, folder, days, limit=0):
-    """从新到旧：[(编号, 时间, Outlook 编号)]。一次成批取，几千封也很快。"""
+def _heads(ns, folder, days, limit=0, full=False):
+    """从新到旧：[(编号, 时间, Outlook 编号)]。一次成批取，几千封也很快。full：顺便把标题、发件人这些记在 _meta 里。"""
     st = _store(ns)
     f = st.GetDefaultFolder(F_INBOX if folder == "inbox" else F_SENT)
     since = dt.datetime.now() - dt.timedelta(days=days)
     tb = f.GetTable(f"[ReceivedTime] >= '{since:%Y-%m-%d %H:%M}'")
     tb.Columns.Add("ReceivedTime")
+    for n in _COLS.values() if full else ():
+        if n != "Subject":                                     # 这一列本来就有
+            _try(lambda: tb.Columns.Add(n))
     tb.Sort("ReceivedTime", True)
     out, names = [], [tb.Columns.Item(i).Name for i in range(1, tb.Columns.Count + 1)]
     e, t, c = (names.index(x) for x in ("EntryID", "ReceivedTime", "MessageClass"))
+    at = {k: names.index(n) for k, n in _COLS.items() if n in names} if full else {}
     while not tb.EndOfTable and not (limit and len(out) >= limit):
         for r in tb.GetArray(200) or ():
             if r[t] is not None and str(r[c] or "").startswith(("IPM.Note", "IPM.Schedule.Meeting")):
-                out.append((r[e], _time(r[t]).isoformat(timespec="seconds")))
-    return [(i, t, e) for i, (e, t) in zip(_ids([e for e, _ in out], st.StoreID), out)]
+                out.append((r[e], _time(r[t]).isoformat(timespec="seconds"), dict({k: r[p] for k, p in at.items()}, cls="mail" if str(r[c]).startswith("IPM.Note") else "meeting")))
+    ids = _ids([x[0] for x in out], st.StoreID)
+    if full:
+        _meta.clear()
+        _meta.update((i, x[2]) for i, x in zip(ids, out))
+    return [(i, t, e) for i, (e, t, _) in zip(ids, out)]
 
 
 @_com(bulk=True)
-def _load(ns, part, max_body, with_body):
-    out, err = [], None
-    for i, t, _ in part:
+def _load(ns, part, max_body, with_body, folder="inbox"):
+    """有的邮件 Outlook 就是不让程序打开（比如带数字签名又要求回执的）：不能让整次同步失败，也不能漏掉。
+    用邮件列表里看得到的标题、发件人先收进来，标上 unreadable（原因）；上层每次同步会再试，能读了就补全。"""
+    out, bad, sid = [], [], _store(ns).StoreID
+    for i, t, e_ in part:
+        _let()
         try:
-            out.append(_msg(_item(ns, i, False), i, t, max_body, with_body))
-        except Exception as e:             # 单独一封读不了就跳过；整批都读不了才报错
+            it = ns.GetItemFromID(e_, sid)
+            if it is None:
+                raise OutlookError("这封邮件在 Outlook 里找不到了")
+            m = _meta.get(i) or {}
+            if m.get("cls") and isinstance(it, _Safe):
+                it = _Safe(it._o, m["cls"])                     # 同一类邮件的属性编号一样，不用每封重新问
+            out.append(_msg(it, i, t, max_body, with_body, m))
+        except Exception as e:
             _stop(e)
-            err = e
-    if err and not out:
-        raise OutlookError("读取邮件失败：" + _why(err))
+            bad.append((i, t, e_, e))
+    with _DB() as d:
+        d.executemany("UPDATE items SET mid=? WHERE id=?", [(m.pop("_mid"), int(m["id"])) for m in out if m.get("_mid") or m.pop("_mid", None)])
+    if not bad:
+        return out
+    try:
+        box = _store(ns).GetDefaultFolder(F_INBOX if folder == "inbox" else F_SENT)
+        box.EntryID
+    except Exception as e:                 # 是 Outlook 断开了，不是邮件的问题
+        _stop(e)
+        raise OutlookError("读取邮件失败：" + _why(e)) from e
+    from .engine import log
+    first = 0
+    with _DB() as d:
+        for i, t, e_, e in bad:
+            r = d.execute("SELECT n FROM bad WHERE id=?", (int(i),)).fetchone()
+            d.execute("INSERT OR REPLACE INTO bad(id, n) VALUES(?, ?)", (int(i), (r[0] if r else 0) + 1))
+            if not r:
+                first += 1
+                log(f"有一封邮件 Outlook 不让程序打开，改为直接读原文（编号 {i}）：{_why(e)}")
+    if not out and first == len(bad) >= 5:              # 一批好几封、头一次就全读不了：更像 Outlook 出了问题，这次先报错，下次再收
+        raise OutlookError("读取邮件失败：" + _why(bad[0][3]))
+    for i, t, e_, e in bad:
+        m = _brief(box, i, t, e_) or {"id": i, "time": t, "subject": "（标题读不到）", "sender_name": "", "sender": "", "to": [], "cc": [], "attachments": [],
+                                      "is_read": False, "replied": False, "forwarded": False, "conversation": ""}
+        raw = _raw(e_, sid)
+        if raw:                                             # 绕开「打开」，直接读到了原文
+            who = lambda k: [a.lower() for n, _, a in raw["people"] if n == k and a]
+            out.append(dict(m, subject=raw["subject"] or m["subject"], sender_name=raw["sender_name"] or m["sender_name"], sender=raw["sender"] or m["sender"],
+                            to=who(1) or m["to"], cc=who(2) or m["cc"], attachments=[a["name"] for a in raw["atts"] if not a["cid"]],
+                            body=raw["body"][:max_body] if with_body else ""))
+            continue
+        out.append(dict(m, unreadable=_why(e), body=unread_text(_why(e)) if with_body else ""))
     return out
+
+
+def unread_text(why):
+    return f"（Outlook 不让程序打开这封邮件，正文和附件读不到。请在 Outlook 里打开查看；以后能读到了，这里会自动补上。原因：{why.rstrip('。. ')}）"
+
+
+_raws, _RAW_OFF = {}, {"at": 0, "why": ""}
+
+
+def _same_bits():
+    """Outlook 和我们是不是同样的位数（64 / 32 位）。不一样就载入不了它的组件，系统还会弹窗，所以先看清楚。"""
+    try:
+        import winreg
+    except ImportError:
+        return False
+    for path, name in ((r"SOFTWARE\Microsoft\Office\ClickToRun\Configuration", "Platform"), (r"SOFTWARE\Microsoft\Office\16.0\Outlook", "Bitness"),
+                       (r"SOFTWARE\Microsoft\Office\15.0\Outlook", "Bitness")):
+        for view in (winreg.KEY_WOW64_64KEY, winreg.KEY_WOW64_32KEY):
+            try:
+                with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, path, 0, winreg.KEY_READ | view) as k:
+                    return str(winreg.QueryValueEx(k, name)[0]).lower() == ("x64" if sys.maxsize > 2 ** 32 else "x86")
+            except OSError:
+                continue
+    return False
+
+
+def _raw(entry, store, dest=""):
+    """Outlook 不让打开的邮件，直接从邮箱数据里读原文（见 mapiread.py）。读不到就是 None。"""
+    if entry in _raws and not dest:
+        return _raws[entry]
+    if time.time() - _RAW_OFF["at"] < 1800 or not _same_bits():
+        return None
+    from .engine import ROOT, log
+    exe = os.path.join(os.path.dirname(sys.executable), "python.exe")
+    try:
+        r = subprocess.run([exe if os.path.exists(exe) else sys.executable, "-X", "utf8", os.path.join(ROOT, "mailbot", "mapiread.py")],
+                           input=json.dumps({"entry": entry, "store": store, "dest": dest}).encode(), capture_output=True, timeout=40, creationflags=osutil.NO_WINDOW)
+        got = json.loads(r.stdout.decode("ascii") or '{"error": "没有结果"}')
+    except subprocess.TimeoutExpired:
+        _RAW_OFF["at"] = time.time()                            # 卡住了：先不用这个办法，免得每封都等
+        got = {"error": "没有回应"}
+    except (OSError, ValueError) as e:
+        got = {"error": str(e)}
+    if "error" in got:
+        log(f"直接读原文没有成功：{got['error']}")
+        return None
+    got["body"] = _clean(got["body"])
+    if not got["body"].strip() and got["html"]:
+        from .imapbox import html_text
+        got["body"] = html_text(got["html"])
+    got["subject"], got["sender_name"] = _ctl(got["subject"]), _ctl(got["sender_name"])
+    for a in got["atts"]:
+        a["name"] = _ctl(a["name"])
+    if not dest:
+        while len(_raws) >= 20:
+            _raws.pop(next(iter(_raws)))
+        _raws[entry] = got
+    return got
+
+
+def _read(ns, i, f, g):
+    """先按正常办法读 f(邮件)；Outlook 不让打开，就直接读原文 g(内容)。"""
+    try:
+        return f(_item(ns, i))
+    except Exception as e:
+        _stop(e)
+        with _DB() as d:
+            r = d.execute("SELECT entry, store FROM items WHERE id=?", (int(i),)).fetchone()
+        raw = _raw(r["entry"], r["store"]) if r else None
+        if raw is None:
+            if isinstance(e, OutlookError):
+                raise
+            raise OutlookError(unread_text(_why(e)).strip("（）")) from e
+        return g(raw)
+
+
+def _raw_files(ns, i, dest, used, pick):
+    """直接读原文时存附件：pick(附件) 为真的才留下。返回 [(附件, 路径)]。"""
+    from .newmail import _safe
+    with _DB() as d:
+        r = d.execute("SELECT entry, store FROM items WHERE id=?", (int(i),)).fetchone()
+    out = []
+    with tempfile.TemporaryDirectory() as tmp:
+        got = _raw(r["entry"], r["store"], tmp)
+        for a in (got or {}).get("atts") or []:
+            if pick(a):
+                p = _name(_safe(a["name"]), dest, used)
+                if not os.path.exists(p):
+                    shutil.copyfile(a["file"], p)
+                out.append((a, p))
+    return out
+
+
+def _brief(box, i, t, entry):
+    """不打开邮件，只从邮件列表里取标题、发件人这些。找不到就是 None。"""
+    try:
+        at = dt.datetime.fromisoformat(t)
+        tb = box.GetTable(f"[ReceivedTime] >= '{at - dt.timedelta(minutes=1):%Y-%m-%d %H:%M}'")
+        want = {"subject": "Subject", "name": "SenderName", "addr": "SenderEmailAddress", "smtp": SENDER_SMTP, "unread": "UnRead",
+                "to_me": TO_ME, "cc_me": CC_ME, "verb": VERB, "talk": "ConversationTopic"}
+        have = [tb.Columns.Item(k).Name for k in range(1, tb.Columns.Count + 1)]
+        pos = {}
+        for k, name in want.items():
+            if name not in have:
+                if _try(lambda: tb.Columns.Add(name)) is None:      # 有的列取不到就算了
+                    continue
+                have.append(name)
+            pos[k] = have.index(name)
+        tb.Columns.Add("ReceivedTime")
+        tb.Sort("ReceivedTime", False)
+        e = have.index("EntryID")
+        row = None
+        while row is None and not tb.EndOfTable:
+            row = next((r for r in tb.GetArray(200) or () if r[e] == entry), None)
+    except Exception as x:
+        _stop(x)
+        return None
+    if row is None:
+        return None
+    v = lambda k: row[pos[k]] if k in pos else None
+    addr, me, verb = str(v("smtp") or v("addr") or "").lower(), _account(), v("verb") or 0
+    return {"id": i, "time": t, "subject": _ctl(str(v("subject") or "")), "sender_name": _ctl(str(v("name") or "")),
+            "sender": addr, "to": [me] if v("to_me") else [], "cc": [me] if v("cc_me") else [], "attachments": [],
+            "is_read": not v("unread"), "replied": verb in (102, 103), "forwarded": verb == 104, "conversation": str(v("talk") or ""), "body": ""}
 
 
 def inbox_expr(account):
@@ -520,12 +834,51 @@ def iter_new(folder, known, days, max_body=3000, with_body=True, batch=50):
 
 
 def iter_folder(folder, days, max_body=3000, with_body=True, batch=50, known=()):
-    rows = [x for x in _heads(folder, days) if x[0] not in known]
-    step = min(batch, 25)                  # 批次小一点，界面上的操作不用等太久
-    for k in range(0, len(rows), step):
-        got = _load(rows[k:k + step], max_body, with_body)
+    rows = [x for x in _heads(folder, days, 0, True) if x[0] not in known]
+    if not with_body and folder == "inbox":      # 只要标题、发件人这些：列表里都有，一封都不用打开
+        meta = dict(_meta)
+        for k in range(0, len(rows), batch):
+            yield [_light(i, t, meta.get(i) or {}) for i, t, _ in rows[k:k + batch]]
+        return
+    if not with_body:                            # 已发送的收件人要打开邮件才知道，读过的存下来，下次启动不用重读
+        with _DB() as d:
+            old = {str(r["id"]): json.loads(r["j"]) for r in d.execute("SELECT id, j FROM heads")}
+            d.execute("DELETE FROM heads WHERE time < ?", ((dt.datetime.now() - dt.timedelta(days=200)).isoformat(),))
+        got = [old[x[0]] for x in rows if x[0] in old]
         if got:
             yield got
+        rows = [x for x in rows if x[0] not in old]
+    step = min(batch, 25)                  # 批次小一点，界面上的操作不用等太久
+    for k in range(0, len(rows), step):
+        got = _load(rows[k:k + step], max_body, with_body, folder)
+        if not with_body:
+            with _DB() as d:
+                d.executemany("INSERT OR REPLACE INTO heads(id, time, j) VALUES(?, ?, ?)",
+                              [(int(m["id"]), m["time"], json.dumps(m, ensure_ascii=False)) for m in got if not m.get("unreadable")])
+        if got:
+            yield got
+
+
+def _light(i, t, m):
+    """只用列表里的内容拼一封，partial 表示附件和收件人还没读，要用时再 fill。"""
+    me, verb = _account(), m.get("verb") or 0
+    return {"id": i, "time": t, "subject": _ctl(str(m.get("subject") or "")), "sender_name": _ctl(str(m.get("name") or "")),
+            "sender": str(m.get("smtp") or m.get("addr") or "").lower(), "to": [me] if m.get("to_me") else [], "cc": [me] if m.get("cc_me") else [], "attachments": [],
+            "is_read": not m.get("unread"), "replied": verb in (102, 103), "forwarded": verb == 104, "conversation": str(m.get("talk") or ""), "body": "", "partial": True}
+
+
+def fill(msgs):
+    """把只有标题的几封补全。"""
+    ids = [m["id"] for m in msgs if m.get("partial")]
+    if not ids:
+        return msgs
+    with _DB() as d:
+        e = {i: d.execute("SELECT entry FROM items WHERE id=?", (int(i),)).fetchone()[0] for i in ids}
+    full = {}
+    rows = [(m["id"], m["time"], e[m["id"]]) for m in msgs if m["id"] in e]
+    for k in range(0, len(rows), 25):
+        full.update((x["id"], x) for x in _load(rows[k:k + 25], 3000, True))
+    return [full.get(m["id"], m) for m in msgs]
 
 
 def fetch_sent(sent_folder_id, days):
@@ -534,29 +887,29 @@ def fetch_sent(sent_folder_id, days):
 
 @_com(60)
 def read_body(ns, msg_id, max_len=6000):
-    return _text(_item(ns, msg_id))[:max_len]
+    return _read(ns, msg_id, lambda it: _clean(it.Body), lambda r: r["body"])[:max_len]
 
 
 @_com(60)
 def read_html(ns, msg_id):
-    it = _item(ns, msg_id)
-    return _try(lambda: it.HTMLBody, "") or "<div>" + _html.escape(_text(it)).replace("\n", "<br>") + "</div>"
+    plain = lambda t: "<div>" + _html.escape(t).replace("\n", "<br>") + "</div>"
+    return _read(ns, msg_id, lambda it: it.HTMLBody or plain(_text(it)), lambda r: r["html"] or plain(r["body"]))
 
 
 @_com(60)
 def get_recipients(ns, msg_id):
-    ps = _people(_item(ns, msg_id))
-    return [a for k, _, a in ps if k == 1], [a for k, _, a in ps if k == 2]
+    ps = _read(ns, msg_id, _people, lambda r: r["people"])
+    return [a.lower() for k, _, a in ps if k == 1 and a], [a.lower() for k, _, a in ps if k == 2 and a]
 
 
 @_com(60)
 def header_people(ns, msg_id):
-    ps = _people(_item(ns, msg_id))
-    return [(n, a) for k, n, a in ps if k == 1], [(n, a) for k, n, a in ps if k == 2]
+    ps = _read(ns, msg_id, _people, lambda r: r["people"])
+    return [(n, a.lower()) for k, n, a in ps if k == 1], [(n, a.lower()) for k, n, a in ps if k == 2]
 
 
-def _save(a, name, dest, used):
-    """附件名来自外部，去掉路径后再保存；同一封里重名的加序号。"""
+def _name(name, dest, used):
+    """附件名来自外部，去掉路径后再用；同一封里重名的加序号。"""
     from .newmail import _safe
     name = _safe(name).lstrip(".") or "附件"
     stem, ext = os.path.splitext(name)
@@ -565,7 +918,11 @@ def _save(a, name, dest, used):
         n += 1
         name = f"{stem}({n}){ext}"
     used.add(name.lower())
-    path = os.path.abspath(os.path.join(dest, name))
+    return os.path.abspath(os.path.join(dest, name))
+
+
+def _save(a, name, dest, used):
+    path = _name(name, dest, used)
     if not os.path.exists(path):
         a.SaveAsFile(path)
     return path
@@ -575,7 +932,10 @@ def _save(a, name, dest, used):
 def save_attachments(ns, msg_id, dest_dir):
     os.makedirs(dest_dir, exist_ok=True)
     used, out = set(), []
-    for a, name, cid in _atts(_item(ns, msg_id)):
+    files = _read(ns, msg_id, _atts, lambda r: None)
+    if files is None:
+        return [p for _, p in _raw_files(ns, msg_id, dest_dir, used, lambda a: not a["cid"])]
+    for a, name, cid in files:
         if not cid:
             p = _try(lambda: _save(a, name, dest_dir, used))       # 云附件等存不下来的跳过
             if p and os.path.exists(p):
@@ -588,7 +948,10 @@ def inline_images(ns, msg_id, cids, dest):
     """正文里的图片存成文件：{cid: 路径}。"""
     os.makedirs(dest, exist_ok=True)
     used, out = set(), {}
-    for a, name, cid in _atts(_item(ns, msg_id)):
+    files = _read(ns, msg_id, _atts, lambda r: None)
+    if files is None:
+        return {a["cid"]: p for a, p in _raw_files(ns, msg_id, dest, used, lambda a: a["cid"] in cids)}
+    for a, name, cid in files:
         if cid in cids and cid not in out:
             p = _try(lambda: _save(a, name, dest, used))
             if p:
@@ -596,13 +959,59 @@ def inline_images(ns, msg_id, cids, dest):
     return out
 
 
+_seen = {"at": 0, "key": None, "box": None}
+FLAG = P + "10900003"
+
+
+def _inbox_states(st):
+    """收件箱最近几千封的 {Outlook 编号: (旗标, 回复标记)}。同一次同步会分几批来问，一分钟内用同一份。"""
+    f = st.GetDefaultFolder(F_INBOX)
+    key = _account()
+    if _seen["key"] == key and time.time() - _seen["at"] < 60:
+        return _seen["box"]
+    box = {"name": _try(lambda: f.Name, ""), "rows": {}}
+    try:
+        tb = f.GetTable()
+        for n in (FLAG, VERB, "ReceivedTime"):
+            tb.Columns.Add(n)
+        tb.Sort("ReceivedTime", True)
+        names = [tb.Columns.Item(i).Name for i in range(1, tb.Columns.Count + 1)]
+        e, a, b = (names.index(x) for x in ("EntryID", FLAG, VERB))
+        while not tb.EndOfTable and len(box["rows"]) < 6000:
+            for r in tb.GetArray(500) or ():
+                box["rows"][r[e]] = (r[a] or 0, r[b] or 0)
+            _let()
+    except Exception as x:                 # 有的邮箱取不到这两列：退回一封封看
+        _stop(x)
+        box["rows"] = {}
+    _seen.update(at=time.time(), key=key, box=box)
+    return box
+
+
 @_com(bulk=True)
 def message_states(ns, msg_ids):
-    res, st = {}, _store(ns) if msg_ids else None
-    gone = [p for p in (_try(lambda k=k: st.GetDefaultFolder(k).FolderPath, "") for k in (F_DELETED, F_JUNK)) if p] if st else []
+    if not msg_ids:
+        return {}
+    res, st = {}, _store(ns)
+    ids = [str(i) for i in msg_ids if str(i).isdigit()]
+    with _DB() as d:
+        rows = {str(r["id"]): r for k in range(0, len(ids), 500) for r in
+                d.execute(f"SELECT * FROM items WHERE id IN ({','.join('?' * len(ids[k:k + 500]))})", ids[k:k + 500])}
+    # 还在收件箱里的，一次把旗标和回复标记整列取回来，不用一封封打开；剩下的（移走、删掉的）才单独看
+    box = _inbox_states(st)
+    for i, r in rows.items():
+        if r["entry"] in box["rows"]:
+            flag, verb = box["rows"][r["entry"]]
+            res[i] = {"replied": verb in (102, 103), "forwarded": verb == 104, "flag": {1: "completed", 2: "not completed"}.get(flag, "not flagged"),
+                      "folder": box["name"], "deleted": False}
+    lost = [r for i, r in rows.items() if i not in res and _try(lambda: ns.GetItemFromID(r["entry"], r["store"])) is None]
+    _refind(ns, lost)
+    msg_ids = [i for i in ids if i not in res]
+    gone = [p for p in (_try(lambda k=k: st.GetDefaultFolder(k).FolderPath, "") for k in (F_DELETED, F_JUNK)) if p]
     for i in msg_ids:
+        _let()
         try:
-            it = _item(ns, i)
+            it = _item(ns, i, False)                           # 上面已经一起找过了
             f, verb = it.Parent, _prop(it, VERB, 0)
             path = _try(lambda: f.FolderPath, "")
             res[str(i)] = {"replied": verb in (102, 103), "forwarded": verb == 104, "flag": _flag(it), "folder": _try(lambda: f.Name, ""),
@@ -619,6 +1028,7 @@ def message_flags(msg_ids):
 
 @_com(60)
 def set_flag(ns, msg_id, state):
+    _seen["at"] = 0
     if state not in ("not flagged", "not completed", "completed"):
         raise ValueError("旗标状态不对")
     it = _item(ns, msg_id)
@@ -782,7 +1192,15 @@ def _submit(ns, draft_id, only=None):
         raise SafetyViolation(f"安全红线拦截：收件人核对不通过 {info}，已停止发送（草稿留在草稿箱）")
     if not info["to"] and not info["cc"]:
         raise OutlookError("这封草稿没有收件人")
-    it._o.Send()
+    _out(it)
+
+
+def _out(it):
+    """全程序唯一真正发出邮件的地方，只由 _submit 核对完收件人后调用。"""
+    if _is_raw(it._o):
+        it._o.Invoke(it._o.GetIDsOfNames(0, "Send"), 0, 1, False)
+    else:
+        it._o.Send()
 
 
 def send_confirmed_draft(draft_id):
@@ -806,11 +1224,7 @@ def send_to_self(account, subject, html_body):
 # ---------------- 账号、签名、联系人 ----------------
 def outlook_running():
     """Outlook 经典版是否已打开（不会把它启动起来）。"""
-    try:
-        r = subprocess.run(["tasklist", "/FI", "IMAGENAME eq OUTLOOK.EXE", "/NH", "/FO", "CSV"], capture_output=True, timeout=20, creationflags=osutil.NO_WINDOW)
-        return b"outlook.exe" in r.stdout.lower()
-    except (OSError, subprocess.SubprocessError):
-        return False
+    return "outlook.exe" in osutil.processes()
 
 
 def installed():
@@ -919,8 +1333,8 @@ def signatures():
 def list_contacts(ns):
     items, out = _store(ns).GetDefaultFolder(F_CONTACTS).Items, []
     for i in range(1, min(items.Count, 5000) + 1):
-        c = items.Item(i)
-        if _try(lambda: c.Class, 0) != 40:                 # 40 = 联系人（通讯组等跳过）
+        c = _try(lambda: items.Item(i))
+        if c is None or _try(lambda: c.Class, 0) != 40:    # 40 = 联系人（通讯组等跳过）
             continue
         e = _try(lambda: c.Email1Address, "") or ""
         if "@" not in e and e:
@@ -969,9 +1383,9 @@ def fetch_calendar(ns, calendar_id, start, end):
     got = items.Restrict(f"[Start] <= '{end:%Y-%m-%d %H:%M}' AND [End] >= '{start:%Y-%m-%d %H:%M}'")
     out, ev, ids, st = [], got.GetFirst(), {}, _store(ns).StoreID
     while ev is not None and len(out) < 2000:
-        s, e = _time(ev.Start), _time(ev.End)
-        if s <= end and e >= start:
-            k = ev.EntryID
+        span = _try(lambda: (_time(ev.Start), _time(ev.End), ev.EntryID))       # 个别日程读不了，只跳过这一个
+        if span and span[0] <= end and span[1] >= start:
+            s, e, k = span
             if k not in ids:
                 ids[k] = _ids([k], st)[0]
             ps = _try(lambda: _people(ev), []) if _try(lambda: ev.MeetingStatus, 0) else []

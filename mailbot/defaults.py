@@ -8,7 +8,7 @@ SERVER_KEYS = ("directory", "groups", "all_regions", "group_merge", "relay_cc_de
                "setup_done", "allow_send_after_confirm", "allow_auto_send", "learned_rules", "boards", "home", "sent_folder_id", "calendar_id", "account",
                "mail", "switch_from", "update", "scene", "tpl_by_scene", "lang", "signature_name", "signature_text",
                "auto_rules", "auto_ignored", "scene_ai", "autostart")
-SETTINGS_KEYS = ("ai", "my_role", "reply_templates", "low_priority_subjects", "summary_mail")
+SETTINGS_KEYS = ("ai", "my_role", "reply_templates", "low_priority_subjects", "summary_mail", "meeting_sync")
 
 DEFAULT_CONFIG = {
     "autostart": True,            # 登录电脑后自动在后台运行
@@ -26,7 +26,7 @@ DEFAULT_CONFIG = {
     "sync_minutes": 30,           # 看板开着时每隔多少分钟自动同步一次新邮件和处理状态（0 = 关闭）
     "schedule": {"briefing_time": "09:00"},
     "deadline_warn_days": 7,
-    "calendar_sync": True,
+    "calendar_sync": True,        # 有截止时间的新待办自动写进日历；关掉后可以在单条待办上手动加
     "reminder_minutes": 1440,
     "outlook_categories": True,
     "category_todo": "待办",
@@ -70,6 +70,8 @@ DEFAULT_CONFIG = {
 
 def fill_defaults(cfg):
     """把默认配置里有、但 cfg 里没有的项补上（只补缺的，不覆盖你的设置）。"""
+    if "meeting_sync" not in cfg:            # 邮件里的会议通知写不写进日历：以前和待办共用一个开关，第一次拆开时沿用原来的选择
+        cfg["meeting_sync"] = bool(cfg.get("calendar_sync", True) and cfg.get("meeting_to_calendar", True))
     for k, v in DEFAULT_CONFIG.items():
         if k not in cfg:
             cfg[k] = copy.deepcopy(v)

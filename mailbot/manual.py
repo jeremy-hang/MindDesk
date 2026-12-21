@@ -386,6 +386,53 @@ def add(fields, ref=None):
     return td
 
 
+def make_event(td, cfg):
+    """给一条待办建日历事项，返回事项编号。自动同步和手动「加入日历」都走这里。"""
+    from . import mail
+    start = dt.datetime.fromisoformat(td["deadline"]) - dt.timedelta(minutes=30)
+    notes = "自己添加的待办\n" + (td.get("detail") or "") if td.get("manual") else \
+        f"来自邮件：{td.get('subject', '')}\n发件人：{td.get('sender_name', '')}\n{td.get('deadline_text') or ''}\n{td.get('detail') or ''}"
+    return str(mail.create_event(cfg["calendar_id"], "[待办] " + td["title"], start, 30, notes, cfg.get("reminder_minutes", 1440)))
+
+
+_adding = set()
+
+
+def to_calendar(todo_id):
+    """你在单条待办上点了「加入日历」。不看自动同步开没开；加进去以后，改时间、点完成一样会跟着更新。"""
+    cfg = engine.load_config()
+    with engine._lock:
+        td = engine.load_state()["todos"].get(todo_id)
+        if not td:
+            raise ValueError("找不到这条待办")
+        if td.get("event_id"):
+            return dict(td)
+        if td["status"] == "done":
+            raise ValueError("这条待办已经完成了")
+        if not td.get("deadline"):
+            raise ValueError("请先设一个截止时间，再加入日历")
+        if td["deadline"] < engine.now().isoformat():
+            raise ValueError("截止时间已经过了，请先改时间，再加入日历")
+        if not cfg.get("calendar_id"):
+            raise ValueError("还没有连上日历，请到「设置」里重新选一下邮箱")
+        if todo_id in _adding:                     # 连点两下，不建两条
+            raise ValueError("正在加入日历，请稍等")
+        _adding.add(todo_id)
+    try:
+        eid = make_event(td, cfg)
+        with engine._lock:
+            st = engine.load_state()
+            now = st["todos"].get(todo_id)
+            if now:
+                now["event_id"] = eid
+                engine.save_state(st)
+    finally:
+        _adding.discard(todo_id)
+    if now and (now["deadline"], now["title"], now["status"]) != (td["deadline"], td["title"], td["status"]):      # 写日历的几秒里你又改了
+        _calendar_follow(now, cfg, now["deadline"] != td["deadline"])
+    return dict(now or td, event_id=eid)
+
+
 def _calendar(td, cfg):
     """和邮件待办一样：开了日历同步、有截止时间的写进 Outlook 日历。"""
     if not (cfg.get("calendar_sync") and cfg.get("calendar_id") and td.get("deadline")):
@@ -393,10 +440,7 @@ def _calendar(td, cfg):
     if td["deadline"] < engine.now().isoformat():
         return
     try:
-        from . import mail
-        start = dt.datetime.fromisoformat(td["deadline"]) - dt.timedelta(minutes=30)
-        eid = mail.create_event(cfg["calendar_id"], "[待办] " + td["title"], start, 30,
-                                   "自己添加的待办\n" + (td.get("detail") or ""), cfg.get("reminder_minutes", 1440))
+        eid = make_event(td, cfg)
         with engine._lock:
             st = engine.load_state()
             if td["id"] in st["todos"]:

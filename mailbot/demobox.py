@@ -6,6 +6,7 @@ import os
 import re
 import threading
 
+from . import osutil
 from .outlook import SafetyViolation
 
 _lock = threading.RLock()
@@ -37,9 +38,7 @@ class _Box:
         try:
             if kind is None:
                 os.makedirs(os.path.dirname(_path()), exist_ok=True)
-                with open(_path() + ".tmp", "w", encoding="utf-8") as f:
-                    json.dump(self.d, f, ensure_ascii=False)
-                os.replace(_path() + ".tmp", _path())
+                osutil.write_json(_path(), self.d)
         finally:
             _lock.release()
 
