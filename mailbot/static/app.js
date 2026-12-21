@@ -674,15 +674,18 @@ async function settingsView(){
    <div class="row wide"><label>会议通知自动写入日历</label><div>${sw('s_mcal',c.meeting_sync)} <span class="tipline">邮件正文里写明时间的会议、培训。Outlook 里的会议邀请不受影响</span></div></div>
    <div class="row"><label>日历提前几分钟提醒</label><input type="number" id="s_rem" min="0" value="${c.reminder_minutes}"></div>
    <div class="row wide"><label>紧急事项弹系统通知</label><div>${sw('s_ntf',c.notify!==false)} <span class="tipline">今天到期、已逾期或高优先级的新事项</span></div></div></div>
+   <div style="${(c.mail||{}).kind==='imap'?'display:none':''}">
+   <div class="sc-h sec-h"><b>Outlook 分类标签</b><span class="tipline">Outlook 邮件列表里的彩色小方块</span></div>
+   <div class="row"><label>给邮件打分类标签</label><div>${sw('s_cat',c.outlook_categories)} <span class="tipline">在 Outlook 里标上「${esc(c.category_todo)}」「${esc(c.category_forward)}」，完成后自动去掉。默认关闭</span></div></div>
+   <div class="row" id="catOff" ${c.outlook_categories?'hidden':''}><label>以前打上的标签</label><div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap"><button type="button" class="btn sm" onclick="labClear(this)">全部清掉</button><span class="tipline" id="labTip">只去掉 MindDesk 打的这两种，你自己的其他标签不动</span></div></div></div>
   </div></div>
   <div class="panel form"><div class="ph"><h2>场景与分类</h2><span class="n">邮件怎么分、谁的更重要</span></div><div class="pb"><div id="scBox"><div class="spinner sm"></div></div>
    <div class="sc-h"><b>按发件人</b><span class="tipline">多个用顿号隔开，可以不填</span></div>
    <div class="set3 two">
     <label>重要发件人<textarea id="s_vip" rows="1" placeholder="邮箱" title="这些人发来的邮件只要含有要求或日期，就算待办，并排在前面">${esc((c.vip_senders||[]).join('、'))}</textarea></label>
     <label>低优先级发件人<textarea id="s_lowf" rows="1" placeholder="邮箱">${esc((c.low_priority_senders||[]).join('、'))}</textarea></label></div>
-   <div class="row" style="${(c.mail||{}).kind==='imap'?'display:none':''}"><label>给邮件打分类标签</label><div>${sw('s_cat',c.outlook_categories)} <span class="tipline">在 Outlook 里标上「${esc(c.category_todo)}」「${esc(c.category_forward)}」</span></div></div>
-   <div id="scMore"></div></div></div>
-  <div class="panel form"><div class="ph"><h2>草稿与模板</h2><span class="n">哪些草稿提前写好、常用的回复</span></div><div class="pb">
+   <div id="scMore"></div>
+   <div class="sc-h sec-h"><b>草稿与模板</b><span class="tipline">哪些草稿提前写好、常用的回复</span></div>
    <div class="row"><label>着急的邮件提前写好草稿</label><div>${sw('s_prep',c.auto_prepare!==false)} <span class="tipline">需要开着 AI；只放在本机，不进草稿箱，每天最多 20 封</span></div></div>
    <div class="row"><label>要转发的邮件自动写好草稿</label><div>${sw('s_auto',c.auto_create_forward_drafts)} <span class="tipline">只针对最近 ${c.auto_draft_recent_hours||48} 小时内、你还没转发过的邮件</span></div></div>
    <div class="row"><label>转发时统一抄送</label><input type="text" id="s_fcc" value="${esc((c.forward_cc||[]).join('，'))}" placeholder="可以不填；多个邮箱用逗号分隔"></div>
@@ -763,7 +766,7 @@ async function settingsView(){
   $('#addModel').onclick=()=>{const nm=$('#noModel');if(nm)nm.remove();$('#models').insertAdjacentHTML('beforeend',modelHtml({id:'m'+Date.now(),name:'',api_type:'openai',base_url:'',api_key:'',model:'',timeout:60}));modelOpen($('#models').lastElementChild.querySelector('.m-ed'),true)};modelLines();
 }
 /* 设置页顶部的分区导航：十几块内容归成几组，一次只显示一组。新加一块要放进这里（检查会核对） */
-const SETG=[['通用',['基本','收信与提醒','草稿与模板','定时总结']],['场景分类',['场景与分类']],['AI',['大模型','AI 记忆']],['工作台',['工作台']],['数据与应用',['数据与应用']],['安全',['安全']],['运行与更新',['版本更新','运行与存储','使用情况']],['常见问题',['常见问题']]];
+const SETG=[['通用',['基本','收信与提醒','定时总结']],['场景分类',['场景与分类']],['AI',['大模型','AI 记忆']],['工作台',['工作台']],['数据与应用',['数据与应用']],['安全',['安全']],['运行与更新',['版本更新','运行与存储','使用情况']],['常见问题',['常见问题']]];
 let SETI=0;
 function setNav(){const vs=$('#v-settings'),nav=document.createElement('nav');nav.className='setnav';nav.setAttribute('aria-label','设置分区');
   vs.querySelectorAll(':scope>.panel').forEach(p=>{const h=p.querySelector('h2').textContent,i=SETG.findIndex(g=>g[1].some(t=>t===h||trText(t)===h));p.dataset.g=i<0?0:i});
@@ -785,9 +788,20 @@ const fmtSize=n=>n>=1e9?(n/1e9).toFixed(1)+' GB':n>=1e6?Math.round(n/1e6)+' MB':
 async function runSettings(r){r=r||await post('/api/storage',{});const el=$('#runBox');if(!el)return;if(!r.ok){el.innerHTML='<div class="tipline">重启 MindDesk 后可用</div>';return}
   el.innerHTML=`<div class="row"><label>开机自动运行</label><div><label class="sw"><input type="checkbox" ${r.autostart?'checked':''} onchange="autoStart(this)"><i></i></label> <span class="tipline">关掉后，双击「启动MindDesk」才会运行</span></div></div>
    <div class="row"><label>重启和退出</label><div><button class="btn sm" onclick="restartNow()">重启</button> <button class="btn sm" onclick="quitApp()">退出 MindDesk</button> <span class="tipline">关掉网页不会退出，后台还在收邮件</span></div></div>
+   <div class="row"><label>遇到问题</label><div><button class="btn sm" onclick="diagOpen(this)">导出诊断信息</button> <span class="tipline">Outlook 卡、读不到邮件时，导出来发给作者。不含邮件内容</span></div></div>
    <div class="row"><label>数据位置</label><div style="min-width:0"><span data-raw style="word-break:break-all">${esc(r.path)}</span> <button class="btn sm ghost" onclick="post('/api/storage',{op:'open'})">打开文件夹</button> <button class="btn sm" onclick="placeChange(this)">更改位置</button></div></div>
    <div class="row"><label>占用空间</label><div><b>${fmtSize(r.total)}</b> <button class="btn sm" onclick="cleanCache(this)">清理缓存</button><div class="tipline">${r.parts.map(([n,s])=>`<span>${esc(n)}</span> <span>${fmtSize(s)}</span>`).join(' · ')}</div></div></div>
    <div class="hint">清理缓存只清掉能重新生成的文件和更新留下的旧程序，待办、资料库和附件原件不动。要卸载，请双击文件夹里的「卸载MindDesk」。</div>`}
+/* 诊断信息：整份给你看过，再由你自己复制或保存，不会自动发出去 */
+async function diagOpen(b){b.disabled=true;const h=b.textContent;b.textContent=D&&D.win?'正在检查，大约半分钟…':'正在整理…';const r=await post('/api/diag',{});b.disabled=false;b.textContent=h;if(!r.ok)return toast(r.error||'没有成功，请再试一次',6000);
+  const m=document.createElement('div');m.className='mask on';m.style.zIndex='var(--z-dialog)';
+  m.innerHTML=`<div class="modal" style="width:min(760px,100%)" role="dialog" aria-label="诊断信息"><div class="dlg-b"><h3>诊断信息</h3><div class="dlg-m">邮箱、人名、邮件标题和文件名都已遮住；会写明装了哪些安全软件、哪些程序最占资源。发出去之前可以看一遍，不想给的直接删掉。</div>
+    <textarea class="diagt" data-raw spellcheck="false" aria-label="诊断信息内容"></textarea>
+    <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:12px"><button class="btn" data-x>关闭</button><button class="btn" data-c>复制</button><button class="btn pri" data-s>保存成文件</button></div></div></div>`;
+  document.body.appendChild(m);const t=m.querySelector('textarea');t.value=r.text;
+  m.onclick=async e=>{if(e.target===m||e.target.dataset.x!==undefined)return m.remove();
+    if(e.target.dataset.c!==undefined){t.select();let ok=false;try{await navigator.clipboard.writeText(t.value);ok=true}catch(x){ok=document.execCommand('copy')}toast(ok?'已复制，可以直接粘贴发送':'没有复制成功，请用「保存成文件」')}
+    if(e.target.dataset.s!==undefined){const a=document.createElement('a'),d=new Date();a.href=URL.createObjectURL(new Blob(['\ufeff'+t.value],{type:'text/plain;charset=utf-8'}));a.download=`MindDesk诊断-${d.getMonth()+1}月${d.getDate()}日.txt`;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),5000);toast('已保存到「下载」文件夹')}}}
 async function autoStart(el){const on=el.checked;el.disabled=true;const r=await post('/api/autostart',{on});el.disabled=false;if(!r.ok){el.checked=!on;return toast('没有改成：'+r.error,5000)}toast(on?'以后开机会自动运行':'以后开机不会自动运行')}
 /* 换数据位置：选文件夹 → 先看能不能用 → 说清楚要做什么 → 搬好自动重启 */
 async function placeChange(b){if(D.mail_kind==='demo')return toast('演示模式不能更改数据位置');if(!await saveAll())return toast('有修改还没存上，请稍后再试',5000);
@@ -835,6 +849,7 @@ function aboutView(){
       <a class="absite" href="https://jeremyhang.online" target="_blank" rel="noopener"><span>个人网站</span><b>jeremyhang.online${ic('open')}</b></a>
       <div class="abfb"><div class="abk">交流与反馈</div>
         <p>使用中遇到问题、有改进建议，或者想交流项目与合作，欢迎加我微信${D.repo?`，也可以在 <a href="https://github.com/${esc(D.repo)}/issues" target="_blank" rel="noopener">GitHub</a> 上提问题`:''}。关注公众号可以看到产品更新和使用技巧。</p>
+        <p><button class="btn sm" onclick="diagOpen(this)">导出诊断信息</button> <span class="tipline">反馈问题时一起发来，能更快找到原因</span></p>
         <div class="abqrs">${qr('qr-gzh','公众号 · 产品更新','识野 Insight')}${qr('qr-wechat','个人微信 · 问题反馈','Jeremy')}</div></div>
     </section>
     <section class="panel abfaqs" id="abFaqs"><h2>常见问题</h2><div class="abfaq" id="abFaq" data-raw></div></section></div>`}
@@ -888,6 +903,13 @@ const smSet=()=>{smDraw();$('#v-settings').dispatchEvent(new Event('change'))};
 function setSmGive(k){smGive=k;smSet()}
 function setSmMethod(m){smMethod=m;smSet()}
 function smForm(){return {method:smMethod,enabled:smGive==='mail',smtp_host:$('#sm_host').value.trim(),port:+$('#sm_port').value||465,user:$('#sm_user').value.trim(),password:$('#sm_pass').value.trim(),from_name:$('#sm_name').value.trim()||'MindDesk'}}
+/* 关掉分类标签后，以前打上的要不要也去掉 */
+document.addEventListener('change',e=>{if(e.target.id==='s_cat'){const r=$('#catOff');if(r)r.hidden=e.target.checked}});
+async function labClear(b){if(!await uiConfirm('把 MindDesk 以前打的标签都从 Outlook 邮件上去掉？\n邮件本身不受影响。',{ok:'清掉'}))return;
+  b.disabled=true;if(!await saveAll()){b.disabled=false;return toast('有修改还没存上，请稍后再试',5000)}
+  let r=await post('/api/labels/clear',{go:1});if(!r.ok){b.disabled=false;return toast(r.error,5000)}
+  while(r.ok&&r.labels.running){const t=$('#labTip');if(t)t.textContent=r.labels.left?`等你不用 Outlook 时一封封清理，还剩 ${r.labels.left} 封，可以离开这个页面`:`正在清理 ${r.labels.done} / ${r.labels.total}`;await new Promise(s=>setTimeout(s,1000));r=await post('/api/labels/clear',{})}
+  b.disabled=false;const t=$('#labTip');if(!r.ok)return toast(r.error,5000);const all=r.labels.done>=r.labels.total;if(t)t.textContent=all?'已清理完':'没有全部清完，可以再点一次'}
 async function testMail(b){const res=$('#sm_res');res.style.color='var(--sub)';res.textContent='发送中…';b.disabled=true;
   const r=await post('/api/mail_test',smForm());b.disabled=false;res.style.color=r.ok?'var(--green)':'var(--red)';
   res.textContent=r.ok?(`已通过${r.via}发到 ${r.to}，请到收件箱查看`):('失败：'+r.error)}
@@ -3538,9 +3560,9 @@ async function memLearn(b){b.disabled=true;b.textContent='正在整理…';const
 /* ---------- 设置：版本更新 ---------- */
 let UPD=null;
 async function updSettings(r){if(!$('#updBox'))return;UPD=r||await getJ('/api/update');const el=$('#updBox'),u=UPD;if(!el)return;if(!u||!u.version){el.innerHTML='<div class="tipline">重启 MindDesk 后可用</div>';return}
-  const i=u.info;
-  el.innerHTML=`<div class="row"><label>当前版本</label><div class="updv"><b>${esc(u.version)}</b>${i?(i.new?`<span class="updn">有新版本 ${esc(i.latest)}</span>`:'<span class="tipline">已是最新版本</span>'):''}<button class="btn sm" ${u.repo?'':'disabled'} onclick="updCheck(this)">${ic('refresh')}检查更新</button></div></div>
-   ${i&&i.new?`<div class="updbox"><div><b>${esc(i.latest)}</b> <span class="tipline">${esc(i.date)}</span></div>${(i.items||[]).length?updItems(i):`<pre>${esc((i.notes||'作者没有写更新说明').replace(/\*\*|`|^#+\s*/gm,''))}</pre>`}<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap"><button class="btn pri sm" onclick="updInstall(this)">更新到 ${esc(i.latest)}</button><a class="lnk" href="${esc(i.url)}" target="_blank" rel="noopener">在网页上查看</a></div></div>`:''}
+  const i=u.info,j=u.job||{},run=j.state==='run'||j.state==='done'&&!u.ready;if(j.state==='run')updWatch();
+  el.innerHTML=`<div class="row"><label>当前版本</label><div class="updv"><b>${esc(u.version)}</b>${u.ready?`<span class="updn">${esc(u.ready)} 已装好，重启后生效</span><button class="btn pri sm" onclick="restartNow()">重启</button>`:i?(i.new?`<span class="updn">有新版本 ${esc(i.latest)}</span>`:'<span class="tipline">已是最新版本</span>'):''}<button class="btn sm" ${u.repo?'':'disabled'} onclick="updCheck(this)">${ic('refresh')}检查更新</button></div></div>
+   ${i&&i.new&&!u.ready?`<div class="updbox"><div><b>${esc(i.latest)}</b> <span class="tipline">${esc(i.date)}</span></div>${(i.items||[]).length?updItems(i):`<pre>${esc((i.notes||'作者没有写更新说明').replace(/\*\*|`|^#+\s*/gm,''))}</pre>`}<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">${run?`<button class="btn pri sm" id="updGo" disabled>正在更新…</button>`:`<button class="btn pri sm" onclick="updInstall(this)">更新到 ${esc(i.latest)}</button>`}<a class="lnk" href="${esc(i.url)}" target="_blank" rel="noopener">在网页上查看</a></div>${j.state==='fail'?`<div class="tipline" style="color:var(--red);margin-top:8px">上次没有更新成功：${esc(j.error)}</div>`:run?`<div class="updpg"><i id="updBar" style="width:${j.pct||0}%"></i></div><div class="updpt"><b id="updTxt">${esc(j.text)}</b><span class="tipline">可以离开这个页面，装好后会自动重启</span></div>`:''}</div>`:''}
    ${updLog(u.log||[])}
    <div class="row"><label>自动检查更新</label><div><label class="sw"><input type="checkbox" ${u.auto?'checked':''} aria-label="自动检查新版本" onchange="updSave({auto:this.checked})"><i></i></label> <span class="tipline">有新版本时，左侧「设置」会亮小红点；要你点了才会安装</span></div></div>
    <div class="row"><label for="upd_repo">更新地址</label><div style="display:flex;gap:8px"><input type="text" id="upd_repo" value="${esc(u.repo?'https://github.com/'+u.repo:'')}" placeholder="https://github.com/用户名/仓库名" style="flex:1;min-width:0"><button class="btn" onclick="updSave({repo:$('#upd_repo').value},'更新地址已保存')">保存</button></div></div>
@@ -3552,9 +3574,19 @@ function updLog(l){if(!l.length)return '';const ul=updItems;
   return `<div class="row" style="align-items:start"><label>这一版更新了</label><div style="min-width:0;display:block">${ul(l[0])}${l.length>1?`<details class="memrules"><summary>以前的版本</summary>${l.slice(1).map(v=>`<div class="updh"><b>${esc(v.version)}</b> <span class="tipline">${esc(v.date)}</span></div>${ul(v)}`).join('')}</details>`:''}</div></div>`}
 async function updSave(b,ok){const r=await post('/api/update/save',b);if(!r.ok)return toast(r.error,5000);if(ok)toast(ok);updSettings(r.update)}
 async function updCheck(b){b.disabled=true;b.textContent='正在检查…';const r=await post('/api/update/check',{});if(!r.ok)toast(r.error,5000);else if(D){const i=r.update.info;D.update=i&&i.new?i.latest:null;renderNav()}updSettings(r.ok?r.update:UPD)}
-async function updInstall(b){const i=UPD.info;if(!await uiConfirm(`更新到 ${i.latest}？\n来源：github.com/${i.repo}\n旧程序会先备份，更新后自动重启，大约一分钟。`))return;
-  b.disabled=true;b.textContent='正在下载和安装…';const r=await post('/api/update/install',{tag:i.tag});if(!r.ok){toast('没有更新：'+r.error,8000);return updSettings(UPD)}
-  b.textContent='正在重启…';if(!await waitBk())toast('还没重启成功，请双击「启动MindDesk」',8000)}
+async function updInstall(b){const i=UPD.info;if(!await uiConfirm(`更新到 ${i.latest}？\n来源：github.com/${i.repo}\n旧程序会先备份，更新后自动重启。`))return;
+  b.disabled=true;const r=await post('/api/update/install',{tag:i.tag});if(!r.ok){toast('没有更新：'+r.error,8000);return updSettings()}
+  updSettings(r.update);updWatch()}
+/* 更新在后台进行：盯着进度，装好后等它重启。刷新页面、切走再回来都接得上 */
+let UPW=false;
+function updShow(t,p){const a=$('#updTxt'),b=$('#updBar');if(a)a.textContent=t;if(b&&p!=null)b.style.width=p+'%'}
+async function updWatch(){if(UPW)return;UPW=true;const boot=D&&D.boot;
+  try{while(true){await new Promise(s=>setTimeout(s,1000));const u=await getJ('/api/update'),j=u&&u.job||{};
+    if(u&&j.state==='run'){updShow(j.text,j.pct);continue}
+    if(j.state==='fail'){toast('没有更新：'+j.error,8000);UPW=false;return updSettings(u)}
+    updShow('已装好，正在重启',100);
+    const w=await waitBk(boot);if(w===true)return;UPW=false;await updSettings();
+    return toast(w==='cancelled'?'新版本已装好，点「重启」就能生效':'还没重启成功，请双击「启动MindDesk」',8000)}}finally{UPW=false}}
 
 /* 添加 / 编辑看板的弹窗 */
 let BE=null;const bdToday=()=>{const d=new Date();return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`};

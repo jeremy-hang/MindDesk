@@ -42,6 +42,13 @@ Then click the sync button at the bottom left of MindDesk. Auto sync resumes aft
 - The first sync reads a longer period and can be slow with a lot of mail. Results appear as they are read
 - Hover over the sync status at the bottom left to see the error
 
+### Outlook is slow, or mail won't send, while MindDesk is running
+1. Turn off "Label mail in Outlook" in Settings, General, then try again
+2. Still slow: quit MindDesk in Settings and see whether Outlook recovers. If not, MindDesk is not the cause
+3. Click "Export diagnostics" on the same page and send it to the author, with the time, what you were doing and any message shown
+
+Labels are added one at a time while you are not using Outlook. Mail you are reading or replying to is left alone.
+
 ### An email is marked "Text unavailable"
 
 Outlook doesn't let other programs open some emails, such as signed mail that asks for a read receipt. On Windows, MindDesk then reads the original message directly, which works for most of them. For encrypted mail, or if that fails too, it still saves the subject, sender and time, shows the reason and reminds you, so nothing is missed. Open it in Outlook to see the text and attachments. If it becomes readable, it is filled in here.

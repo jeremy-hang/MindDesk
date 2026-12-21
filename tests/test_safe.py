@@ -59,7 +59,7 @@ class 安全(unittest.TestCase):
         for url, ok in (("https://codeload.github.com/a/b", True), ("http://github.com/a", False), ("https://github.com.evil.cn/a", False)):
             r = mock.MagicMock()
             r.__enter__.return_value = r
-            r.geturl.return_value, r.read.return_value = url, b"1"
+            r.geturl.return_value, r.read1.side_effect = url, [b"1", b""]
             with mock.patch.object(update.urllib.request, "urlopen", lambda *a, **k: r):
                 if ok:
                     self.assertEqual(update._get("https://github.com/x"), b"1")

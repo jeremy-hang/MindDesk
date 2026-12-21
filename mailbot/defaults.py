@@ -7,7 +7,7 @@ import copy
 SERVER_KEYS = ("directory", "groups", "all_regions", "group_merge", "relay_cc_default", "split_memory",
                "setup_done", "allow_send_after_confirm", "allow_auto_send", "learned_rules", "boards", "home", "sent_folder_id", "calendar_id", "account",
                "mail", "switch_from", "update", "scene", "tpl_by_scene", "lang", "signature_name", "signature_text",
-               "auto_rules", "auto_ignored", "scene_ai", "autostart")
+               "auto_rules", "auto_ignored", "scene_ai", "autostart", "labels_asked")
 SETTINGS_KEYS = ("ai", "my_role", "reply_templates", "low_priority_subjects", "summary_mail", "meeting_sync")
 
 DEFAULT_CONFIG = {
@@ -28,7 +28,7 @@ DEFAULT_CONFIG = {
     "deadline_warn_days": 7,
     "calendar_sync": True,        # 有截止时间的新待办自动写进日历；关掉后可以在单条待办上手动加
     "reminder_minutes": 1440,
-    "outlook_categories": True,
+    "outlook_categories": False,  # 给原邮件打「待办」「待转达」标签。要改原邮件，默认不做，想用的自己打开
     "category_todo": "待办",
     "category_forward": "待转达",
     "auto_create_forward_drafts": False,
@@ -70,6 +70,8 @@ DEFAULT_CONFIG = {
 
 def fill_defaults(cfg):
     """把默认配置里有、但 cfg 里没有的项补上（只补缺的，不覆盖你的设置）。"""
+    if "labels_asked" not in cfg:            # 1.2.9 以前默认就开着，不是本人选的：统一关一次，之后听本人的
+        cfg.update(labels_asked=True, outlook_categories=False)
     if "meeting_sync" not in cfg:            # 邮件里的会议通知写不写进日历：以前和待办共用一个开关，第一次拆开时沿用原来的选择
         cfg["meeting_sync"] = bool(cfg.get("calendar_sync", True) and cfg.get("meeting_to_calendar", True))
     for k, v in DEFAULT_CONFIG.items():

@@ -14,7 +14,7 @@ import time
 from . import engine, osutil
 
 SUB = "MindDesk-data"                              # 选的文件夹里有别的东西时，在里面建这个
-LOGS = ("run.log", "run.log.1", "web.log", "launchd.log")
+LOGS = ("run.log", "run.log.1", "web.log", "launchd.log", "crash.log")
 SKIP = ("update_tmp",)
 
 

@@ -185,6 +185,79 @@ class 不漏邮件(unittest.TestCase):
         box.fetch = real
         self.assertEqual(len(self.scan(box)[1]["messages"]), 80)
 
+    def test_诊断信息_不带出私人内容(self):
+        from mailbot import diag
+        engine.save_state({"v": 2, "messages": {"1": {"subject": "回复: 明年的报价方案", "sender_name": "林小满"}}, "todos": {"a": {"title": "核对合同金额", "status": "open", "msg_ids": ["1"]}}})
+        cfg = {"my_name": "周一鸣", "account": "me@corp.cn", "directory": [{"name": "陈大文", "email": "c@corp.cn"}], "groups": [], "mail": {"kind": "imap", "password": "p-secret-1"},
+               "ai": {"enabled": True, "models": [{"api_key": "sk-" + "abcdefgh12345678"}]}}
+        log = ["转发「明年的报价方案」给陈大文 c@corp.cn，附件 报价明细.xlsx", "周一鸣 核对合同金额", "出错 sk-" + "abcdefgh12345678", os.path.expanduser("~") + "/x", "同步完成"]
+        with mock.patch.object(engine, "load_config", lambda: cfg), mock.patch.object(diag, "_log", lambda *a: log):
+            t = diag.text()
+        for x in ("报价", "陈大文", "周一鸣", "林小满", "corp.cn", "合同", "sk-abc", "p-secret", os.path.expanduser("~")):
+            self.assertNotIn(x, t)
+        self.assertIn("同步完成", t)
+        self.assertIn(engine.__name__ and "MindDesk ", t)
+
+    def test_后台崩了_日志里查得到原因(self):
+        import subprocess
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            code = ("import sys, os, threading; sys.path.insert(0, sys.argv[1])\nfrom mailbot import engine, diag\nengine.DATA = sys.argv[2]\ndiag.watch()\n"
+                    "def boom(): raise RuntimeError('线程里坏了')\nt = threading.Thread(target=boom); t.start(); t.join()\nimport faulthandler; assert faulthandler.is_enabled(); faulthandler.dump_traceback(diag._crash['f'])")
+            r = subprocess.run([sys.executable, "-X", "utf8", "-c", code, os.path.dirname(os.path.dirname(os.path.abspath(__file__))), d], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
+            self.assertEqual(r.returncode, 0)                    # 不真的弄崩：系统会弹「意外退出」的窗口
+            read = lambda n: open(os.path.join(d, n), encoding="utf-8", errors="replace").read()
+            self.assertIn("线程里坏了", read("run.log"))
+            self.assertIn("most recent call first", read("crash.log"))
+
+    def test_诊断_能看出是电脑还是杀毒软件的原因(self):
+        from mailbot import osutil, wincheck
+        got = {"memory": {"total": 8, "free": 0.4, "boot": "20261220"}, "disk": 3, "guards": ["360 安全卫士", "火绒"], "antivirus": ["火绒（开着）"],
+               "busy": [("360tray", 45, 300), ("OUTLOOK", 5, 900)], "events": ([("12-21 15:30", "卡死", ""), ("12-20 09:00", "崩溃", "abc.dll")], "")}
+        t = "\n".join(wincheck.judge(got, {"size": 30e9, "cached": False, "addins": ["x"] * 9}, {"_flag": {"max": 9}}, True))
+        for x in ("卡死过 1 次", "abc.dll", "内存快用完", "磁盘只剩", "360 安全卫士） 正占着 45%", "好几个杀毒", "30 GB", "缓存模式", "9 个加载项", "最慢 9 秒", "分类标签"):
+            self.assertIn(x, t)
+        ok = {"memory": {"total": 16, "free": 8, "boot": ""}, "disk": 100, "guards": ["Windows 自带的 Defender"], "busy": [("a", 3, 10)], "events": ([], "")}
+        self.assertEqual(wincheck.judge(ok, {"size": 1e9, "cached": True, "addins": []}, {}), [])         # 没问题就不乱猜
+        self.assertIn("火绒（开着）", "\n".join(wincheck.lines(got, {})))
+        self.assertIn("没权限", "\n".join(wincheck.lines({}, {"antivirus": "没权限"})))                    # 查不到：写明，不报错
+        self.assertEqual(wincheck.guards({"hipstray.exe", "word.exe"}), ["火绒"])
+        if osutil.WIN:                                                                                     # 真的 Windows 上：至少查得到内存、程序占用和系统记录
+            got, err = wincheck.collect(60)
+            self.assertTrue({"memory", "busy", "events", "disk"} <= set(got), err)
+            self.assertGreater(got["memory"]["total"], 0.5)
+            wincheck.lines(got, err)
+
+    def test_诊断信息_近几天的报错都在_重复的合并(self):
+        from mailbot import diag
+        t = lambda d, s: f"[{dt.datetime.now() - dt.timedelta(days=d):%Y-%m-%d %H:%M:%S}] {s}"
+        run = [t(20, "扫描出错：太早的"), t(3, "扫描出错：Traceback"), "  File x", "RuntimeError: 原因甲", t(2, "Outlook 操作慢：_a 用了 8 秒"), t(1, "Outlook 操作慢：_a 用了 9 秒"), t(0, "新邮件 1 封")]
+        with mock.patch.object(diag, "_log", lambda n, name="run.log", size=0: run if name == "run.log" else []):
+            got = diag._errors()
+        self.assertEqual([x[22:] if x.startswith("[") else x for x in got], ["扫描出错：Traceback", "  File x", "RuntimeError: 原因甲", "Outlook 操作慢：_a 用了 9 秒（7 天内共 2 次）"])
+
+    def test_分类标签默认关_老设置只关一次(self):
+        self.assertFalse(defaults.fill_defaults({})["outlook_categories"])
+        old = defaults.fill_defaults({"outlook_categories": True})
+        self.assertFalse(old["outlook_categories"])
+        old["outlook_categories"] = True                          # 自己又打开了：以后不再动
+        self.assertTrue(defaults.fill_defaults(old)["outlook_categories"])
+
+    def test_关掉分类标签_能把以前打的清掉(self):
+        import time
+        off, cfg = [], {"outlook_categories": True, "category_todo": "待办", "category_forward": "待转达"}
+        engine.save_state({"v": 2, "messages": {}, "todos": {"a": {"msg_ids": ["1", "2"]}, "b": {"msg_ids": ["2"]}, "c": {"manual": True}}})
+        with mock.patch.object(engine, "load_config", lambda: cfg), mock.patch.object(mail, "set_category", lambda i, c, on=True: off.append((i, c, on)), create=True):
+            with self.assertRaises(ValueError):                                    # 开着的时候不清
+                engine.clear_labels()
+            cfg["outlook_categories"] = False
+            engine.clear_labels()
+            for _ in range(300):
+                if not engine.LABELS["running"]:
+                    break
+                time.sleep(0.01)
+        self.assertEqual(sorted(off), [(i, c, False) for i in "12" for c in ("待办", "待转达")])
+
     def test_待办进不进日历由你定_关了也能单条加(self):
         from mailbot import manual
         self.assertFalse(defaults.fill_defaults({"calendar_sync": False})["meeting_sync"])      # 以前关着的，拆成两个以后都还是关
@@ -250,6 +323,44 @@ class 不漏邮件(unittest.TestCase):
                 bak = update._replace(new)
                 self.assertEqual((set(see(app).values()), set(see(bak).values())), ({"新"}, {"旧"}))
                 self.assertEqual(sorted(os.listdir(app)), ["a.txt", "mailbot", "z.txt"])
+
+    def test_更新在后台做_慢了会停_重复点接着看进度(self):
+        import threading
+        import time
+        from mailbot import update
+        go, ran, after = threading.Event(), [], []
+        wait = lambda s: [time.sleep(0.01) for _ in range(300) if update.JOB["state"] != s]
+        with mock.patch.object(update, "install", lambda tag: (ran.append(tag), go.wait(5))):
+            update.start("v9", lambda: after.append(1)), update.start("v9", lambda: after.append(1))
+            self.assertEqual((update.JOB["state"], len(ran)), ("run", 1))                # 点两次只更新一次，也不报错
+            go.set(), wait("done")
+        time.sleep(0.05)
+        self.assertEqual(after, [1])
+        with mock.patch.object(update, "install", mock.Mock(side_effect=ValueError("网络太慢"))):
+            update.start("v9", lambda: after.append(2)), wait("fail")
+        self.assertEqual((update.JOB["error"], after), ("网络太慢", [1]))                  # 没成功：说明原因，不重启
+        update.JOB.update(state="", error="")
+        r = mock.MagicMock()
+        r.__enter__.return_value = r
+        r.geturl.return_value = "https://github.com/x"
+        r.read1.side_effect = lambda n: time.sleep(0.02) or b"1"                         # 一直有数据但永远下不完
+        with mock.patch.object(update.urllib.request, "urlopen", lambda *a, **k: r), self.assertRaises(TimeoutError):
+            update._get("https://github.com/x", wait=0.2)
+        with mock.patch.object(update.time, "monotonic", mock.Mock(side_effect=[0, 60])):
+            update._progress(1000)(250)
+        self.assertEqual((update.JOB["text"], update.JOB["pct"]), ("正在下载 25%，大约还要 3 分钟", 25))
+        update.JOB.update(state="", text="", pct=None)
+        self.assertEqual(update._need(b"a>=1\r\nb\r\n"), update._need(b"# x\na>=1\nb\n"))
+
+    def test_装好没重启_会写明(self):
+        import tempfile
+        from mailbot import update
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(engine, "ROOT", d):
+            os.makedirs(os.path.join(d, "mailbot"))
+            for v, want in (("99.0.0", "99.0.0"), (update.__version__, "")):
+                with open(os.path.join(d, "mailbot", "__init__.py"), "w") as f:
+                    f.write(f'__version__ = "{v}"\n')
+                self.assertEqual(update.ready(), want)
 
     def test_边读边存_不丢不坏_读到的都是完整的一份(self):
         import threading

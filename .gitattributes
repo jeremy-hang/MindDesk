@@ -1,3 +1,5 @@
+# 说明文档的截图不放进安装包和更新包，下载小很多
+docs/images export-ignore
 *.bat text eol=crlf
 *.command text eol=lf
 *.py text eol=lf

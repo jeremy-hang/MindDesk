@@ -834,7 +834,7 @@ def _unread():
 def _new_version():
     from . import update
     i = update._state["info"]
-    return i["latest"] if i and i["new"] else None
+    return i["latest"] if i and i["new"] and not update.ready() else None
 
 
 def api_data():
@@ -1065,6 +1065,19 @@ def _p_restart(body):
 def _p_todo(body):
     engine.set_todo_status(body["id"], body["status"])
     return {}
+
+
+@route("/api/diag")
+def _p_diag(body):
+    from . import diag
+    return {"text": diag.text()}
+
+
+@route("/api/labels/clear")
+def _p_labels_clear(body):
+    if body.get("go"):
+        engine.clear_labels()
+    return {"labels": engine.LABELS}
 
 
 @route("/api/todo/calendar")
@@ -2068,10 +2081,7 @@ class H(BaseHTTPRequestHandler):
                 elif act == "save":
                     update.save(body)
                 elif act == "install":
-                    if engine.SCAN_STATUS["running"]:
-                        raise ValueError("正在扫描邮件，等它完成后再更新")
-                    update.install(str(body.get("tag") or ""))
-                    threading.Thread(target=_restart, daemon=True).start()
+                    update.start(str(body.get("tag") or ""), _restart)
                 else:
                     raise ValueError("不支持这个操作")
                 return self._send(200, {"ok": True, "update": update.view()})
@@ -2281,7 +2291,8 @@ def serve(port):
     osutil.setup()
     engine.secure_data_dirs()
     srv = _listen(port)
-    from . import place
+    from . import diag, place
+    diag.watch()
     try:
         place.finish()
     except Exception as e:

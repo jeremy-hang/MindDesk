@@ -243,6 +243,32 @@ def spawn(args):
     return subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True, **kw)
 
 
+def front_app():
+    """你正在用的窗口是哪个程序（小写的文件名），只用在 Windows 上。看不出来就是空的。"""
+    if not WIN:
+        return ""
+    try:
+        import ctypes
+        from ctypes import wintypes as w
+        u, k = ctypes.WinDLL("user32"), ctypes.WinDLL("kernel32")
+        u.GetForegroundWindow.restype = w.HWND
+        u.GetWindowThreadProcessId.argtypes = [w.HWND, ctypes.POINTER(w.DWORD)]
+        k.OpenProcess.argtypes, k.OpenProcess.restype = [w.DWORD, w.BOOL, w.DWORD], w.HANDLE
+        k.QueryFullProcessImageNameW.argtypes = [w.HANDLE, w.DWORD, w.LPWSTR, ctypes.POINTER(w.DWORD)]
+        k.CloseHandle.argtypes = [w.HANDLE]
+        pid, n, b = w.DWORD(), w.DWORD(600), ctypes.create_unicode_buffer(600)
+        u.GetWindowThreadProcessId(u.GetForegroundWindow(), ctypes.byref(pid))
+        p = k.OpenProcess(0x1000, False, pid.value)
+        if not p:
+            return ""
+        try:
+            return b.value.rsplit("\\", 1)[-1].lower() if k.QueryFullProcessImageNameW(p, 0, b, ctypes.byref(n)) else ""
+        finally:
+            k.CloseHandle(p)
+    except (OSError, AttributeError):
+        return ""
+
+
 def idle_seconds():
     """键盘鼠标多久没动了。查不到就当作正在用（返回 0）。"""
     try:

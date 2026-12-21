@@ -36,6 +36,7 @@ P = "http://schemas.microsoft.com/mapi/proptag/0x"
 SMTP, CID, HIDDEN, MSGID, VERB = P + "39FE001F", P + "3712001F", P + "7FFE000B", P + "1035001F", P + "10810003"
 TO_ME, CC_ME = P + "0057000B", P + "0058000B"
 HEADERS, HAS_ATT = P + "007D001F", P + "0E1B000B"
+BODY = P + "1000001F"                        # 正文。列表里只给开头 255 个字
 SENDER_SMTP, REPLY_TO, REFS = P + "5D01001F", P + "1042001F", P + "1039001F"
 NEW_OUTLOOK_MSG = ("连不上 Outlook 经典版。请确认电脑上装的是「Outlook（classic）」并且已经登录邮箱；"
                    "如果打开的是新版 Outlook，请关掉窗口右上角的「新 Outlook」开关，切回经典版")
@@ -88,7 +89,7 @@ def _patient(f, *a):
 
 # 读一个属性要跨进程问 Outlook，来回次数就是读信快慢的关键。通用的写法每拿到一个对象，都要先问三四次「你是什么类型」，
 # 每个属性再问一次编号。这里直接调用：同一类对象的属性编号是固定的，问过一次就记住。
-_METHODS = set("""Activate Add ClearTaskFlag CreateRecipient Display GetArray GetDefaultFolder GetExchangeDistributionList GetExchangeUser GetFirst GetItemFromID
+_METHODS = set("""Activate ActiveExplorer Add ClearTaskFlag CreateRecipient Display GetArray GetDefaultFolder GetExchangeDistributionList GetExchangeUser GetFirst GetItemFromID
     GetNamespace GetNext GetOrganizer GetProperty GetRootFolder GetTable Item MarkAsTask Resolve ResolveAll Restrict Save SaveAsFile SetProperty Sort""".split())
 _TYPES = {"GetNamespace": "ns", "Accounts": "accs", "DeliveryStore": "store", "GetDefaultFolder": "folder", "GetRootFolder": "folder", "GetTable": "table",
           "Columns": "cols", "Recipients": "rcps", "Attachments": "atts", "PropertyAccessor": "pa", "Items": "items", "Restrict": "items", "Folders": "folders",
@@ -281,6 +282,7 @@ def _loop():
 def _do(job):
     if not job["lock"].acquire(blocking=False):            # 等太久，调用的人已经放弃了：不要再做
         return
+    t0 = time.monotonic()
     try:
         job["result"] = job["f"](_ns(), *job["a"], **job["k"])
     except SafetyViolation as e:
@@ -291,11 +293,38 @@ def _do(job):
             _user["on"] = False
             e = Blocked(BLOCKED_MSG)
         job["error"] = e if isinstance(e, (RuntimeError, ValueError)) else OutlookError("Outlook 出错：" + _why(e))
+    _timed(job["f"].__name__, t0, "error" in job)
     job["done"].set()
 
 
 def _ns():
     return _Safe(_app(), "app").GetNamespace("MAPI")
+
+
+_front = {"at": 0.0, "on": False}
+
+
+def _using():
+    """你是不是正在用 Outlook：它的窗口在最前面，而且最近 20 秒动过键盘鼠标。"""
+    if time.time() - _front["at"] > 1:
+        _front.update(at=time.time(), on=osutil.front_app() == "outlook.exe" and osutil.idle_seconds() < 20)
+    return _front["on"]
+
+
+# 每种 Outlook 操作做了几次、一共多久、最慢一次多久、出错几次：卡的时候看这个就知道是谁占着
+TIMES, _told = {}, {"at": 0.0}
+
+
+def _timed(name, t0, bad):
+    n, s = TIMES.setdefault(name, {"n": 0, "sum": 0.0, "max": 0.0, "bad": 0}), time.monotonic() - t0
+    n["n"], n["sum"], n["max"], n["bad"] = n["n"] + 1, n["sum"] + s, max(n["max"], s), n["bad"] + bad
+    from .engine import log
+    if s > (20 if name == "_load" else 2):                 # 成批读信本来就要几秒，中间会让出来
+        log(f"Outlook 操作慢：{name} 用了 {s:.0f} 秒{'（你当时正在用 Outlook）' if _front['on'] else ''}")
+    if time.time() - _told["at"] > 3600:                   # 每小时记一笔，重启以后也查得到
+        if _told["at"]:
+            log("Outlook 各项耗时（次数/共几秒/最慢）：" + "，".join(f"{k} {v['n']}/{v['sum']:.0f}/{v['max']:.1f}" for k, v in sorted(TIMES.items(), key=lambda x: -x[1]["sum"])[:8]))
+        _told["at"] = time.time()
 
 
 def _let():
@@ -312,7 +341,8 @@ def _let():
             break
         _do(x[2])
         _state["level"] = me
-    time.sleep(0.04 if me == 2 else 0.002)
+    busy = _using() and not _user["on"]                    # 你正在用 Outlook：多歇一会儿，让它的窗口跟得上
+    time.sleep(0.2 if busy else 0.04 if me == 2 else 0.002)
 
 
 _mine = threading.local()
@@ -680,31 +710,71 @@ def _load(ns, part, max_body, with_body, folder="inbox"):
             if not r:
                 first += 1
                 log(f"有一封邮件 Outlook 不让程序打开，改为直接读原文（编号 {i}）：{_why(e)}")
-    if not out and first == len(bad) >= 5:              # 一批好几封、头一次就全读不了：更像 Outlook 出了问题，这次先报错，下次再收
-        raise OutlookError("读取邮件失败：" + _why(bad[0][3]))
+    lost = not out and first == len(bad) >= 5
     for i, t, e_, e in bad:
-        m = _brief(box, i, t, e_) or {"id": i, "time": t, "subject": "（标题读不到）", "sender_name": "", "sender": "", "to": [], "cc": [], "attachments": [],
+        m = _brief(box, i, t, e_)
+        lost = lost and not m
+        m = m or {"id": i, "time": t, "subject": "（标题读不到）", "sender_name": "", "sender": "", "to": [], "cc": [], "attachments": [],
                                       "is_read": False, "replied": False, "forwarded": False, "conversation": ""}
         raw = _raw(e_, sid)
+        lost = lost and not raw
         if raw:                                             # 绕开「打开」，直接读到了原文
             who = lambda k: [a.lower() for n, _, a in raw["people"] if n == k and a]
             out.append(dict(m, subject=raw["subject"] or m["subject"], sender_name=raw["sender_name"] or m["sender_name"], sender=raw["sender"] or m["sender"],
                             to=who(1) or m["to"], cc=who(2) or m["cc"], attachments=[a["name"] for a in raw["atts"] if not a["cid"]],
                             body=raw["body"][:max_body] if with_body else ""))
             continue
-        out.append(dict(m, unreadable=_why(e), body=unread_text(_why(e)) if with_body else ""))
+        out.append(dict(m, unreadable=_why(e), body=unread_text(_why(e), m.get("body") or "") if with_body else ""))
+    if lost:                                                # 一批好几封，头一次就连标题都没有一封取得到：是 Outlook 出了问题，这次先报错，下次再收
+        raise OutlookError("读取邮件失败：" + _why(bad[0][3]))
     return out
 
 
-def unread_text(why):
-    return f"（Outlook 不让程序打开这封邮件，正文和附件读不到。请在 Outlook 里打开查看；以后能读到了，这里会自动补上。原因：{why.rstrip('。. ')}）"
+def unread_text(why, head=""):
+    """head：邮件列表里能看到的开头一小段。raw：直接读原文为什么也没成功，写出来才好查。"""
+    raw = _RAW_OFF["why"].rstrip("。. ")
+    s = f"（Outlook 不让程序打开这封邮件，{'只读到开头一小段' if head else '正文和附件读不到'}。请在 Outlook 里打开查看；以后能读到了，这里会自动补上。" \
+        f"原因：{why.rstrip('。. ')}{'；直接读原文也没成功：' + raw if raw else ''}）"
+    return f"{head}……\n\n{s}" if head else s
 
 
 _raws, _RAW_OFF = {}, {"at": 0, "why": ""}
 
 
+def _exe():
+    """OUTLOOK.EXE 装在哪。找不到就是空的。"""
+    try:
+        import winreg
+    except ImportError:
+        return ""
+    for root in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+        for view in (winreg.KEY_WOW64_64KEY, winreg.KEY_WOW64_32KEY):
+            try:
+                with winreg.OpenKey(root, r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\OUTLOOK.EXE", 0, winreg.KEY_READ | view) as k:
+                    p = os.path.expandvars(str(winreg.QueryValueEx(k, "")[0])).strip('"')
+            except OSError:
+                continue
+            if os.path.isfile(p) and os.path.basename(p).lower() == "outlook.exe":
+                return p
+    return ""
+
+
+def _exe_bits(path):
+    """程序文件是 64 位还是 32 位：看文件开头写的，比注册表里的记录可靠（重装过的会留下旧记录）。看不出来就是 0。"""
+    try:
+        with open(path, "rb") as f:
+            b = f.read(4096)
+        at = int.from_bytes(b[60:64], "little")
+        return {0x8664: 64, 0xAA64: 64, 0x14C: 32}.get(int.from_bytes(b[at + 4:at + 6], "little"), 0) if b[:2] == b"MZ" and b[at:at + 4] == b"PE\0\0" else 0
+    except OSError:
+        return 0
+
+
 def _same_bits():
     """Outlook 和我们是不是同样的位数（64 / 32 位）。不一样就载入不了它的组件，系统还会弹窗，所以先看清楚。"""
+    n = _exe_bits(_exe())
+    if n:
+        return n == (64 if sys.maxsize > 2 ** 32 else 32)
     try:
         import winreg
     except ImportError:
@@ -724,9 +794,15 @@ def _raw(entry, store, dest=""):
     """Outlook 不让打开的邮件，直接从邮箱数据里读原文（见 mapiread.py）。读不到就是 None。"""
     if entry in _raws and not dest:
         return _raws[entry]
-    if time.time() - _RAW_OFF["at"] < 1800 or not _same_bits():
+    if time.time() - _RAW_OFF["at"] < 1800:
         return None
     from .engine import ROOT, log
+    if not _same_bits():
+        if not _RAW_OFF["why"]:
+            log("直接读原文用不了：Outlook 和 MindDesk 的位数不同（一个 32 位，一个 64 位）")
+        _RAW_OFF["why"] = "Outlook 和 MindDesk 的位数不同"
+        return None
+    _RAW_OFF["why"] = ""
     exe = os.path.join(os.path.dirname(sys.executable), "python.exe")
     try:
         r = subprocess.run([exe if os.path.exists(exe) else sys.executable, "-X", "utf8", os.path.join(ROOT, "mailbot", "mapiread.py")],
@@ -738,6 +814,7 @@ def _raw(entry, store, dest=""):
     except (OSError, ValueError) as e:
         got = {"error": str(e)}
     if "error" in got:
+        _RAW_OFF["why"] = str(got["error"])[:120]
         log(f"直接读原文没有成功：{got['error']}")
         return None
     got["body"] = _clean(got["body"])
@@ -788,12 +865,16 @@ def _raw_files(ns, i, dest, used, pick):
 
 
 def _brief(box, i, t, entry):
-    """不打开邮件，只从邮件列表里取标题、发件人这些。找不到就是 None。"""
+    """不打开邮件，只从邮件列表里取标题、发件人和正文开头。找不到就是 None。有的邮箱列表里不给正文，就只取前面几样。"""
+    return _brief_row(box, i, t, entry, True) or _brief_row(box, i, t, entry, False)
+
+
+def _brief_row(box, i, t, entry, text):
     try:
         at = dt.datetime.fromisoformat(t)
         tb = box.GetTable(f"[ReceivedTime] >= '{at - dt.timedelta(minutes=1):%Y-%m-%d %H:%M}'")
         want = {"subject": "Subject", "name": "SenderName", "addr": "SenderEmailAddress", "smtp": SENDER_SMTP, "unread": "UnRead",
-                "to_me": TO_ME, "cc_me": CC_ME, "verb": VERB, "talk": "ConversationTopic"}
+                "to_me": TO_ME, "cc_me": CC_ME, "verb": VERB, "talk": "ConversationTopic", **({"text": BODY} if text else {})}
         have = [tb.Columns.Item(k).Name for k in range(1, tb.Columns.Count + 1)]
         pos = {}
         for k, name in want.items():
@@ -817,7 +898,7 @@ def _brief(box, i, t, entry):
     addr, me, verb = str(v("smtp") or v("addr") or "").lower(), _account(), v("verb") or 0
     return {"id": i, "time": t, "subject": _ctl(str(v("subject") or "")), "sender_name": _ctl(str(v("name") or "")),
             "sender": addr, "to": [me] if v("to_me") else [], "cc": [me] if v("cc_me") else [], "attachments": [],
-            "is_read": not v("unread"), "replied": verb in (102, 103), "forwarded": verb == 104, "conversation": str(v("talk") or ""), "body": ""}
+            "is_read": not v("unread"), "replied": verb in (102, 103), "forwarded": verb == 104, "conversation": str(v("talk") or ""), "body": _clean(str(v("text") or "")).strip()}
 
 
 def inbox_expr(account):
@@ -1063,14 +1144,115 @@ def _set_category(ns, msg_id, category, on):
     it.Save()
 
 
-def set_category(msg_id, category, on=True):
-    """给原邮件添加/去掉分类标签（Outlook 里的颜色类别），失败忽略。"""
+# 打标签要改原邮件。你正在看、正在回复的邮件被改了，Outlook 会卡，发送时还可能报「邮件已被更改」。
+# 所以先记下来（存成文件，重启也不丢），等你不在用 Outlook 时，再一封一封慢慢改；开着的、有没写完回复的都不碰。
+_lab = {"thread": None}
+_lab_lock = threading.Lock()
+LABEL_GAP, LABEL_REST = 1.0, 30                            # 每封之间歇几秒；不方便的时候隔多久再看
+
+
+def _lab_file():
+    from .engine import DATA
+    return os.path.join(DATA, "labels.json")
+
+
+def _lab_load():
     try:
-        _set_category(msg_id, category, on)
-    except SafetyViolation:
-        raise
-    except Exception:
-        pass
+        d = json.loads(osutil.read_text(_lab_file()))
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def labels_left():
+    """还有几封排着队等着改标签。顺便保证有人在干活。"""
+    with _lab_lock:
+        d = _lab_load()
+        if d and not (_lab["thread"] and _lab["thread"].is_alive()):
+            _lab["thread"] = threading.Thread(target=_lab_work, daemon=True, name="labels")
+            _lab["thread"].start()
+    return len(d)
+
+
+def set_category(msg_id, category, on=True):
+    """给原邮件添加/去掉分类标签（Outlook 里的颜色类别）。只是排上队，不会马上改。"""
+    with _lab_lock:
+        d = _lab_load()
+        d.setdefault(str(msg_id), {})[category] = bool(on)
+        osutil.write_json(_lab_file(), d)
+    labels_left()
+
+
+@_com(60)
+def _writing(ns):
+    """正在写回复、或者单独开着邮件窗口：这时候一封都不改。返回 (要不要等, 正选中的那几封)。"""
+    if ns.Application.Inspectors.Count:
+        return True, []
+    x = _try(lambda: ns.Application.ActiveExplorer())
+    if x is None:
+        return False, []
+    if _try(lambda: x.ActiveInlineResponse) is not None:
+        return True, []
+    sel = _try(lambda: x.Selection)
+    return False, [_try(lambda: sel.Item(i).EntryID, "") for i in range(1, min(sel.Count, 20) + 1)] if sel is not None else []
+
+
+def _lab_step():
+    """改一封。返回 True：接着改下一封；False：现在不方便，过会儿再看。"""
+    if _using() or held() or not osutil.WIN and not _lab.get("test"):
+        return False
+    busy, sel = _writing()
+    if busy:
+        return False
+    with _lab_lock:
+        d = _lab_load()
+    with _DB() as c:
+        entry = lambda i: (c.execute("SELECT entry FROM items WHERE id=?", (int(i),)).fetchone() or [""])[0]
+        i = next((i for i in d if entry(i) not in sel), None)          # 正选中的那封先跳过
+    if i is None:
+        return False
+    bad = False
+    from .engine import load_config
+    can = load_config().get("outlook_categories", True)
+    for cat, on in d[i].items():
+        if on and not can:                                     # 排队的时候你把开关关了：不再打新的
+            continue
+        try:
+            _set_category(i, cat, on)
+        except (SafetyViolation, Blocked):
+            raise
+        except Exception:                                      # 邮件被移走、删掉了，或者 Outlook 不让改：不再试
+            bad = True
+    with _lab_lock:
+        now = _lab_load()
+        if now.get(i) == d[i] or bad:                          # 改的这一会儿又变了，就留着再改一次
+            now.pop(i, None)
+            osutil.write_json(_lab_file(), now)
+    from .engine import log
+    log(f"改了 1 封邮件的分类标签{'（没改成）' if bad else ''}，还剩 {len(now)} 封")
+    return True
+
+
+def _lab_work():
+    while _lab_load():
+        try:
+            time.sleep(LABEL_GAP if _lab_step() else LABEL_REST)
+        except Exception as e:
+            from .engine import log
+            log(f"改分类标签先停一下：{e}")
+            time.sleep(LABEL_REST * 10)
+
+
+@_com(20)
+def about(ns):
+    """诊断用：Outlook 的版本、装了哪些加载项、收件箱有多少封。只读，不看邮件内容。"""
+    app, st = ns.Application, _store(ns)
+    adds = _try(lambda: app.COMAddIns)
+    names = [(_try(lambda: adds.Item(i).Description, "") or "?") + ("" if _try(lambda: adds.Item(i).Connect, False) else "（没启用）")
+             for i in range(1, (adds.Count if adds is not None else 0) + 1)]
+    p = _try(lambda: st.FilePath, "") or ""                    # 只看多大，路径里有邮箱地址，不带出去
+    return {"size": os.path.getsize(p) if os.path.isfile(p) else 0, "version": _try(lambda: app.Version, ""), "addins": names, "cached": _try(lambda: st.IsCachedExchange),
+            "inbox": _try(lambda: st.GetDefaultFolder(F_INBOX).Items.Count)}
 
 
 @_com(30)
@@ -1080,8 +1262,19 @@ def message_class(ns, msg_id):
 
 @_com(60)
 def open_message(ns, msg_id):
-    it = _item(ns, msg_id)
-    it.Display()
+    try:
+        it = _item(ns, msg_id)
+        it.Display()
+    except Exception as e:
+        _stop(e)
+        with _DB() as d:
+            r = d.execute("SELECT entry FROM items WHERE id=?", (int(msg_id),)).fetchone()
+        exe = _exe()
+        if not r or not exe or not re.fullmatch(r"[0-9A-Fa-f]+", r["entry"] or ""):
+            raise
+        # 带签名又要求回执的，程序里打开会被拒绝：交给 Outlook 自己打开，和你双击它一样，要不要发回执由你在 Outlook 里选
+        osutil.spawn([exe, "/select", "outlook:" + r["entry"]])
+        return
     _try(lambda: it.GetInspector.Activate())
 
 

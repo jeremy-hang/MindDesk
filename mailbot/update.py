@@ -28,6 +28,8 @@ MAX_ZIP = 60_000_000
 KEEP = {"data", "config.json", "data-location.json", ".git", ".venv"}          # 更新时绝不碰的
 _state = {"info": None, "checked": None, "next": 0}
 _lock = threading.Lock()
+JOB = {"state": "", "text": "", "error": "", "to": "", "pct": None}        # 正在进行的更新：run 进行中 / done 装好了 / fail 没成功
+MAX_WAIT = 2700                                               # 下载最多等 45 分钟；完全没动静的 40 秒就停
 
 
 def repo(cfg=None):
@@ -41,16 +43,27 @@ def _ver(v):
     return tuple(int(x) for x in (m.group(1).split(".") + ["0"] * 4)[:4]) if m else (0, 0, 0, 0)
 
 
-def _get(url, limit=3_000_000):
+def _get(url, limit=3_000_000, wait=60, show=None):
+    """下载。wait 是总共最多等几秒：只限制每次读取的话，网速很慢时会没完没了。"""
+    end = time.monotonic() + wait
     req = urllib.request.Request(url, headers={"User-Agent": "MindDesk", "Accept": "application/vnd.github+json, */*"})
     with urllib.request.urlopen(req, timeout=40) as r:
         u = urllib.parse.urlparse(r.geturl())            # 中途被转到别处的一律不要
         if u.scheme != "https" or u.hostname not in HOSTS:
             raise ValueError("更新地址被转到了 GitHub 以外的网站，已停止")
-        raw = r.read(limit + 1)
-    if len(raw) > limit:
-        raise ValueError("下载的文件太大，已停止")
-    return raw
+        raw = bytearray()
+        while True:
+            part = r.read1(65536)
+            if not part:
+                break
+            raw += part
+            if len(raw) > limit:
+                raise ValueError("下载的文件太大，已停止")
+            if time.monotonic() > end:
+                raise TimeoutError("下载太慢")
+            if show:
+                show(len(raw))
+    return bytes(raw)
 
 
 def check():
@@ -67,7 +80,9 @@ def check():
     tag = str(j.get("tag_name") or "")
     if not re.fullmatch(r"[\w.\-+]{1,60}", tag):
         raise ValueError("最新版本的编号不对，请联系作者")
-    info = {"latest": tag.lstrip("vV"), "tag": tag, "new": _ver(tag) > _ver(__version__), "notes": str(j.get("body") or "")[:4000], **notes(str(j.get("body") or "")[:4000]),
+    # 更新包和安装包里的 Mac 版内容一样，用它的大小算进度（下载时 GitHub 不说总共多大）
+    size = next((a.get("size") for a in j.get("assets") or [] if a.get("name") == "MindDesk-mac.zip"), 0)
+    info = {"size": size if isinstance(size, int) else 0, "latest": tag.lstrip("vV"), "tag": tag, "new": _ver(tag) > _ver(__version__), "notes": str(j.get("body") or "")[:4000], **notes(str(j.get("body") or "")[:4000]),
             "date": str(j.get("published_at") or "")[:10], "repo": rp, "url": f"{WEB}/{rp}/releases/tag/{tag}"}
     _state.update(info=info, checked=dt.datetime.now().isoformat(timespec="seconds"))
     return info
@@ -105,11 +120,21 @@ def history(n=6):
     return out
 
 
+def ready():
+    """文件已经换成新版、只差重启时，返回新版本号。"""
+    try:
+        with open(os.path.join(engine.ROOT, "mailbot", "__init__.py"), encoding="utf-8") as f:
+            m = re.search(r'__version__ = "([\d.]+)"', f.read())
+    except OSError:
+        return ""
+    return m.group(1) if m and _ver(m.group(1)) > _ver(__version__) else ""
+
+
 def view():
     cfg = engine.load_config()
     u = cfg.get("update") or {}
     info = _state["info"] if _state["info"] and _state["info"]["repo"] == repo(cfg) else None
-    return {"version": __version__, "repo": repo(cfg), "builtin": bool(REPO), "log": history(), "auto": u.get("auto", True), "info": info, "checked": _state["checked"],
+    return {"version": __version__, "repo": repo(cfg), "builtin": bool(REPO), "log": history(), "auto": u.get("auto", True), "info": info, "checked": _state["checked"], "job": dict(JOB), "ready": ready(),
             "git": os.path.isdir(os.path.join(engine.ROOT, ".git"))}
 
 
@@ -241,49 +266,108 @@ def _drop(p):
         os.remove(p)
 
 
-def install(tag):
-    """安装指定版本（必须是刚查到的那个）。装好后由调用方重启后台。"""
+def _need(raw):
+    """需要哪些组件。换行和注释不同不算变，免得每次更新都白装一遍。"""
+    return sorted(x.split("#")[0].strip() for x in raw.decode("utf-8", "replace").splitlines() if x.split("#")[0].strip())
+
+
+def _progress(total):
+    """下载进度的文字：知道总大小就给百分比和大约还要多久，不知道就只说收到了多少。"""
+    t0 = time.monotonic()
+
+    def show(n):
+        used = time.monotonic() - t0
+        if not total:
+            JOB.update(text=f"正在下载，已收到 {n / 1e6:.1f} MB", pct=None)
+            return
+        left = used / n * max(total - n, 0)
+        when = "" if used < 8 or n >= total else "，大约还要不到 1 分钟" if left < 60 else f"，大约还要 {round(left / 60)} 分钟"
+        JOB.update(text=f"正在下载 {min(99, n * 100 // total)}%{when}", pct=min(99, n * 100 // total))
+    return show
+
+
+def start(tag, after):
+    """在后台更新，页面关掉、刷新都不影响，随时能看到进度。装好后调用 after（重启后台）。"""
     if not _lock.acquire(blocking=False):
-        raise ValueError("正在更新，请稍等")
-    try:
-        info = check()
-        if info["tag"] != tag:
-            raise ValueError("又有更新的版本了，请重新查看说明后再更新")
-        if not info["new"]:
-            raise ValueError("已经是最新版本")
-        req = os.path.join(engine.ROOT, "requirements.txt")
-        old = open(req, "rb").read() if os.path.exists(req) else b""
-        if os.path.isdir(os.path.join(engine.ROOT, ".git")):
-            if _git("status", "--porcelain", "--untracked-files=no"):
-                raise ValueError("程序文件有你自己改过、还没提交的内容，为了不覆盖它们，没有更新。请先提交，或者用 git 手动合并")
-            _git("pull", "--ff-only")
-            where = "git"
-        else:
+        return                                                 # 已经在更新：页面接着显示那一次的进度
+    JOB.update(state="run", text="正在准备", error="", pct=0, to=str(tag).lstrip("vV"))
+
+    def work():
+        try:
+            install(tag)
+            JOB.update(state="done", text="已装好，正在重启")
+        except Exception as e:
+            engine.log(f"更新没有成功：{type(e).__name__} {e}")
+            JOB.update(state="fail", text="", error=str(e) if isinstance(e, ValueError) else f"没有装上，还是原来的版本（{e}）")
+        finally:
+            _lock.release()
+        if JOB["state"] == "done":
+            after()
+    threading.Thread(target=work, daemon=True).start()
+
+
+def install(tag):
+    """安装指定版本（必须是刚查到的那个）。"""
+    info = check()
+    if info["tag"] != tag:
+        raise ValueError("又有更新的版本了，请重新查看说明后再更新")
+    if not info["new"]:
+        raise ValueError("已经是最新版本")
+    req = os.path.join(engine.ROOT, "requirements.txt")
+    old = open(req, "rb").read() if os.path.exists(req) else b""
+    if os.path.isdir(os.path.join(engine.ROOT, ".git")):
+        if _git("status", "--porcelain", "--untracked-files=no"):
+            raise ValueError("程序文件有你自己改过、还没提交的内容，为了不覆盖它们，没有更新。请先提交，或者用 git 手动合并")
+        _git("pull", "--ff-only")
+        where = "git"
+    else:
+        try:
+            JOB["text"] = "正在下载"
+            raw = _get(f"{WEB}/{info['repo']}/archive/refs/tags/{tag}.zip", MAX_ZIP, MAX_WAIT,
+                       _progress(info.get("size") or 0))
+        except TimeoutError as e:
+            raise ValueError("到 GitHub 的网络太慢，下载没有完成。可以换个网络再试，或者点「在网页上查看」手动下载") from e
+        except OSError as e:
+            raise ValueError("下载没有成功，请检查网络后再试") from e
+        tmp = os.path.join(engine.DATA, "update_tmp")
+        shutil.rmtree(tmp, ignore_errors=True)
+        os.makedirs(tmp)
+        try:
             try:
-                raw = _get(f"{WEB}/{info['repo']}/archive/refs/tags/{tag}.zip", MAX_ZIP)
-            except OSError as e:
-                raise ValueError("下载没有成功，请检查网络后再试") from e
-            tmp = os.path.join(engine.DATA, "update_tmp")
-            shutil.rmtree(tmp, ignore_errors=True)
-            os.makedirs(tmp)
+                root = _unpack(raw, tmp)
+            except zipfile.BadZipFile as e:
+                raise ValueError("下载的更新包已损坏，请再试一次") from e
+            JOB.update(text="正在等邮件同步完成", pct=99)
+            if not engine._scan_lock.acquire(timeout=600):          # 同步到一半不换程序
+                raise ValueError("邮件一直在同步，这次先不更新，请稍后再试")
             try:
-                try:
-                    root = _unpack(raw, tmp)
-                except zipfile.BadZipFile as e:
-                    raise ValueError("下载的更新包已损坏，请再试一次") from e
+                JOB["text"] = "正在安装"
                 where = _replace(root)
             finally:
-                shutil.rmtree(tmp, ignore_errors=True)
-        new = open(req, "rb").read() if os.path.exists(req) else b""
-        if new != old:                                     # 新版本需要新的组件
-            r = subprocess.run([sys.executable, "-m", "pip", "install", "-q", "--disable-pip-version-check"]
-                               + (["--user"] if _user_site() else []) + ["-r", req],
-                               capture_output=True, timeout=600, creationflags=osutil.NO_WINDOW)
-            if r.returncode:
-                engine.log("新版本的组件没有装好：" + r.stderr.decode("utf-8", "replace")[-300:])
-            elif not _user_site():                         # 启动脚本靠这份记录判断组件装没装过
-                shutil.copy2(req, os.path.join(os.path.dirname(sys.executable), "installed.txt"))
-        engine.log(f"已更新到 {info['latest']}，旧程序备份在 {where}")
-        return info
-    finally:
-        _lock.release()
+                engine._scan_lock.release()
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+    new = open(req, "rb").read() if os.path.exists(req) else b""
+    if _need(new) != _need(old):                       # 新版本需要新的组件
+        JOB["text"] = "正在安装新组件"
+        _pip(req)
+    elif new != old:                                   # 只是换行不同：装过的记录跟着换，启动脚本才不会以为没装过
+        rec = os.path.join(os.path.dirname(sys.executable), "installed.txt")
+        if os.path.exists(rec) and open(rec, "rb").read() == old:
+            shutil.copy2(req, rec)
+    engine.log(f"已更新到 {info['latest']}，旧程序备份在 {where}")
+    return info
+
+
+def _pip(req):
+    """程序文件这时已经换好了，组件没装上也不能当成更新失败；只记下来，启动脚本下次会再装。"""
+    try:
+        r = subprocess.run([sys.executable, "-m", "pip", "install", "-q", "--disable-pip-version-check"]
+                           + (["--user"] if _user_site() else []) + ["-r", req],
+                           capture_output=True, timeout=300, creationflags=osutil.NO_WINDOW)
+        if r.returncode:
+            engine.log("新版本的组件没有装好：" + r.stderr.decode("utf-8", "replace")[-300:])
+        elif not _user_site():                         # 启动脚本靠这份记录判断组件装没装过
+            shutil.copy2(req, os.path.join(os.path.dirname(sys.executable), "installed.txt"))
+    except (OSError, subprocess.TimeoutExpired) as e:
+        engine.log(f"新版本的组件没有装好：{e}")

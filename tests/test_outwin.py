@@ -198,11 +198,11 @@ class 经典版Outlook(unittest.TestCase):
         bad = self.inbox("E2")
         del bad.__dict__["Recipients"]
         self.assertEqual([(m["subject"], "unreadable" in m) for b in mail_iter() for m in b], [("好的", False), ("", True)])
-        for n in range(5):                                  # 好几封头一次就全读不了：更像 Outlook 出了问题
+        for n in range(5):                                  # 好几封头一次就全读不了，连标题都没有：是 Outlook 出了问题
             self.inbox(f"N{n}")
             self.box.items.pop(f"N{n}")
         known = {i: "" for i in outwin.recent_ids("inbox", 9) if self.entry(i) in ("E1", "E2")}
-        with self.assertRaises(RuntimeError):
+        with mock.patch.object(outwin, "_brief", lambda *a: None), self.assertRaises(RuntimeError):
             list(outwin.iter_new("inbox", known, 7))
 
     def entry(self, i):
@@ -230,6 +230,42 @@ class 经典版Outlook(unittest.TestCase):
         m.__class__ = Signed
         with mock.patch.object(outwin, "_brief", lambda *a: None):                       # 连列表里都取不到：也要留下一条
             self.assertEqual([x["subject"] for b in mail_iter() for x in b], ["（标题读不到）"])
+
+    def test_打不开的邮件_交给Outlook自己打开_并写明原文为什么也读不到(self):
+        class Signed(Mail):
+            def __getattribute__(self, n):
+                if n in ("Recipients", "Attachments", "Body", "HTMLBody", "Display"):
+                    raise RuntimeError("此数字签名邮件包含一回执要求，所以无法以无用户界面模式打开。")
+                return super().__getattribute__(n)
+        self.inbox("00AB12", Subject="会签", PropertyAccessor=Props(d={outwin.BODY: "请各位\r\n会签"})).__class__ = Signed
+        ran = []
+        with mock.patch.object(outwin, "_same_bits", lambda: False), mock.patch.dict(outwin._RAW_OFF, {"at": 0, "why": ""}), mock.patch.dict(outwin._raws, clear=True):
+            m, = [x for b in mail_iter() for x in b]
+            self.assertTrue(m["body"].startswith("请各位\n会签……"))                              # 列表里看得到的开头，先给出来
+            self.assertIn("位数不同", m["body"])
+        with mock.patch.object(outwin.osutil, "spawn", lambda a, **k: ran.append(a)):
+            with mock.patch.object(outwin, "_exe", lambda: "C:\\O\\OUTLOOK.EXE"):
+                outwin.open_message(m["id"])
+            self.assertEqual(ran, [["C:\\O\\OUTLOOK.EXE", "/select", "outlook:00AB12"]])
+            with mock.patch.object(outwin, "_exe", lambda: ""), self.assertRaisesRegex(RuntimeError, "回执"):      # 找不到 Outlook：照样说明原因
+                outwin.open_message(m["id"])
+        p = os.path.join(self.tmp.name, "o.exe")
+        for code, want in ((0x8664, 64), (0x14C, 32), (0, 0)):
+            with open(p, "wb") as f:
+                f.write(b"MZ" + bytes(58) + (64).to_bytes(4, "little") + b"PE\0\0" + code.to_bytes(2, "little") + bytes(20))
+            self.assertEqual(outwin._exe_bits(p), want)
+
+    def test_积压的全是打不开的邮件_头一次同步就收下(self):
+        """一批里全是带签名要回执的：标题都取得到，不是 Outlook 坏了，不能报「读取邮件失败」。"""
+        class Signed(Mail):
+            def __getattribute__(self, n):
+                if n in ("Recipients", "Attachments", "Body", "HTMLBody"):
+                    raise RuntimeError("此数字签名邮件包含一回执要求，所以无法以无用户界面模式打开。")
+                return super().__getattribute__(n)
+        for k in range(8):
+            self.inbox(f"Q{k}", Subject=f"签名{k}", ReceivedTime=NOW - dt.timedelta(hours=k + 1)).__class__ = Signed
+        got = [x for b in mail_iter() for x in b]
+        self.assertEqual((sorted(x["subject"] for x in got), all(x.get("unreadable") for x in got)), ([f"签名{k}" for k in range(8)], True))
 
     def test_Outlook不让打开_改读原文(self):
         """直接读原文成功时，和普通邮件一样：有正文、附件、收件人，不标「读不到」。"""
@@ -486,11 +522,37 @@ class 经典版Outlook(unittest.TestCase):
         for s in ("not completed", "completed", "not flagged"):
             outwin.set_flag(i, s)
             self.assertEqual(outwin.message_states([i])[i]["flag"], s)
-        outwin.set_category(i, "待办")
-        outwin.set_category(i, "待办")
+        outwin._set_category(i, "待办", True)
+        outwin._set_category(i, "待办", True)
         self.assertEqual(re.split("[,;] ", m.Categories), ["红色", "待办"])
-        outwin.set_category(i, "待办", False)
+        outwin._set_category(i, "待办", False)
         self.assertEqual(m.Categories, "红色")
+
+    def test_标签等不用Outlook时再改_正在回复的不碰(self):
+        a, b = self.inbox("E1", Categories=""), self.inbox("E2", Categories="")
+        i, j = (next(x for x in outwin.recent_ids("inbox", 5) if self.entry(x) == e) for e in ("E1", "E2"))
+        ex = O(ActiveInlineResponse=None, Selection=List([a]))
+        app = O(Inspectors=List(), ActiveExplorer=lambda: ex)
+        self.box.app.GetNamespace("MAPI").Application = app
+        with mock.patch.object(outwin, "_lab_work", lambda: None), mock.patch.dict(outwin._lab, {"test": True, "thread": None}):
+            for x in (i, j):
+                outwin.set_category(x, "待办")
+            self.assertEqual((a.Categories, b.Categories, outwin.labels_left()), ("", "", 2))         # 只是排队，没有马上改
+            with mock.patch.object(outwin, "_using", lambda: True):
+                self.assertFalse(outwin._lab_step())                                                  # 正在用 Outlook
+            ex.ActiveInlineResponse = O()
+            self.assertFalse(outwin._lab_step())                                                      # 正在写回复
+            ex.ActiveInlineResponse = None
+            app.Inspectors.xs.append(O())
+            self.assertFalse(outwin._lab_step())                                                      # 开着邮件窗口
+            app.Inspectors.xs.clear()
+            self.assertTrue(outwin._lab_step())
+            self.assertFalse(outwin._lab_step())                                                      # 正选中的那封先跳过
+            self.assertEqual((a.Categories, b.Categories, outwin.labels_left()), ("", "待办", 1))
+            ex.Selection.xs.clear()
+            self.assertTrue(outwin._lab_step())
+            self.assertEqual((a.Categories, outwin.labels_left()), ("待办", 0))
+        self.assertGreaterEqual(outwin.TIMES["_set_category"]["n"], 2)
 
     def test_附件名不能写到别处(self):
         def save(p):

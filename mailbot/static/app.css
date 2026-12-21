@@ -1947,3 +1947,8 @@ details.auedit>summary{cursor:pointer;list-style:none}details.auedit>summary::be
 /* 按列表自己的宽度换行，不看窗口多宽：窄了标题占一整行，按钮放到下面，标题不会被挤没 */
 .tdl{container-type:inline-size}
 @container (max-width:520px){.tdl .tr{flex-wrap:wrap}.tdl .tr .bd{flex:1 1 calc(100% - 40px)}.tdl .tr .ra{margin-left:30px}.tdl .ttool .sp{display:none}}
+.updpg{height:6px;border-radius:3px;background:var(--line);overflow:hidden;margin-top:12px}
+.updpg i{display:block;height:100%;background:var(--brandFill);border-radius:3px;transition:width .4s}
+.updpt{display:flex;gap:10px;align-items:baseline;flex-wrap:wrap;margin-top:8px;font-size:13px}
+.sec-h{border-top:1px solid var(--line);margin-top:18px;padding-top:16px}.row[hidden]{display:none!important}
+.diagt{width:100%;height:min(46vh,420px);margin-top:12px;font:12px/1.6 ui-monospace,Consolas,monospace;resize:vertical;white-space:pre;overflow:auto}

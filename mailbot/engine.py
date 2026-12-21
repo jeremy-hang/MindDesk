@@ -7,6 +7,7 @@ import os
 import sys
 import re
 import threading
+import time
 import traceback
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -219,13 +220,14 @@ def log(msg):
     if sys.stdout and sys.stdout.isatty():       # 只在终端里运行时打印；后台服务的输出会被写进 web.log，再打印就记了两份
         print(line, flush=True)
     try:                                          # run.log 超过 2MB 时换一份（保留上一份 run.log.1）
-        if os.path.getsize(LOG) > 2 * 1024 * 1024:
-            os.replace(LOG, LOG + ".1")
+        p = os.path.join(DATA, "run.log")          # 跟着数据位置走；跑自动检查时数据在临时文件夹，也不会混进你的记录
+        if os.path.getsize(p) > 2 * 1024 * 1024:
+            os.replace(p, p + ".1")
     except OSError:
         pass
     try:                                          # 记不了日志（磁盘满、文件被占用）不能连累正在做的事
-        os.makedirs(os.path.dirname(LOG), exist_ok=True)
-        with open(LOG, "a", encoding="utf-8") as f:
+        os.makedirs(DATA, exist_ok=True)
+        with open(os.path.join(DATA, "run.log"), "a", encoding="utf-8") as f:
             f.write(line + "\n")
     except OSError:
         pass
@@ -375,6 +377,41 @@ def _next_round(td, status):
             manual.on_done(td)
         except Exception as e:
             log(f"生成下一次重复待办失败：{e}")
+
+
+LABELS = {"running": False, "done": 0, "total": 0, "left": 0}
+
+
+def clear_labels():
+    """你关掉了分类标签：把以前打上的「待办」「待转达」从邮件上去掉。只动本工具记过待办的邮件，你自己的其他标签不碰。"""
+    cfg = load_config()
+    if cfg.get("outlook_categories"):
+        raise ValueError("请先关掉「给邮件打分类标签」")
+    with _lock:
+        if LABELS["running"]:
+            return
+        cats = (cfg["category_todo"], cfg["category_forward"])
+        ids = sorted({m for t in load_state()["todos"].values() for m in t.get("msg_ids") or []})
+        LABELS.update(running=True, done=0, total=len(ids))
+
+    def work():
+        try:
+            with mail.low():
+                for i in ids:
+                    if load_config().get("outlook_categories"):          # 中途又打开了：停下，不和新打的标签打架
+                        break
+                    for c in cats:
+                        mail.set_category(i, c, on=False)
+                    LABELS["done"] += 1
+            left = getattr(mail.backend(), "labels_left", lambda: 0)         # Windows 上排着队，等你不用 Outlook 时一封封改
+            while LABELS["done"] == len(ids) and left():
+                LABELS["left"] = left()
+                time.sleep(1)
+        except Exception as e:
+            log(f"清分类标签没有做完：{e}")
+        finally:
+            LABELS.update(running=False, left=0)
+    threading.Thread(target=work, daemon=True).start()
 
 
 def _after_status(cfg, td, status):
@@ -760,6 +797,7 @@ def scan(full=False, progress=None, dry_run=False):
     finally:
         SCAN_STATUS["running"] = False
         _scan_lock.release()
+        getattr(mail.backend(), "labels_left", lambda: 0)()      # 上次没改完的分类标签接着改
 
 
 WINDOW = 7                 # 平时回看几天
