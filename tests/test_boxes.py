@@ -413,9 +413,10 @@ class 编号(unittest.TestCase):
     C = {"account": "a@x.test", "mail": {"kind": "outlook"}, "boxes": [{"account": "b@163.com", "mail": {"kind": "imap"}}, {"account": "c@qq.com", "mail": {"kind": "imap"}}]}
 
     def test_各家的编号不重叠(self):
-        with mock.patch.object(mail.osutil, "WIN", False):
-            for acc, i in ((None, 12345), ("b@163.com", imapbox.base("b@163.com") + 7), ("c@qq.com", imapbox.base("c@qq.com") + 7)):
-                self.assertEqual(accounts.owner(i, self.C)["account"], acc or "a@x.test")
+        for win, mine in ((False, 12345), (True, outwin.base("a@x.test") + 7)):             # 两种系统都要说清楚，在哪台电脑上跑结果都一样
+            with mock.patch.object(mail.osutil, "WIN", win), mock.patch.object(mail.osutil, "MAC", not win):
+                for acc, i in (("a@x.test", mine), ("b@163.com", imapbox.base("b@163.com") + 7), ("c@qq.com", imapbox.base("c@qq.com") + 7)):
+                    self.assertEqual((accounts.owner(i, self.C) or {}).get("account"), acc)
         self.assertFalse(outlook.owns("", imapbox.base("b@163.com")))
         self.assertFalse(imapbox.owns("b@163.com", outwin.base("b@163.com")))
         self.assertTrue(outwin.owns("A@x.test", outwin.base("a@x.test") + 1))
