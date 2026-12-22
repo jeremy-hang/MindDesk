@@ -109,10 +109,12 @@ class Folder(O):
         self.box.n += 1
         return Mail(self.box, self, f"NEW{self.box.n}", Sent=False)
 
-    def GetTable(self, flt):
+    def GetTable(self, flt=""):
         self.flt = flt
-        rows = sorted(self.Items.xs, key=lambda x: x.ReceivedTime, reverse=True)
-        val = lambda x, n: x.PropertyAccessor.d.get(n) if n.startswith("http") else x.__dict__.get(n)
+        self.asked = getattr(self, "asked", 0) + 1
+        at = lambda op, d: next((dt.datetime.strptime(x, "%Y-%m-%d %H:%M") for x in re.findall(r"\[ReceivedTime\] " + op + " '([^']+)'", flt)), d)
+        rows = sorted((x for x in self.Items.xs if at(">=", dt.datetime.min) <= x.ReceivedTime < at("<", dt.datetime.max)), key=lambda x: x.ReceivedTime, reverse=True)
+        val = lambda x, n: x.FlagStatus if n == outwin.FLAG else x.PropertyAccessor.d.get(n) or x.__dict__.get("Body", "")[:255] if n == outwin.BODY else "; ".join(r.Name for r in x.Recipients.xs) if n == outwin.TO_NAMES else x.PropertyAccessor.d.get(n) if n.startswith("http") else x.__dict__.get(n)
         t = O(Columns=List([O(Name=n) for n in ("EntryID", "Subject")]), EndOfTable=False, Sort=lambda *a: None)
         t.Columns = List([O(Name=n) for n in ("EntryID", "Subject", "MessageClass")], make=lambda n: O(Name=n))
 
@@ -135,7 +137,7 @@ class Box:
         other = O(StoreID="S2", GetDefaultFolder=lambda k: self.boom())
         self.ns = O(Accounts=List([O(SmtpAddress="Other@x.com", DisplayName="别的", AccountType=1, DeliveryStore=other),
                                    O(SmtpAddress="Me@x.com", DisplayName="我", AccountType=0, DeliveryStore=store)]),
-                    Categories=List(make=lambda n: O(Name=n)), GetItemFromID=self.get)
+                    Categories=List(make=lambda n: O(Name=n)), GetItemFromID=self.get, GetFolderFromID=lambda e, s: next(f for f in [*self.f.values(), self.project] if f.EntryID == e))
         self.app = O(Version="16", GetNamespace=lambda n: self.ns)
 
     def boom(self):
@@ -161,7 +163,9 @@ class 经典版Outlook(unittest.TestCase):
         outwin._meta.clear()
         outwin._known.clear()
         outwin._seen.update(at=0, key=None)
-        self.ps = [mock.patch.object(engine, "DATA", self.tmp.name), mock.patch.object(engine, "load_config", lambda: {"account": "me@x.com"}),
+        outwin._lists.clear()
+        self.here = False                                      # 模拟的人在不在用电脑
+        self.ps = [mock.patch.object(osutil, "away", lambda: not self.here), mock.patch.object(engine, "DATA", self.tmp.name), mock.patch.object(engine, "load_config", lambda: {"account": "me@x.com"}),
                    mock.patch.object(outwin, "_connect", lambda: self.box.app)]
         for p in self.ps:
             p.start()
@@ -397,6 +401,7 @@ class 经典版Outlook(unittest.TestCase):
         self.box.project.Items.xs.append(m)
         st = outwin.message_states([i])[i]
         self.assertEqual((st["folder"], st["deleted"]), ("项目", False))
+        self.box.project.Items.xs.clear()
         m.Parent = self.box.f[outwin.F_DELETED]
         self.assertTrue(outwin.message_states([i])[i]["deleted"])
 
@@ -458,6 +463,163 @@ class 经典版Outlook(unittest.TestCase):
         gate.set()
         [t.join() for t in ts]
         self.assertEqual(order, ["点", "同步", "补收"])
+
+    def test_补历史邮件_你一回来就停_离开再接着补(self):
+        for i in range(25):
+            self.inbox(f"E{i}", Subject=str(i), ReceivedTime=NOW - dt.timedelta(minutes=i))
+        got, real = {}, outwin._msg
+
+        def back(*a, **k):                                         # 读到第 13 封时你回来了
+            back.n += 1
+            self.here = self.here or back.n == 13
+            return real(*a, **k)
+        back.n = 0
+
+        def go():
+            with outwin.low():
+                for b in outwin.iter_new("inbox", got, 30):
+                    got.update((m["id"], m["time"]) for m in b)
+        with mock.patch.object(outwin, "_msg", back):
+            with self.assertRaises(outwin.Later):
+                go()
+            self.assertEqual((len(got), back.n), (13, 13))          # 正在读的那封读完就停，读到的都留下
+            n = self.box.f[outwin.F_INBOX].asked
+            with self.assertRaises(outwin.Later):                  # 你在用：连列表都不去问
+                go()
+            self.assertEqual((back.n, self.box.f[outwin.F_INBOX].asked), (13, n))
+            self.assertEqual(len(outwin._heads("inbox", 30)), 25)   # 平时的同步照常
+            self.here = False
+            go()
+        self.assertEqual((len(got), back.n), (25, 25))              # 接着补，不重读
+        self.assertIn("_load" + outwin.HISTORY, outwin.TIMES)
+
+    def test_补全附件时你回来了_不能把没读的当成读过(self):
+        for i in range(3):
+            self.inbox(f"E{i}", Subject=str(i))
+        ms = [m for b in outwin.iter_folder("inbox", 7, with_body=False) for m in b]
+        real = outwin._msg
+
+        def back(*a, **k):
+            self.here = True
+            return real(*a, **k)
+        with mock.patch.object(outwin, "_msg", back), outwin.low(), self.assertRaises(outwin.Later):
+            outwin.fill(ms)
+
+    def test_你在Outlook里打字时_等手停下来再读_但不会一直等(self):
+        for i in range(4):
+            self.inbox(f"E{i}", Subject=str(i))
+        rows, clock, idle = outwin._heads("inbox", 7), [0.0], [0.0]
+        slept = lambda s: clock.__setitem__(0, clock[0] + s)
+        with mock.patch.object(outwin, "_using", lambda: True), mock.patch.object(osutil, "idle_seconds", lambda: idle[0]), \
+                mock.patch.object(outwin.time, "sleep", slept), mock.patch.object(outwin.time, "monotonic", lambda: clock[0]):
+            self.assertEqual(len(outwin._load(rows, 100, True)), 4)
+            self.assertTrue(15 < clock[0] < 18, clock)                # 一直在打字：每封最多等 4 秒
+            clock[0], idle[0] = 0.0, 5.0
+            outwin._load(rows, 100, True)
+            self.assertLess(clock[0], 0.1)                            # 手停着：不用等
+            clock[0], idle[0] = 0.0, 0.0
+            with mock.patch.object(outwin, "WAIT_JOB", 6):
+                outwin._load(rows, 100, True)
+            self.assertLess(clock[0], 7)                              # 一件事里等的总时间有上限，不会等到超时
+
+    def test_没有新邮件时_不重新翻列表(self):
+        f = self.box.f[outwin.F_INBOX]
+        mark = lambda n, t: f.__dict__.update(PropertyAccessor=Props(d={outwin.P + "36020003": n, outwin.P + "36030003": 0, outwin.P + "670A0040": t}))
+        self.inbox("E1")
+        mark(1, 1)
+        a = outwin.recent_ids("inbox", 20)
+        n = f.asked
+        self.assertEqual((outwin.recent_ids("inbox", 20), f.asked), (a, n))
+        self.inbox("E2", ReceivedTime=NOW + dt.timedelta(minutes=1))
+        mark(2, 2)
+        self.assertEqual(len(outwin.recent_ids("inbox", 20)), 2)            # 来了新的：马上看得到
+        with mock.patch.object(outwin.time, "time", lambda t=outwin.time.time: t() + 700):
+            n = f.asked
+            outwin.recent_ids("inbox", 20)
+            self.assertEqual(f.asked, n + 1)                              # 隔久了总会核对一次
+
+    def test_查状态只翻需要的那几天_移走的不反复打开(self):
+        f = self.box.f[outwin.F_INBOX]
+        a, b = self.inbox("E1", ReceivedTime=NOW - dt.timedelta(days=2)), self.inbox("E2", ReceivedTime=NOW - dt.timedelta(days=60))
+        ids = [x[0] for x in outwin._heads("inbox", 90)]
+        a.FlagStatus = 1
+        again = lambda: (outwin._seen.update(at=0), outwin.message_states(ids))[1]
+        self.assertEqual([again()[i]["flag"] for i in ids], ["completed", "not flagged"])
+        self.assertIn(f"{NOW - dt.timedelta(days=100):%Y-%m-%d}", f.flt)
+        outwin._seen.update(at=0)
+        outwin.message_states(ids[:1])
+        self.assertIn(f"{NOW - dt.timedelta(days=8):%Y-%m-%d}", f.flt)
+        with outwin._DB() as d:                                           # 旧版留下的编号没有时间：看一次全部，以后就知道了
+            d.execute("UPDATE items SET at=NULL")
+        again()
+        self.assertEqual(f.flt, "")
+        again()
+        self.assertIn("ReceivedTime", f.flt)
+        f.Items.xs.remove(b)                                              # 归档到别的文件夹
+        b.Parent = self.box.project
+        self.box.project.Items.xs.append(b)
+        opened, get = [], self.box.get
+        self.box.ns.GetItemFromID = lambda e, s: (opened.append(e), get(e, s))[1]
+        self.assertEqual(again()[ids[1]]["folder"], "项目")
+        n = len(opened)
+        self.assertGreater(n, 0)
+        b.FlagStatus = 1                                                  # 以后不再打开它，状态变了照样马上知道
+        self.assertEqual(([again()[ids[1]][k] for k in ("folder", "flag")], len(opened)), (["项目", "completed"], n))
+        self.box.project.Items.xs.remove(b)                               # 又被删掉了：找得到新位置
+        b.Parent = self.box.f[outwin.F_DELETED]
+        self.assertTrue(again()[ids[1]]["deleted"])
+
+    def test_收件箱没动过就不重新取状态_你点同步时照样取(self):
+        f = self.box.f[outwin.F_INBOX]
+        mark = lambda t: f.__dict__.update(PropertyAccessor=Props(d={outwin.P + "36020003": 1, outwin.P + "36030003": 0, outwin.P + "670A0040": t}))
+        self.inbox("E1")
+        mark(1)
+        ids = outwin.recent_ids("inbox", 5)
+        outwin.message_states(ids)
+        n = f.asked
+        with mock.patch.object(outwin.time, "time", lambda t=outwin.time.time: t() + 200):
+            outwin.message_states(ids)
+            self.assertEqual(f.asked, n)
+            mark(2)                                                       # 有人动过
+            outwin.message_states(ids)
+            self.assertEqual(f.asked, n + 1)
+        with mock.patch.object(outwin.time, "time", lambda t=outwin.time.time: t() + 300), mock.patch.dict(outwin._user, {"on": True}):
+            outwin.message_states(ids)
+            self.assertEqual(f.asked, n + 2)
+
+    def test_历史邮件按列表收_一封都不打开(self):
+        self.inbox("E1", Subject="例会纪要", SenderName="王工", Body="要点" * 300, ReceivedTime=NOW - dt.timedelta(days=20))
+        self.inbox("E2", Subject="太新", ReceivedTime=NOW)
+        self.box.put(outwin.F_SENT, "S1", Subject="报价", Body="见附件", ReceivedTime=NOW - dt.timedelta(days=20), Recipients=List([person("a@x.com", 1, "李雷"), person("b@x.com", 1, "韩梅")]))
+        span = NOW - dt.timedelta(days=30), NOW - dt.timedelta(days=15)
+        with mock.patch.object(outwin, "_msg", side_effect=AssertionError("不该打开")):
+            m, = outwin.outline("inbox", *span)
+            s, = outwin.outline("sent", *span)
+        self.assertEqual((m["subject"], m["sender_name"], len(m["body"]), m["partial"]), ("例会纪要", "王工", 255, True))
+        self.assertEqual((s["subject"], s["to_names"], s["body"]), ("报价", ["李雷", "韩梅"], "见附件"))
+        self.assertEqual(len(outwin.fill([m], 6000)[0]["body"]), 600)       # 要看的时候再读全文
+        real = Folder.GetTable
+
+        def shy(f, flt=""):                                                 # 有的邮箱列表里取不到正文
+            t = real(f, flt)
+            arr = t.GetArray
+            t.GetArray = lambda n: self.box.boom() if any(c.Name == outwin.BODY for c in t.Columns.xs) else arr(n)
+            return t
+        with mock.patch.object(Folder, "GetTable", shy):
+            self.assertEqual([(x["subject"], x["body"]) for x in outwin.outline("inbox", *span)], [("例会纪要", "")])
+
+    def test_旧版的编号表能接着用(self):
+        import sqlite3
+        with outwin._DB() as d:
+            p = d.execute("PRAGMA database_list").fetchone()[2]
+        os.remove(p)
+        outwin._ready.clear()
+        c = sqlite3.connect(p)
+        c.executescript("CREATE TABLE items(id INTEGER PRIMARY KEY AUTOINCREMENT, entry TEXT UNIQUE, store TEXT, mid TEXT, lost TEXT); INSERT INTO items(id, entry, store) VALUES(77, 'E1', 'S1');")
+        c.commit(), c.close()
+        self.inbox("E1", Subject="旧的")
+        self.assertEqual([x[0] for x in outwin._heads("inbox", 7)], ["77"])
+        self.assertEqual(outwin.message_states(["77"])["77"]["folder"], "收件箱")
 
     def test_禁止的指令一律拦截(self):
         m = outwin._Safe(self.inbox("E1"))

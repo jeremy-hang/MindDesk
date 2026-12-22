@@ -148,6 +148,65 @@ class 自动发送(unittest.TestCase):
         autorules.set_route(self.rid, "a", ["x@test.cn"])
         self.assertFalse(autorules.sends(self.cfg, next(r for r in self.cfg["auto_rules"] if r["id"] == self.rid)))
 
+    def test_本人看着改好的收件人_自动发送不用重新打开(self):
+        self.split()
+        r = lambda: next(x for x in self.cfg["auto_rules"] if x["id"] == self.rid)
+        old = dict(r()["send_to"])
+        keep = {"to": ["X@test.cn"], "cc": ["c@test.cn"]}
+        x = autorules.set_route(self.rid, "a", ["x@test.cn"], ["c@test.cn"], keep=keep)
+        self.assertEqual((x["send"], x["send_off"], autorules.sends(self.cfg, r())), (True, False, True))
+        self.assertEqual(r()["send_to"], dict(old, a={"to": ["x@test.cn"], "cc": ["c@test.cn"]}))       # 只有这一份换了，别的不动
+        self.assertTrue(autorules.set_route(self.rid, "b", off=True)["send"])                         # 少发一份不用重新核对
+        self.assertNotIn("b", r()["send_to"])
+        x = autorules.set_route(self.rid, "a", ["y@test.cn"], keep=keep)                               # 看到的和存的对不上：关掉，写明原因
+        self.assertEqual((x["send_off"], r()["send_off"], "send_to" in r()), (True, "to", False))
+        x = autorules.set_route(self.rid, "a", ["x@test.cn"], ["c@test.cn"], keep=keep)                 # 本来就关着：不会因为改收件人自己打开
+        self.assertEqual((x["send"], x["send_off"], autorules.sends(self.cfg, r())), (False, False, False))
+
+    def test_整封转发_本人换了收件人不用重新打开_换条件要(self):
+        self.on()
+        x = autorules.edit(self.rid, to=["li@test.cn"], keep={"to": ["li@test.cn"], "cc": []})
+        self.rid = x["id"]
+        self.assertEqual((x["send"], self.rule()["send_to"]), (True, {"": {"to": ["li@test.cn"], "cc": []}}))
+        x = autorules.edit(self.rid, keyword="数据", to=["li@test.cn"], keep={"to": ["li@test.cn"], "cc": []})
+        self.rid = x["id"]
+        self.assertEqual((x["send"], x["send_off"], self.rule()["send_off"]), (False, True, "cond"))
+        self.cfg["auto_rules"][0]["to"] = ["wang@test.cn"]
+        self.on()
+        self.assertNotIn("send_off", self.rule())
+
+    def test_AI改的收件人_一定要重新打开(self):
+        self.split()
+        x = autorules.apply(self.rid, {"routes": [{"group": "a", "to": ["x@test.cn"], "cc": [], "keep": {"to": ["x@test.cn"], "cc": []}}]})
+        self.assertTrue(x["send_off"])
+        self.assertFalse(autorules.sends(self.cfg, next(r for r in self.cfg["auto_rules"] if r["id"] == self.rid)))
+
+    def test_页面上打开自动发送_一份有好几个收件人也能打开(self):
+        import re
+        import shutil
+        import subprocess
+        with open(os.path.join(os.path.dirname(web.__file__), "static", "app.js"), encoding="utf-8") as f:
+            js = f.read()
+        # 能多收一个参数的函数，不能直接交给 some / filter 这些：它们会把第几个也传进去
+        two = {m[1] for m in re.finditer(r"(?:^function |^const |,)([\w$]+)=?\(\w+,\w+[^()]*\)(?:=>|\{)", "\n".join(x for x in js.split("\n") if x.startswith(("const ", "function "))), re.M)}
+        self.assertIn("isExt", two)
+        self.assertEqual([n for n in re.findall(r"\.(?:some|every|filter|find|findIndex|flatMap)\(([\w$]+)\)", js) if n in two], [])
+        if not shutil.which("node"):
+            self.skipTest("没有 node")
+        line = lambda head: next(x for x in js.split("\n") if x.startswith(head))
+        fn = js[js.index("async function ruSendOn"):js.index("async function ruDel")]
+        code = "\n".join([line("const myDom="), line("const ruTo="), fn]) + """
+const D={my_email:'me@x.com',allow_send:true,auto_send:true},x={id:'r',action:'split',sender:'su@x.com',kw:'周报',send:false};
+const G=[{name:'甲',to_e:['a@x.com','b@x.com','c@out.com'],cc_e:['d@x.com','e@x.com']},{name:'乙',to_e:['f@x.com'],cc_e:[]}];
+let CFG,view='rules',RU={hist:{r:{plan:{groups:G}}}},asked='',sent=null;
+const ruCur=()=>x,nameOf=()=>'',load=()=>{},rulesDraw=()=>{},toast=()=>{},post=async()=>({ok:true}),ruOp=async b=>(sent=b,{ok:true});
+let yes=false;const uiConfirm=async m=>(asked=m,yes),toastBack=()=>{};
+(async()=>{await ruSendOn({checked:true});if(asked||!sent||sent.seen['甲'].to.length!==3)throw Error('点一下就该打开，不弹窗 '+asked);
+sent=null;D.auto_send=false;const el={checked:true};await ruSendOn(el);if(sent||el.checked||!asked)throw Error('总开关没开过，要先说明一次');
+yes=true;await ruSendOn({checked:true});if(!sent)throw Error('允许后该打开');console.log('ok')})().catch(e=>{console.error(e);process.exit(1)})"""
+        r = subprocess.run(["node", "-e", code], capture_output=True, text=True, encoding="utf-8")
+        self.assertEqual(r.stdout.strip(), "ok", r.stderr[-600:])
+
     def test_拆得有疑问_说得出原因(self):
         f = lambda n, **k: dict({"name": n, "rows": 3, "how": "从《总表》拆出 3 行", "warn": ""}, **k)
         base = {"recommend": "split", "held": [], "needs_review": False, "restrict": None,

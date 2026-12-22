@@ -314,8 +314,7 @@ def set_mail(rid, quote=None, tpl=None):
             r["quote"] = bool(quote)
         off = bool(r.get("send")) and r["send"] != _sig(r)
         if off:
-            r.pop("send", None)
-            r.pop("send_to", None)
+            _stop_send(r, "mail")
         engine.save_config(cfg)
     return {"id": rid, "send_off": off}
 
@@ -367,8 +366,8 @@ def add(action, msg_id=None, sender="", keyword="", to=None, example="", cc=None
     return {"id": rid if runs else lr["id"]}
 
 
-def edit(rid, keyword=None, action=None, to=None, cc=None):
-    """改关键词、动作或收件人：换成新的一条，执行记录和开关状态带过去。"""
+def edit(rid, keyword=None, action=None, to=None, cc=None, keep=None):
+    """改关键词、动作或收件人：换成新的一条，执行记录和开关状态带过去。keep 是本人在界面上看着改好的收件人，见 set_route。"""
     cfg = engine.load_config()
     ar = next((x for x in cfg.get("auto_rules") or [] if x["id"] == rid), None)
     lr = next((x for x in cfg.get("learned_rules") or [] if x.get("id") == rid), None)
@@ -387,6 +386,7 @@ def edit(rid, keyword=None, action=None, to=None, cc=None):
             update(rid, delete=True)
         except ValueError:
             pass                                      # 同一类的旧的已经被新的替换掉了
+    was, now = bool(ar and sends(cfg, ar)), False
     with engine._lock:
         cfg = engine.load_config()
         n = next((x for x in cfg.get("auto_rules") or [] if x["id"] == new["id"]), None)
@@ -394,7 +394,13 @@ def edit(rid, keyword=None, action=None, to=None, cc=None):
             n.update(runs=ar.get("runs") or 0, last=ar.get("last"), on=ar.get("on", True), created=ar.get("created") or n["created"],
                      **({"route": ar["route"]} if ar.get("route") and n.get("action") == "split" else {}),
                      **({"ai_match": ar["ai_match"]} if "ai_match" in ar else {}),
-                     **({k: ar[k] for k in ("send", "send_to") if k in ar} if ar.get("send") and ar["send"] == _sig(n) else {}))      # 管哪些邮件、发给谁都没变才带过去
+                     **({k: ar[k] for k in ("send", "send_to", "send_off") if k in ar} if (ar.get("send") or _sig(n)) == _sig(n) else {}))      # 管哪些邮件、发给谁都没变才带过去
+            if was and not n.get("send"):
+                if act == "forward_to" and _same_to(keep, n) and _sig(dict(n, to=ar.get("to"), cc=ar.get("cc"))) == ar["send"]:      # 只换了收件人，本人看着改的
+                    n["send"], n["send_to"] = _sig(n), {"": {"to": _low(n["to"]), "cc": _low(n["cc"])}}
+                elif act in SEND_ACTS:
+                    n["send_off"] = ("cond" if _sig(dict(n, to=[], cc=[])) != _sig(dict(ar, to=[], cc=[])) else "to")
+            now = sends(cfg, n)
             engine.save_config(cfg)
     if new["id"] != rid:                              # 以前自动处理过 / AI 认出的邮件，记到新的这条下面
         with engine._lock:
@@ -404,7 +410,7 @@ def edit(rid, keyword=None, action=None, to=None, cc=None):
                     if m.get(f) == rid:
                         m[f] = new["id"]
             engine.save_state(st)
-    return new
+    return dict(new, send=now, send_off=was and not now)
 
 
 def set_ai_match(rid, on):
@@ -488,6 +494,18 @@ def _low(v):
     return sorted({str(e).strip().lower() for e in v or [] if str(e).strip()})
 
 
+def _stop_send(r, why):
+    """改了要紧的内容，自动发送关掉，并记下原因：to 收件人、cond 条件、mail 邮件内容。界面上会一直写着，直到重新打开。"""
+    r.pop("send_to", None)
+    if r.pop("send", None):
+        r["send_off"] = why
+
+
+def _same_to(a, b):
+    """两份收件人、抄送是不是一样。"""
+    return isinstance(a, dict) and all(_low(a.get(k)) == _low(b.get(k)) for k in ("to", "cc"))
+
+
 def sends(cfg, r):
     """这条现在会不会直接发出。"""
     return bool(cfg.get("allow_send_after_confirm") and cfg.get("allow_auto_send") and r.get("send") and r["send"] == _sig(r))
@@ -510,8 +528,8 @@ def set_send(rid, on, seen=None):
         r = next((x for x in cfg.get("auto_rules") or [] if x["id"] == rid), None)
         if not r:
             raise ValueError("这一条已经不在了，请刷新")
-        r.pop("send", None)
-        r.pop("send_to", None)
+        for k in ("send", "send_to", "send_off"):
+            r.pop(k, None)
         if on is True:
             if not (cfg.get("allow_send_after_confirm") and cfg.get("allow_auto_send")):
                 raise ValueError("先到「设置 → 安全」打开「允许自动发送」")
@@ -859,14 +877,15 @@ def ai_edit(rid, text):
 
 def apply(rid, ch):
     """应用一组修改（AI 给的或界面上的）：先改每一份的收件人，再改关键词 / 动作 / 转发对象（改这些会换成新的一条，改过的收件人跟着带过去）。"""
-    ch = ch or {}
+    ch, on = ch or {}, lambda i: sends(engine.load_config(), _rule(i))
+    was = on(rid)
     for x in ch.get("routes") or []:
         set_route(rid, x.get("group"), x.get("to"), x.get("cc"), bool(x.get("off")), bool(x.get("reset")))
     if isinstance(ch.get("quote"), bool) and _rule(rid).get("action") == "forward_to":
         set_mail(rid, quote=ch["quote"])
     if any(k in ch for k in ("keyword", "action", "to", "cc")):
-        return edit(rid, ch.get("keyword"), ch.get("action"), ch.get("to"), ch.get("cc"))
-    return {"id": rid}
+        rid = edit(rid, ch.get("keyword"), ch.get("action"), ch.get("to"), ch.get("cc"))["id"]
+    return {"id": rid, "send_off": was and not on(rid)}
 
 
 def match_preview(sender, keyword, limit=5):
@@ -942,12 +961,13 @@ def plan(action, h, to=None, cc=None, rid=None):
                 ce = list(dict.fromkeys((t.get("cc") or [] if cfg.get("relay_cc_default") else []) + extra))
             else:
                 te, ce = list(d["to"]), list(d["cc"])
+            base = te, ce                                             # 没单独改过时发给谁
             own = route.get(g) if g else None
             if own:                                                   # 这条自动化里单独改过这一份
                 te, ce = list(own.get("to") or []), list(own.get("cc") or [])
             name = g or "、".join(nm(e) for e in te)
             out.setdefault(name, {"name": name, "to": [nm(e) for e in te], "cc": [nm(e) for e in ce], "to_e": te, "cc_e": ce,
-                                  "files": d["files"], "own": bool(own), "off": bool(own and own.get("off"))})
+                                  "files": d["files"], "own": bool(own), "off": bool(own and own.get("off")), "base_to": base[0], "base_cc": base[1]})
     return {"groups": list(out.values()), "from": {"id": last["id"], "subject": last["subject"], "time": last["time"]}}
 
 
@@ -971,14 +991,18 @@ def addrs(vals):
     return list(dict.fromkeys(out))
 
 
-def set_route(rid, group, to=None, cc=None, off=False, reset=False):
-    """拆分时某一份发给谁、抄送谁、发不发，只对这条自动化生效（不改联系人里的分组）。reset=True 回到按联系人。"""
+def set_route(rid, group, to=None, cc=None, off=False, reset=False, keep=None):
+    """拆分时某一份发给谁、抄送谁、发不发，只对这条自动化生效（不改联系人里的分组）。reset=True 回到按联系人。
+    keep：本人在界面上看着改好的 {"to", "cc"}。和存下来的完全一样，就算这一份核对过了，自动发送不用关；AI 改的不带它，照旧要重新打开。"""
     group = str(group or "").strip()
     if not group:
         raise ValueError("缺少是哪一份")
     to_, cc_ = ([], []) if reset or off else (addrs(to), addrs(cc))
     if not reset and not off and not to_:
         raise ValueError("收件人不能空；这份不想发，就选「这份不发」")
+    if reset and keep:
+        g = next((g for g in plan("split", history(rid, limit=60), rid=rid)["groups"] if g["name"] == group), None)
+        to_, cc_ = (g["base_to"], g["base_cc"]) if g else ([], [])
     with engine._lock:
         cfg = engine.load_config()
         r = next((x for x in cfg.get("auto_rules") or [] if x["id"] == rid), None)
@@ -990,10 +1014,19 @@ def set_route(rid, group, to=None, cc=None, off=False, reset=False):
         else:
             route[group] = {"to": to_, "cc": [e for e in cc_ if e not in to_], **({"off": True} if off else {})}
         r["route"] = route
-        r.pop("send", None)                        # 改了发给谁：直接发出要重新核对、重新打开
-        r.pop("send_to", None)
+        was = sends(cfg, r)
+        ok = {k: v for k, v in (r.get("send_to") or {}).items() if k != group}
+        if not off and to_ and _same_to(keep, {"to": to_, "cc": [e for e in cc_ if e not in to_]}):
+            ok[group] = {"to": _low(keep["to"]), "cc": _low(keep.get("cc"))}
+        if was and ok and (off or group in ok):
+            r["send_to"] = ok
+        else:                                      # 没有本人看过的：直接发出要重新核对、重新打开
+            _stop_send(r, "to")
+        now = sends(cfg, r)
         engine.save_config(cfg)
-    return route
+    if was and now:
+        engine.log(f"自动化 {rid} 改了「{group}」发给谁，自动发送还开着")
+    return {"id": rid, "send": now, "send_off": was and not now}
 
 
 def apply_route(items, route):
@@ -1058,7 +1091,7 @@ def view():
         act = r.get("action", "split")
         items.append({"id": r["id"], "action": act, "label": ACTIONS[act][0].replace("{to}", "、".join(names.get(e, e) for e in r.get("to") or [])),
                       "who": r.get("sender_name") or names.get(r.get("sender") or "", r.get("sender") or ""), "sender": r.get("sender") or "",
-                      "example": r.get("example") or r.get("key"), "kw": r.get("kw") or r.get("example"), "to": r.get("to") or [], "cc": r.get("cc") or [], "on": r.get("on", True), "src": "user", "runs": r.get("runs") or 0, "wait": wait.get(r["id"], 0), "ai_match": r.get("ai_match", True), "send": sends(cfg, r), "quote": r.get("quote", True), "tpl": r.get("tpl") or "", "send_to": r.get("send_to") or {},
+                      "example": r.get("example") or r.get("key"), "kw": r.get("kw") or r.get("example"), "to": r.get("to") or [], "cc": r.get("cc") or [], "on": r.get("on", True), "src": "user", "runs": r.get("runs") or 0, "wait": wait.get(r["id"], 0), "ai_match": r.get("ai_match", True), "send": sends(cfg, r), "quote": r.get("quote", True), "tpl": r.get("tpl") or "", "send_to": r.get("send_to") or {}, "send_off": r.get("send_off") or "",
                       "last": r.get("last"), "time": r.get("created") or ""})
         if items[-1]["send"]:
             items[-1]["label"] = items[-1]["label"].replace("放进草稿箱", "直接发出")

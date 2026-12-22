@@ -24,9 +24,17 @@ def extra(topic, cfg, mem=None):
 
 
 def ask(ai, system, context, hello, history, **kw):
-    """带上原始资料和最近十轮对话，问一次，拿回 JSON。"""
+    """带上原始资料和最近十轮对话，问一次，拿回 JSON。
+    「出错了」是界面上给用户看的，不给 AI 看；去掉后连着的几句合成一句，你说「继续」它就知道继续什么。"""
     msgs = [{"role": "system", "content": system}, {"role": "user", "content": context}, {"role": "assistant", "content": hello}]
-    return llm.ask_json(ai, msgs + [{"role": h["role"], "content": h["content"]} for h in history[-10:] if h.get("content")], **kw)
+    talk = [h for h in history if h.get("content") and not (h.get("role") == "assistant" and h["content"].startswith("出错了："))]
+    for h in talk[-10:]:
+        if h["role"] == "user" and msgs[-1]["role"] == "user":
+            msgs[-1]["content"] += "\n" + h["content"]
+        else:
+            msgs.append({"role": h["role"], "content": h["content"]})
+    kw.setdefault("effort", "low")                  # 要的是结果，不用想太久
+    return llm.ask_json(ai, msgs, **kw)
 
 
 def tidy(body):

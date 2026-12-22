@@ -11,7 +11,7 @@ import importlib
 
 from . import accounts, osutil
 from .accounts import using  # noqa: F401
-from .outlook import SafetyViolation  # noqa: F401
+from .outlook import Later, SafetyViolation  # noqa: F401
 
 KINDS = {"outlook": "outlook", "imap": "imapbox", "demo": "demobox"}          # 设置里的写法 → 模块
 
@@ -54,8 +54,35 @@ def blocked():
 
 
 def low():
-    """不着急的后台任务包在里面：让着同步和你点的操作（Windows 的 Outlook 一次只能做一件事）。"""
+    """不着急的后台任务包在里面：让着同步和你点的操作（Windows 的 Outlook 一次只能做一件事）。你回来用电脑时会抛出 Later。"""
     return getattr(_outlook(), "low", contextlib.nullcontext)()
+
+
+def only_away():
+    """补历史邮件时，每一批之前调用：要经过本机 Outlook 的，你在用电脑就先停下（抛出 Later）。直接连邮箱的不经过 Outlook，不用等。"""
+    if kind() == "outlook" and not osutil.away():
+        raise Later("你正在用电脑，等你离开时再接着补")
+
+
+def marks():
+    """现在这个邮箱的变动记号（只有 Windows 的 Outlook 给得出）；没有就是空的。"""
+    return getattr(backend(), "marks", dict)()
+
+
+def tells():
+    """能不能很快看出「你刚发了信、标了旗」。能的话，状态一变就核对；不能的照旧每次同步时核对。"""
+    return hasattr(_outlook(), "marks")
+
+
+def outline(folder, since, until):
+    """一段时间里的邮件列表，一封都不打开。不支持成批取的（Mac）就是 None。"""
+    f = getattr(backend(), "outline", None)
+    return f(folder, since, until) if f else None
+
+
+def in_use():
+    """你正在用 Outlook：不着急的同步先等等（只有 Windows 看得出来）。"""
+    return getattr(_outlook(), "in_use", lambda: False)()
 
 
 def labels_left():
@@ -88,9 +115,9 @@ def due_reminders():
     return out
 
 
-def fill(msgs):
-    """列表里只有标题的邮件，补全附件和收件人。"""
-    return getattr(backend(), "fill", lambda x: x)(msgs)
+def fill(msgs, size=3000):
+    """列表里只有标题的邮件，补全正文、附件和收件人。"""
+    return getattr(backend(), "fill", lambda x, n: x)(msgs, size)
 
 
 def user_sync(run):

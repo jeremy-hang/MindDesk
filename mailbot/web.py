@@ -211,13 +211,13 @@ def _p_rules(body):
     elif op == "find":
         r = autorules.find(str(body.get("msg_id") or ""))
     elif op == "edit":
-        r = autorules.edit(str(body.get("id") or ""), body.get("keyword"), body.get("action"), body.get("to"), body.get("cc"))
+        r = autorules.edit(str(body.get("id") or ""), body.get("keyword"), body.get("action"), body.get("to"), body.get("cc"), keep=body.get("keep"))
     elif op == "history":
         r = autorules.detail(str(body.get("id") or "") or None, str(body.get("sender") or ""), str(body.get("keyword") or ""),
                              str(body.get("action") or ""), body.get("to") or [], body.get("cc") or [])
     elif op == "route":
         r = autorules.set_route(str(body.get("id") or ""), body.get("group"), body.get("to") or [], body.get("cc") or [],
-                                bool(body.get("off")), bool(body.get("reset")))
+                                bool(body.get("off")), bool(body.get("reset")), keep=body.get("keep"))
     elif op == "mail":
         r = autorules.set_mail(str(body.get("id") or ""), body.get("quote"), body.get("tpl"))
     elif op == "ai_match":
@@ -2250,19 +2250,59 @@ def _library_bg():
         _bg(library.background)
 
 
+_KB_ONE = threading.Lock()
+
+
 def _kb_backfill():
-    """第一次（或上次 Outlook 没开没补成）：把过去半年邮件里的会议纪要补进资料。"""
-    cfg, st = engine.load_config(), engine.load_state()
-    if all(st.get("kb_backfill" + accounts.tag(b, cfg)) for b in accounts.each(cfg)) or not cfg.get("setup_done") or not mail.outlook_running() or mail.blocked():
+    """第一次（或上次没补完）：把过去半年邮件里的会议纪要补进资料。同一时间只跑一个。"""
+    if not _KB_ONE.acquire(blocking=False):
+        return
+    try:
+        _kb_fill()
+    finally:
+        _KB_ONE.release()
+
+
+def _kb_left(cfg):
+    st = engine.load_state()
+    return not all(st.get("kb_backfill" + accounts.tag(b, cfg)) for b in accounts.each(cfg))
+
+
+def _kb_fill():
+    cfg = engine.load_config()
+    if not _kb_left(cfg) or not cfg.get("setup_done") or not mail.outlook_running() or mail.blocked():
         return
     try:
         from . import kb
         kb.backfill()
+    except mail.Later:                                      # 你回来用电脑了，下次离开时接着补
+        pass
     except Exception as e:
         engine.log(f"补收会议纪要失败：{e}")
 
 
 _PEEK = {"at": 0}
+_HISTORY = {"next": 0}
+
+
+def _history():
+    """你离开电脑时，接着补还没补完的历史邮件和会议纪要；你一回来就停。十分钟最多起一次。"""
+    if time.time() < _HISTORY["next"] or not osutil.away() or engine.SCAN_STATUS.get("running"):
+        return
+    from . import library
+    cfg = engine.load_config()
+    if not cfg.get("setup_done") or not mail.outlook_running() or mail.blocked() or not (library.left(cfg) or _kb_left(cfg)):
+        return
+    _HISTORY["next"] = time.time() + 600
+    _bg(lambda: (_kb_backfill(), _library_bg()))
+
+
+def _outline():
+    """历史邮件先按列表收进来，马上就能搜到。成批取、一封都不打开；你正在用 Outlook 就等会儿。"""
+    from . import library
+    cfg = engine.load_config()
+    if cfg.get("setup_done") and library.outline_left(cfg) and mail.outlook_running() and not mail.blocked() and not mail.in_use() and not engine.SCAN_STATUS.get("running"):
+        _bg(library.outline)
 
 
 def _tell_failed(cfg):
@@ -2310,6 +2350,11 @@ def _auto_sync():
         except Exception as e:
             engine.log(f"检查更新或整理记忆出错：{e}")
         try:
+            _outline()
+            _history()
+        except Exception as e:
+            engine.log(f"补收历史邮件出错：{e}")
+        try:
             cfg = engine.load_config()
             mins = int(cfg.get("sync_minutes", 30) or 0)
             if not mins or not cfg.get("setup_done") or engine.SCAN_STATUS.get("running") or mail.blocked() or time.time() < _PEEK.get("wait", 0):
@@ -2325,6 +2370,8 @@ def _auto_sync():
                 _PEEK["at"] = time.time()
                 try:
                     if not engine.has_new(cfg):
+                        if engine.touched(cfg):                 # 没有新邮件，但你刚发了信、标了旗：待办马上跟着变
+                            engine.refresh_status()
                         continue
                 except Exception as e:
                     _PEEK["at"] += 540                      # 邮箱一时连不上：10 分钟后再看，不每分钟报一次
@@ -2387,6 +2434,7 @@ def serve(port):
     _bg(sync.loop)
     _bg(engine.backfill_evidence)
     _bg(engine.daily_backup)
-    _bg(lambda: (engine.fix_asof_deadlines(), engine.migrate_actions(), engine.sync_status(), _kb_backfill(), _library_bg()))
+    _bg(lambda: (engine.fix_asof_deadlines(), engine.migrate_actions(), engine.sync_status() if not engine.load_config().get("sync_minutes", 30) or not mail.tells() else None, _library_bg()))    # Windows 的 Outlook 一分钟后由 touched 核对，不赶在开机最忙的时候
+    osutil.gentle()
     engine.log(f"看板已启动：http://127.0.0.1:{port}")
     srv.serve_forever()

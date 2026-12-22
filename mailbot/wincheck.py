@@ -114,8 +114,9 @@ def lines(got, err):
     return out
 
 
-def judge(got, about=None, times=None, tagging=False):
-    """初步判断：只列有数据支持的，写明依据。都是线索，不是结论。"""
+def judge(got, about=None, times=None, tagging=False, share=None):
+    """初步判断：只列有数据支持的，写明依据。都是线索，不是结论。
+    share：(MindDesk 平时占着 Outlook 的时间比例, 占得最多的操作, 运行了多少秒)。"""
     out, a, m = [], about or {}, got.get("memory")
     ev = (got.get("events") or ([], ""))[0]
     hang, bad = [x for x in ev if x[1] == "卡死"], [x[2] for x in ev if x[2]]
@@ -142,10 +143,12 @@ def judge(got, about=None, times=None, tagging=False):
     on = [x for x in a.get("addins") or [] if "没启用" not in x]
     if len(on) > 8:
         out.append(f"Outlook 开着 {len(on)} 个加载项，可以先停用不常用的再试")
-    slow = [(k, v) for k, v in (times or {}).items() if v["max"] > 5 and k != "_load"]
+    slow = [(k, v) for k, v in (times or {}).items() if v["max"] > 5 and not k.startswith("_load") and not k.endswith("（补历史）")]
     if slow:
         k, v = max(slow, key=lambda x: x[1]["max"])
         out.append(f"MindDesk 有的操作让 Outlook 忙了较久：{k} 最慢 {v['max']:.0f} 秒")
+    if share and share[0] > 0.05 and share[2] > 600:           # 刚启动时头一次同步占得多，不算
+        out.append(f"MindDesk 占着 Outlook 的时间偏多：占运行时间的 {share[0]:.0%}，最多的是 {share[1]}")
     if tagging:
         out.append("「给邮件打分类标签」开着，可以先关掉试试")
     return out

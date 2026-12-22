@@ -30,6 +30,8 @@ def _read_text(m):
     from . import mail
     try:
         t = mail.read_body(m["id"], 20000)
+    except mail.Later:                                         # 不是读不到，是你回来了：这封下次再读，别存下半截
+        raise
     except Exception as e:
         engine.log(f"读取纪要正文失败（{m.get('subject', '')[:30]}）：{e}")
         t = m.get("body") or ""
@@ -41,7 +43,7 @@ def capture(msgs):
     """把一批邮件里的会议纪要存进资料（已存过的跳过）。返回新存了几封。"""
     st = engine.load_state()
     have = st.get("kb_notes") or {}
-    todo = [m for m in msgs if is_minutes(m) and m["id"] not in have]
+    todo = [m for m in msgs if is_minutes(m) and (m["id"] not in have or have[m["id"]].get("partial"))]
     if not todo:
         return 0
     from . import mail
@@ -55,7 +57,7 @@ def capture(msgs):
     with engine._lock:
         st = engine.load_state()
         notes = st.setdefault("kb_notes", {})
-        notes.update({k: v for k, v in got.items() if k not in notes})
+        notes.update({k: v for k, v in got.items() if k not in notes or notes[k].get("partial")})
         for k in sorted(notes, key=lambda k: notes[k]["time"])[:-NOTES_MAX]:
             del notes[k]
         engine.save_state(st)
@@ -63,11 +65,37 @@ def capture(msgs):
     return len(got)
 
 
+def listed(msgs):
+    """从邮件列表里认出来的历史纪要：先收标题和开头一段，全文等你打开时读，或者以后补上。"""
+    got = {m["id"]: {"subject": m.get("subject", ""), "sender_name": m.get("sender_name", ""), "sender": m.get("sender", ""), "time": m["time"],
+                     "attachments": list(m.get("attachments") or []), "text": m.get("body") or "", "partial": True} for m in msgs if is_minutes(m)}
+    if got:
+        with engine._lock:
+            st = engine.load_state()
+            notes = st.setdefault("kb_notes", {})
+            notes.update({k: v for k, v in got.items() if k not in notes})
+            for k in sorted(notes, key=lambda k: notes[k]["time"])[:-NOTES_MAX]:
+                del notes[k]
+            engine.save_state(st)
+
+
+def _whole(key, r):
+    """只有开头一段的纪要，现在读全文。读不了就先用开头那段。"""
+    if not r.get("partial"):
+        return r
+    try:
+        capture([dict(r, id=key, body=r.get("text") or "", partial=True)])
+    except Exception as e:
+        engine.log(f"读会议纪要全文没有成功：{e}")
+    return (engine.load_state().get("kb_notes") or {}).get(key) or r
+
+
 def backfill(days=BACKFILL_DAYS):
-    """第一次：从 Outlook 收件箱补收过去半年的会议纪要（先只读主题，是纪要的再读正文）。成功后不再重复。"""
+    """第一次：从 Outlook 收件箱补收过去半年的会议纪要（先只读主题，是纪要的再读正文）。成功后不再重复。
+    只在你离开电脑时做，回来就停（抛出 mail.Later），下次接着补：存过的不再读。"""
     from . import mail
     cfg = engine.load_config()
-    n = 0
+    n, later = 0, None
     with mail.low():
         for one in accounts.loop(cfg, "补收会议纪要"):
             with one as b:
@@ -75,12 +103,22 @@ def backfill(days=BACKFILL_DAYS):
                 if engine.load_state().get(k):
                     continue
                 accounts.skip_closed(b)
-                for batch in mail.iter_folder(mail.inbox_expr(b["account"]), days, with_body=False, batch=100):
-                    n += capture(batch)
+                try:
+                    mail.only_away()
+                    for batch in mail.iter_folder(mail.inbox_expr(b["account"]), days, with_body=False, batch=100):
+                        got = [m for m in batch if is_minutes(m)]
+                        for i in range(0, len(got), 5):        # 几封一存，中途停下也不白读
+                            mail.only_away()
+                            n += capture(got[i:i + 5])
+                except mail.Later as e:                        # 这个邮箱下次接着补，别的邮箱照常
+                    later = e
+                    continue
                 with engine._lock:
                     st = engine.load_state()
                     st[k] = engine.now().isoformat(timespec="seconds")
                     engine.save_state(st)
+    if later:
+        raise later
     engine.log(f"资料：补收会议纪要完成，共 {n} 封")
     return n
 
@@ -230,7 +268,7 @@ def _body_only(text):
 def get_doc(kind, key):
     st = engine.load_state()
     if kind == "minutes":
-        r = (st.get("kb_notes") or {}).get(key) or {}
+        r = _whole(key, (st.get("kb_notes") or {}).get(key) or {})
         who = engine.cn_name(r.get("sender_name", ""))
         return {"title": r.get("subject") or "会议纪要", "text": r.get("text") or "", "time": r.get("time"), "who": who, "msg_id": key,
                 "in_db": key in st["messages"]}
@@ -314,6 +352,17 @@ def ask(q):
                 cand.append((sc, r.get("notes_time") or "", "meeting", dict(r, key=k)))
     cand.sort(key=lambda x: (x[0], x[1]), reverse=True)
     picked = cand[:8]
+    try:                                   # 选中的历史邮件只有标题和开头的，现在读全文
+        full = library.complete([x["id"] for _, _, kind, x in picked if kind == "mail"])
+    except Exception as e:
+        engine.log(f"问资料：读历史邮件全文失败：{e}")
+        full = {}
+    for k, (sc, t, kind, x) in enumerate(picked):
+        if kind == "mail" and x["id"] in full:
+            picked[k] = (sc, t, kind, dict(x, snippet=full[x["id"]]["body"], attachments=full[x["id"]]["attachments"]))
+        elif kind == "minutes" and x.get("partial"):
+            r = _whole(x["key"], (st.get("kb_notes") or {}).get(x["key"]) or {})
+            picked[k] = (sc, t, kind, dict(x, text=_body_only(r.get("text") or "") or x["text"]))
     docs, sources, sheets_read = [], [], 0
     from .forward import preview_path
     for n, (_, _, kind, x) in enumerate(picked, 1):

@@ -1887,7 +1887,7 @@ details.auedit>summary{cursor:pointer;list-style:none}details.auedit>summary::be
 .aup.hot{background:var(--brandSoft)}.aup.hot>i{background:var(--brand);color:#fff}.aup.hot span{color:var(--brand);font-weight:600}
 .aua{flex:none;align-self:center;color:var(--chk);font-size:16px}
 .augt{border:1px solid var(--line);border-radius:8px;overflow:hidden;font-size:12px}
-.augh,.augr{display:grid;grid-template-columns:minmax(64px,.7fr) 1.3fr 1fr 1.3fr 28px;gap:10px;padding:6px 10px;align-items:baseline}
+.augh,.augr{display:grid;grid-template-columns:minmax(64px,.6fr) minmax(0,1.3fr) minmax(0,1fr) minmax(0,1.3fr);gap:10px;padding:6px 10px;align-items:baseline}
 .augh{background:var(--panel2);color:var(--sub)}.augr{border-top:1px solid var(--line)}.augr b{font-weight:600;font-size:13px}
 .augr span{min-width:0;overflow-wrap:anywhere}.augr em{font-style:normal;color:var(--sub)}.augr em.bad{color:var(--redInk)}
 .auflow>.tipline{font-size:12px;line-height:1.6;margin-top:6px}.auflow .tipline .lnk{margin:0 3px}
@@ -1921,7 +1921,10 @@ details.auedit>summary{cursor:pointer;list-style:none}details.auedit>summary::be
 .audtl .hd{display:flex;align-items:flex-start;gap:10px}.audtl .hd .aut{flex:1}.auhdb{flex:none}
 .augr.off{color:var(--sub)}.augr.off b{text-decoration:line-through}
 .auown{font-style:normal;font-weight:500;font-size:11px;color:var(--brand);background:var(--brandSoft);border-radius:6px;padding:0 5px;margin-left:5px}
-.auedr{row-gap:8px;background:var(--panel2);align-items:center}.auedr input{width:100%;min-width:0;height:30px;font-size:12px;padding:4px 8px}
+.auedr{row-gap:8px;background:var(--panel2);align-items:center}.augt:has(.auedr){overflow:visible}.auedr>div{min-width:0}.auedr .rcp{background:var(--panel);min-height:34px;padding:3px 6px}.auedr .rcp input{min-width:70px}.auedr .rcp .dd{right:auto;width:max(100%,min(360px,80vw))}
+.auext{font-style:normal;font-size:11px;color:var(--orangeInk,var(--orange));background:var(--orangeSoft);border-radius:5px;padding:0 4px;margin-left:4px}
+.aucell{all:unset;box-sizing:border-box;min-width:0;cursor:pointer;border-radius:6px;margin:-3px -6px;padding:3px 6px;overflow-wrap:anywhere}.aucell svg{width:12px;height:12px;margin-left:5px;vertical-align:-1px;color:var(--brand);opacity:0}
+.aucell:hover{background:var(--brandSoft)}.aucell:hover svg,.aucell:focus-visible svg{opacity:1}.aucell:focus-visible{box-shadow:0 0 0 2px var(--brand)}@media(hover:none){.aucell svg{opacity:.6}}
 .auedb{grid-column:1/-1;display:flex;align-items:center;gap:10px}.auedb .sp{flex:1}.auedb .ck{display:flex;gap:5px;align-items:center;color:var(--sub);white-space:nowrap}
 
 /* 修改这条：标签在左、内容在右，一行一项，不再整行大输入框 */

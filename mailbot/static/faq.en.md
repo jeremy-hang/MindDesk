@@ -13,6 +13,18 @@ In Windows Task Manager it is `pythonw.exe` or `python.exe`, located in the Mind
 ### How do I stop it from starting at login?
 Turn off Start at login in Settings → Running & updates. MindDesk then runs only when you double-click `启动MindDesk`.
 
+### The assistant says "404" or "the answer was cut off"?
+This comes from the AI service, not from your email or attachment. MindDesk retries on its own first and only then shows the message.
+- **404**: if it normally works, the provider is probably having a temporary problem, so try again later. If it keeps happening, check the API address (it usually ends in /v1) and the model name in Settings → AI models
+- **Cut off**: the model used up its answer limit while thinking. In Settings → AI models, choose Edit and raise or clear Answer limit. This is separate from how much the model can read (its context)
+- In a hurry, you can work without AI: choose the column to split by and fill in recipients and text on the right
+
+### Updates keep failing to download?
+Updates come from GitHub, which some networks (company networks especially) block or slow down.
+1. Try again on another network, such as a phone hotspot
+2. Still failing: in Settings, open the update section and click View online. Download the new version in your browser, unzip it and double-click the start file in the new folder. It closes the old version and carries over your settings and data. Delete the old folder once everything works
+3. To find out why, export the diagnostics from Settings → Running & updates and send them to the author
+
 ### How do I uninstall it?
 Double-click `卸载MindDesk` in the MindDesk folder. It quits the app, turns off start at login, and asks whether to delete the local data. Then delete the MindDesk folder. Mail in your mailbox is not affected.
 
@@ -43,6 +55,7 @@ Then click the sync button at the bottom left of MindDesk. Auto sync resumes aft
 - Hover over the sync status at the bottom left to see the error
 
 ### Outlook is slow, or mail won't send, while MindDesk is running
+MindDesk stays out of your way: older mail is first listed by title and opening lines, so you can search it within minutes, and the full text is read when you ask about it. The rest is filled in only after you have been away from the computer for 3 minutes, and stops as soon as you return. New mail is read when your hands pause in Outlook. The first sync reads the last month of mail, so Outlook may be a little slow then. If it is still slow:
 1. Turn off "Label mail in Outlook" in Settings, General, then try again
 2. Still slow: quit MindDesk in Settings and see whether Outlook recovers. If not, MindDesk is not the cause
 3. Click "Export diagnostics" on the same page and send it to the author, with the time, what you were doing and any message shown
@@ -107,4 +120,4 @@ Mail is forwarded, or split and sent, without confirmation only if you turn on A
 - Splitting is done by software and cannot be guaranteed to be right every time
 - A sender can be impersonated, and a matching subject will still be sent
 - Some companies forbid automatic sending, especially to outside addresses. Check the rules first
-MindDesk only handles mail that matches your keywords, never AI guesses, sends at most 100 emails a day, and only to recipients you have checked. Changing the recipients, the condition or the email content means turning it on again. If a split contains unrecognised values, other people's data, mismatched row counts, a file that goes to everyone in full, or a new layout chosen by AI, the whole batch stays in drafts for you to check.
+MindDesk only handles mail that matches your keywords, never AI guesses, sends at most 100 emails a day, and only to recipients you have checked. If you change the recipients yourself, it keeps sending to the new ones once you save. Changing the condition or the email content, or letting AI make the change, means turning it on again. If a split contains unrecognised values, other people's data, mismatched row counts, a file that goes to everyone in full, or a new layout chosen by AI, the whole batch stays in drafts for you to check.

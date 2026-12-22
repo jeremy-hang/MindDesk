@@ -324,6 +324,94 @@ class 不漏邮件(unittest.TestCase):
                 self.assertEqual((set(see(app).values()), set(see(bak).values())), ({"新"}, {"旧"}))
                 self.assertEqual(sorted(os.listdir(app)), ["a.txt", "mailbot", "z.txt"])
 
+    def test_不着急的核对和补历史_不影响你用电脑(self):
+        import time
+        from mailbot import kb, library, mail, osutil, web, wincheck
+        cfg, here, clock, now = {"sync_minutes": 30, "setup_done": True}, [False], [10_000.0], {}
+        first = {"a": {"inbox": (1, 0, "t1"), "sent": (5, 0, "t1")}}
+        with mock.patch.object(engine, "_STATUS", {"at": 10_000.0, "marks": first, "since": 0.0, "owed": False}), mock.patch.object(mail, "in_use", lambda: here[0]), \
+                mock.patch.object(mail, "tells", lambda: True), mock.patch.object(engine, "_marks", lambda c: now), mock.patch.object(time, "time", lambda: clock[0]):
+            def seen(sec, inbox="t1", sent="t1"):
+                clock[0] = 10_000 + sec
+                now.update(a={"inbox": (1, 0, inbox), "sent": (5, 0, sent)})
+                return engine.touched(cfg)
+            self.assertEqual([seen(60), seen(3000)], [False, False])                   # 没人动过：不核对
+            self.assertTrue(seen(60, sent="t2"))                                       # 刚发了信：马上核对，不等半小时
+            self.assertEqual([seen(100, inbox="t2"), seen(301, inbox="t2")], [False, True])      # 收件箱有变动：最多五分钟
+            seen(302)
+            here[0] = True                                                             # 正在用 Outlook：等你停下来，但不会一直等
+            self.assertEqual([seen(400, sent="t2"), seen(900, sent="t2"), seen(1001, sent="t2")], [False, False, True])
+        ran = []
+        with mock.patch.object(web, "_bg", ran.append), mock.patch.object(engine, "load_config", lambda: cfg), mock.patch.object(mail, "outlook_running", lambda: True), \
+                mock.patch.object(mail, "blocked", lambda: False), mock.patch.object(library, "left", lambda c=None: True), mock.patch.dict(web._HISTORY, {"next": 0}), \
+                mock.patch.dict(engine.SCAN_STATUS, {"running": False}), mock.patch.object(osutil, "away", lambda: not here[0]):
+            web._history()
+            self.assertEqual(ran, [])                                                  # 人在：不补
+            here[0] = False
+            web._history(), web._history()
+            self.assertEqual(len(ran), 1)                                              # 人走了才补，不反复起
+        with mock.patch.object(osutil, "away", lambda: False):
+            with mock.patch.object(mail, "kind", lambda c=None: "outlook"), self.assertRaises(mail.Later):
+                mail.only_away()
+            with mock.patch.object(mail, "kind", lambda c=None: "imap"):
+                mail.only_away()                                                       # 不经过 Outlook 的不用等
+        with mock.patch.object(mail, "read_body", side_effect=mail.Later("回来了")), self.assertRaises(mail.Later):
+            kb._read_text({"id": "1", "body": "半截"})                                  # 停下的不能当成读到了
+        done = []
+        with mock.patch.object(engine, "load_config", lambda: cfg), mock.patch.object(library, "_fill_box", side_effect=mail.Later("回来了")), \
+                mock.patch.object(library, "enrich", lambda: done.append(1)), mock.patch.object(engine, "log", lambda s: done.append(s)):
+            library._background()
+        self.assertEqual(done, [1])                                                    # 历史先不补，已经收下的照常整理，也不当成出错
+        self.assertIn("占运行时间的 20%", "\n".join(wincheck.judge({}, {}, {}, False, (0.2, "message_states", 7200))))
+        self.assertEqual(wincheck.judge({}, {}, {}, False, (0.01, "_heads", 7200)), [])
+
+    def test_历史邮件先收列表就能搜到_问到时读全文(self):
+        import sqlite3
+        import tempfile
+        from mailbot import accounts, kb, library, mail
+        cfg = {"account": "me@x.com", "my_name": "小明", "setup_done": True, "sent_folder_id": 2, "directory": [], "groups": [], "ai": {}}
+        asked, use, read = [], [False], []
+        light = lambda i, t, s, **k: dict({"id": i, "time": t.isoformat(timespec="seconds"), "subject": s, "sender_name": "王工", "sender": "w@x.com", "to": ["me@x.com"], "cc": [], "attachments": [],
+                                           "conversation": "", "body": "开头一段", "partial": True}, **k)
+
+        def outline(folder, since, until):
+            asked.append((folder, since))
+            use[0] = len(asked) == 5                                                   # 取到一半你去用 Outlook 了
+            t = since + (until - since) / 2
+            if len(asked) == 1:
+                return [light("1", t, "设备验收安排"), light("2", t, "项目例会纪要"), light("9", t, "已经有全文的")]
+            return [light("3", t, "给客户的方案", to=[], to_names=["李雷", "小明"])] if folder == "sent" and "3" not in read else []
+
+        def fill(ms, size=3000):
+            read.extend(m["id"] for m in ms)
+            return [dict(m, body="完整的正文，验收在三号楼", attachments=["清单.xlsx"], partial=False) for m in ms]
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(library, "DB", os.path.join(d, "l.db")), mock.patch.object(library, "_ready", False), \
+                mock.patch.object(engine, "load_config", lambda: cfg), mock.patch.object(accounts, "each", lambda c=None, **k: [cfg]), mock.patch.object(accounts, "many", lambda c=None: False), \
+                mock.patch.object(accounts, "routed", lambda c=None: False), mock.patch.object(accounts, "tag", lambda b, c: ""), mock.patch.object(mail, "kind", lambda c=None: "outlook"), \
+                mock.patch.object(mail, "outline", outline), mock.patch.object(mail, "in_use", lambda: use[0]), mock.patch.object(mail, "fill", fill), \
+                mock.patch.object(mail, "read_body", lambda i, n=0: "完整的纪要"), mock.patch.object(library.time, "sleep", lambda s: None), mock.patch.object(engine, "log", lambda s: None):
+            engine.save_state({"v": 2, "messages": {}, "todos": {}})
+            library.add([dict(light("9", engine.now(), "已经有全文的"), body="全文在这", source="scan")])
+            library.outline()
+            self.assertEqual(len(asked), 5)
+            self.assertTrue(library.outline_left())
+            use[0] = False
+            library.outline()
+            self.assertFalse(library.outline_left())
+            self.assertEqual(len({x for x in asked}), len(asked))                       # 接着取，不从头来
+            self.assertEqual({f for f, _ in asked}, {"inbox", "sent"})
+            self.assertEqual([x["id"] for x in library.search("设备验收")], ["1"])         # 马上能搜到
+            self.assertEqual(library.search("给客户的方案")[0]["to"], ["李雷"])
+            self.assertEqual(library.get("9")["body"], "全文在这")                       # 有全文的不会被盖掉
+            self.assertEqual((library._times().keys(), library.have(["1", "9"]), library.stats()["pending"]), ({"9"}, {"9"}, 1))     # 全文还要补，AI 不整理半截的
+            self.assertEqual(kb.get_doc("minutes", "2")["text"], "完整的纪要")            # 纪要打开时读全文
+            self.assertNotIn("partial", engine.load_state()["kb_notes"]["2"])
+            read.clear()
+            library.complete(["1", "9"])
+            self.assertEqual((read, library.get("1")["attachments"], [x["id"] for x in library.search("三号楼")]), (["1"], ["清单.xlsx"], ["1"]))
+            library.complete(["1"])
+            self.assertEqual(read, ["1"])                                               # 读过一次就存下来
+
     def test_更新在后台做_慢了会停_重复点接着看进度(self):
         import threading
         import time
@@ -351,6 +439,101 @@ class 不漏邮件(unittest.TestCase):
         self.assertEqual((update.JOB["text"], update.JOB["pct"]), ("正在下载 25%，大约还要 3 分钟", 25))
         update.JOB.update(state="", text="", pct=None)
         self.assertEqual(update._need(b"a>=1\r\nb\r\n"), update._need(b"# x\na>=1\nb\n"))
+
+    def test_更新下载断了接着下_连不上就换地址_收坏了不装(self):
+        import hashlib
+        import http.client
+        import urllib.error
+        from mailbot import update
+        data = b"PK" + bytes(range(256)) * 1000                                        # 256 KB
+        asked, logs = [], []
+
+        def server(plan, pack=data):
+            """plan：每次连接收到多少就断开；None 是收完，异常是连不上。"""
+            left = list(plan)
+
+            def urlopen(req, timeout=0):
+                at = int((req.get_header("Range") or "bytes=0-")[6:-1])
+                kind = {"api.github.com": "接口", "codeload.github.com": "码", "github.com": "包"}[req.host]
+                self.assertEqual(req.get_header("Accept") == "application/octet-stream", kind == "接口")
+                asked.append((kind, at))
+                what = left.pop(0)
+                if isinstance(what, Exception):
+                    raise what
+                at = at if kind != "码" else 0                                          # 源码包的地址不支持接着下
+                body, r = [pack[at:] if what is None else pack[at:at + what]], mock.MagicMock()
+                r.__enter__.return_value = r
+                r.status, r.geturl.return_value = 206 if at else 200, "https://release-assets.githubusercontent.com/x"
+
+                def read1(n):
+                    if body[0]:
+                        got, body[0] = body[0][:n], body[0][n:]
+                        return got
+                    if what is not None and kind == "码":
+                        raise http.client.IncompleteRead(b"")
+                    return b""
+                r.read1.side_effect = read1
+                return r
+            return mock.patch.object(update.urllib.request, "urlopen", urlopen)
+
+        def go(plan, pack=data, **k):
+            asked.clear(), logs.clear()
+            info = dict({"repo": "a/b", "tag": "v9", "asset": 7, "size": len(data), "sha": hashlib.sha256(data).hexdigest()}, **k)
+            with server(plan, pack), mock.patch.object(update, "_genuine", lambda raw, info: raw == data), mock.patch.object(update.time, "sleep", lambda s: None), mock.patch.object(engine, "log", logs.append):
+                return update._download(info, lambda n: None)
+        self.addCleanup(update.JOB.update, state="", text="", pct=None)
+        dns, reset = urllib.error.URLError(__import__("socket").gaierror(11001, "getaddrinfo failed")), ConnectionResetError(10054, "reset")
+        self.assertEqual(go([100000, 70000, None]), data)                              # 断两次：从断的地方接着下
+        self.assertEqual(asked, [("接口", 0), ("接口", 100000), ("接口", 170000)])
+        self.assertEqual(len(logs), 2)
+        self.assertEqual(go([dns, None]), data)                                        # 一条不通：马上换下一条，不在原地反复等
+        self.assertEqual(asked, [("接口", 0), ("码", 0)])
+        self.assertEqual(go([70000, dns, 5000, None]), data)                           # 发布包换了线路，收到的还接着用
+        self.assertEqual(asked, [("接口", 0), ("接口", 70000), ("码", 0), ("包", 70000)])
+        gone = urllib.error.HTTPError("https://github.com/x", 404, "", {}, None)
+        self.assertEqual(go([gone, reset, reset, reset, None]), data)                  # 没有这个文件的线路，第二轮不再试
+        self.assertEqual([k for k, _ in asked], ["接口", "码", "包", "码", "包"])
+        self.assertEqual(go([None], size=0, sha=""), data)                             # 发布里没有包：照旧下源码包
+        self.assertEqual(asked, [("码", 0)])
+        go([None], sha="")                                                             # 发布包没有指纹、核对不了：不用它
+        self.assertEqual(asked, [("码", 0)])
+        for only in ("接口", "码", "包"):                                                # 只要有一条通，就能下到
+            self.assertEqual(go([None if k == only else reset for k in ("接口", "码", "包")]), data)
+        with self.assertRaisesRegex(ValueError, "找不到服务器的地址.*在网页上查看"):          # 都不行：写明原因和怎么办
+            go([reset] * 6 + [dns] * 3)
+        self.assertEqual(len(asked), 9)
+        self.assertIn("10054", logs[0])
+        self.assertIn("api.github.com", logs[0])
+        page = b"<html>blocked</html>"                                                 # 公司网络换成了拦截页面：不能当成更新包
+        with self.assertRaisesRegex(ValueError, "拦下"):
+            go([None] * 3, page, size=0)
+        with self.assertRaises(ValueError):
+            go([None] * 3, b"x" * len(data))                                          # 核对不上的都不用
+        with mock.patch.object(update, "MAX_WAIT", -1), self.assertRaisesRegex(ValueError, "网络太慢"):
+            go([reset])
+
+    def test_源码包逐个文件核对_改过一个字都不装(self):
+        import hashlib
+        import io
+        import zipfile
+        from mailbot import update
+        files = {"run.py": b"print(1)\n", "启动.bat": b"@echo\r\n", "mailbot/a.py": b"x = 1\n"}
+        mark = lambda d: hashlib.sha1(b"blob %d\0" % len(d) + d).hexdigest()
+        tree = [{"path": p, "type": "blob", "sha": mark(d.replace(b"\r\n", b"\n"))} for p, d in files.items()] + [{"path": "docs/images/a.png", "type": "blob", "sha": "0"}, {"path": "mailbot", "type": "tree", "sha": "1"}]
+
+        def ok(change, **k):
+            b = io.BytesIO()
+            with zipfile.ZipFile(b, "w") as z:
+                for p, d in dict(files, **change).items():
+                    if d is not None:
+                        z.writestr("MindDesk-9/" + p, d)
+            with mock.patch.object(update, "_get", lambda url, *a: json.dumps(dict({"tree": tree, "truncated": False}, **k)).encode()):
+                return update._genuine(b.getvalue(), {"repo": "a/b", "tag": "v9"})
+        self.assertTrue(ok({}))
+        for bad in ({"run.py": b"print(2)\n"}, {"mailbot/evil.py": b"1"}, {"mailbot/a.py": None}):      # 改过、多了、少了
+            self.assertFalse(ok(bad))
+        self.assertFalse(ok({}, truncated=True))
+        self.assertFalse(ok({}, tree=[]))
 
     def test_装好没重启_会写明(self):
         import tempfile
@@ -671,6 +854,83 @@ class 大模型(unittest.TestCase):
             with self.assertRaises(llm.LLMError):
                 llm.chat(self.AI, [{"role": "user", "content": "x"}])
             self.assertEqual(p.call_count, 1)
+
+    def test_网关临时404_思考太长_自己接着做完(self):
+        """用真的本机接口走一遍：404 网页 → 重试；思考用完字数 → 放宽再问；接口不认的参数、上限小的，退一步再试。"""
+        import http.server
+        import threading
+        from mailbot import writer
+        got, plan = [], []
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                b = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                got.append(b)
+                code, out = plan.pop(0)
+                raw = out.encode() if isinstance(out, str) else json.dumps(out).encode()
+                self.send_response(code)
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def log_message(self, *a):
+                pass
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        ai = dict(self.AI, base_url=f"http://127.0.0.1:{srv.server_port}/v1")
+        page, long = (404, "404 page not found"), (200, {"choices": [{"message": {"content": ""}, "finish_reason": "length"}]})
+        ok = (200, {"choices": [{"message": {"content": '{"say": "拆好了"}'}, "finish_reason": "stop"}]})
+        bad = (400, {"error": "unsupported parameter"})
+
+        def go(*steps, hist=None, **k):
+            got.clear()
+            plan[:] = steps
+            if not k.pop("keep", False):
+                llm._know.clear()
+            with mock.patch.object(llm, "_post", REAL_POST), mock.patch.object(llm, "RETRY_WAIT", (0, 0)):
+                return writer.ask(dict(ai, **k), "s", "资料", "好的", hist or [{"role": "user", "content": "按片区经理拆分"}], max_tokens=3000)["say"]
+        size = lambda: [b["max_tokens"] for b in got]
+        self.assertEqual(go(page, ok), "拆好了")                                         # 网关临时 404：自己再试；一上来就给足字数
+        self.assertEqual(size(), [32000, 32000])
+        self.assertEqual(go(long, ok), "拆好了")                                         # 还不够：放宽一倍
+        self.assertEqual(size(), [32000, 64000])
+        self.assertEqual(go(bad, ok), "拆好了")                                          # 不认「少想一点」：去掉，以后都不带
+        self.assertEqual((size(), "reasoning_effort" in got[1]), ([32000, 32000], False))
+        self.assertEqual((go(ok, keep=True), len(got), "reasoning_effort" in got[0]), ("拆好了", 1, False))
+        self.assertEqual(go(bad, bad, ok), "拆好了")                                     # 单次上限小：减下来，并记住
+        self.assertEqual((go(ok, keep=True), size()), ("拆好了", [8000]))
+        self.assertEqual(go(ok, max_out=100000), "拆好了")                               # 自己填了上限：照填的来
+        self.assertEqual(size(), [100000])
+        go(long, ok, max_out=5000)
+        self.assertEqual(size(), [5000, 5000])                                          # 不超过你填的，只让它少想一点
+        need = (400, {"error": {"message": "The reasoning_content in the thinking mode must be passed back to the API."}})
+        self.assertEqual(go(need, ok), "拆好了")                                         # 要以前的思考、又没有：关掉思考再问
+        self.assertEqual((got[0].get("thinking"), got[1]["thinking"]), (None, {"type": "disabled"}))
+        with self.assertRaisesRegex(llm.LLMError, "回答上限"):
+            go(long, long)
+        with self.assertRaisesRegex(llm.LLMError, "核对接口地址"):
+            go(page, page, page)
+        with self.assertRaisesRegex(llm.LLMError, "404.*no such model"):                  # 模型名写错：重试没用，马上说
+            go((404, {"error": "no such model"}))
+        go(ok, hist=[{"role": "user", "content": "按片区经理拆分"}, {"role": "assistant", "content": "出错了：模型接口返回 404"}, {"role": "user", "content": "继续"}])
+        self.assertEqual((got[0]["messages"][-1]["content"], len(got[0]["messages"])), ("按片区经理拆分\n继续", 4))      # 报错不给 AI 看
+        a_long, a_ok = (200, {"content": [], "stop_reason": "max_tokens"}), (200, {"content": [{"type": "text", "text": '{"say": "好"}'}], "stop_reason": "end_turn"})
+        self.assertEqual(go(a_long, a_ok, api_type="anthropic"), "好")
+        with self.assertRaisesRegex(llm.LLMError, "回答上限"):
+            go(a_long, a_long, api_type="anthropic")
+
+    def test_助理查资料时_把思考带回去(self):
+        from mailbot import assistant
+        sent, plan = [], [{"content": "", "reasoning": "先看待办", "tool_calls": [{"id": "1", "name": "list_todos", "arguments": {}}]}, {"content": "没有待办", "tool_calls": []}]
+
+        def chat(ai, msgs, **k):
+            sent.append(json.loads(json.dumps(msgs)))
+            return plan.pop(0)
+        with mock.patch.object(llm, "chat", chat), mock.patch.object(assistant, "run_tool", lambda *a: {}), mock.patch.object(engine, "ai_conf", lambda c: dict(self.AI, enabled=True)):
+            assistant.chat([{"role": "user", "content": "有什么待办"}])
+        self.assertEqual([m.get("reasoning_content") for m in sent[1] if m["role"] == "assistant"], ["先看待办"])
 
     def test_连不上时先用规则_恢复后补做(self):
         m = {"id": "9", "time": iso(REF), "subject": "材料", "sender": "a@test.cn", "sender_name": "甲", "conversation": "c", "attachments": [], "category": "fyi",

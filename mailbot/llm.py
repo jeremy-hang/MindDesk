@@ -5,6 +5,7 @@
 """
 import http.client
 import json
+import re
 import socket
 import ssl
 import time
@@ -13,9 +14,9 @@ import urllib.request
 
 
 class LLMError(Exception):
-    def __init__(self, msg, again=False):
+    def __init__(self, msg, again=False, code=0):
         super().__init__(msg)
-        self.again = again
+        self.again, self.code = again, code
 
 
 def ready(ai: dict) -> bool:
@@ -43,7 +44,9 @@ def _post_once(url, headers, payload, timeout):
             return json.loads(r.read().decode("utf-8"))
     except urllib.error.HTTPError as e:
         body = e.read().decode("utf-8", "ignore")[:300]
-        raise LLMError(f"模型接口返回 {e.code}：{body}", again=e.code in (429, 500, 502, 503, 504, 529))
+        if e.code == 404 and not body.lstrip().startswith("{"):      # 不是模型服务回的，是中间的网关没找到它：常常是服务商临时出问题
+            raise LLMError("模型接口返回 404：没有找到模型服务。平时能用的话，多半是服务商临时出问题，过一会再试；一直这样，就到「设置 → 大模型」核对接口地址（一般以 /v1 结尾）", again=True, code=404)
+        raise LLMError(f"模型接口返回 {e.code}：{body}", again=e.code in (429, 500, 502, 503, 504, 529), code=e.code)
     except (socket.timeout, TimeoutError):
         raise LLMError("模型太久没有回答（timed out），请稍后再试")
     except (urllib.error.URLError, ConnectionError, http.client.HTTPException, ssl.SSLError) as e:
@@ -59,33 +62,21 @@ def chat(ai: dict, messages: list, tools: list = None, max_tokens: int = 2000, t
         messages = [{"role": "system", "content": f"Write everything the user will read in this language: {ai['lang']}. For email text, use the language of the email thread unless the user asks "
                      "otherwise. Keep JSON keys and the fixed option values exactly as specified below."}] + messages
     base = ai["base_url"].rstrip("/")
-    timeout = max(int(ai.get("timeout", 60) or 60), 150)   # 推理型模型写长回复常超过 1 分钟
-    if effort:
-        timeout = max(timeout, 300)                        # 长文写作：额度给得多，等得也久一点
+    timeout = max(int(ai.get("timeout", 60) or 60), 300)   # 推理型模型想一想再写，常超过 1 分钟；字数给得多，等得也久一点
     if ai.get("api_type") == "anthropic":
         return _chat_anthropic(ai, base, messages, tools, max_tokens, temperature, timeout)
     url = base if base.endswith("/chat/completions") else base + "/chat/completions"
     headers = {"Content-Type": "application/json", "Authorization": "Bearer " + ai["api_key"]}
-    # 推理类模型（会先输出思考过程）的思考也计入 max_tokens，额度给足，避免正式回答被截空
-    payload = {"model": ai["model"], "messages": messages, "temperature": temperature,
-               "max_tokens": max(max_tokens, 6000)}
+    payload = {"model": ai["model"], "messages": messages, "temperature": temperature}
     if tools:
         payload["tools"] = [{"type": "function", "function": t} for t in tools]
-    if effort:                       # 推理类模型：长文写作时让它少想一点，免得思考把额度用完、正文被截空
-        payload["reasoning_effort"] = effort
-    try:
-        data = _post(url, headers, payload, timeout)
-    except LLMError as e:
-        if not effort or "400" not in str(e)[:20]:
-            raise
-        payload.pop("reasoning_effort", None)   # 这个接口不认这个参数：去掉再试
-        data = _post(url, headers, payload, timeout)
+    first = lambda d: ((d.get("choices") or [{}])[0] or {}) if isinstance(d, dict) else {}
+    said = lambda d: (first(d).get("message") or {}).get("content") or (first(d).get("message") or {}).get("tool_calls")
+    data = _fit(ai, url, headers, payload, timeout, max(max_tokens, 6000), effort, lambda d: first(d).get("finish_reason") == "length", said)
     try:
         msg = data["choices"][0]["message"]
     except Exception:
         raise LLMError("模型返回格式无法识别：" + json.dumps(data, ensure_ascii=False)[:200])
-    if not msg.get("content") and not msg.get("tool_calls") and data["choices"][0].get("finish_reason") == "length":
-        raise LLMError("模型的思考过程太长，回答被截断了，请换一个模型或稍后重试")
     calls = []
     for c in msg.get("tool_calls") or []:
         fn = c.get("function", {})
@@ -94,7 +85,69 @@ def chat(ai: dict, messages: list, tools: list = None, max_tokens: int = 2000, t
         except Exception:
             args = {}
         calls.append({"id": c.get("id") or fn.get("name"), "name": fn.get("name"), "arguments": args})
-    return {"content": msg.get("content") or "", "tool_calls": calls}
+    out = {"content": msg.get("content") or "", "tool_calls": calls}
+    if msg.get("reasoning_content"):               # 带工具的对话，下一轮要把思考原样带回去，不然有的接口报错（DeepSeek）
+        out["reasoning"] = msg["reasoning_content"]
+    return out
+
+
+TOO_LONG = "模型的思考过程太长，回答没有写完。已经自动放宽再试过，还是不够。请到「设置 → 大模型」把这个模型的「回答上限」调大或清空，还不行就换一个模型"
+ROOM = 32000                 # 一次回答最多写多少 token，思考也算在里面。只是上限，用不到不花钱；给小了，爱思考的模型想完就没地方写答案
+_know = {}                   # 试出来的：{(地址, 模型): {"max": 单次上限, "no_effort": 不认「少想一点」, "no_think": 要关掉思考}}，重启后重新试
+
+
+def _limit(e):
+    """是不是「给的字数超过它的上限」或「不认某个参数」这类换个参数就好的错误。"""
+    return e.code in (400, 413, 422) or e.code == 429 and re.search(r"max_tokens|too large|tokens per min", str(e), re.I)
+
+
+def _fit(ai, url, headers, payload, timeout, want, effort, cut, said, low="low"):
+    """按模型能写多长来问：先给足，接口说太多就减到 8000、再减到 want；回答还是被截断，放宽一倍并让它少想一点，再问一次。
+    ai["max_out"] 是用户自己填的回答上限，填了就不超过它。cut 看有没有写到一半，said 看写出内容没有。"""
+    own = int(ai.get("max_out") or 0)
+    top, know = own or max(want, ROOM), _know.setdefault((url, ai["model"]), {})
+
+    def send(n, low):
+        p = dict(payload, max_tokens=n, **({"reasoning_effort": low} if low else {}), **({"thinking": {"type": "disabled"}} if know.get("no_think") else {}))
+        try:
+            return _post(url, headers, p, timeout)
+        except LLMError as e:
+            if e.code != 400 or "reasoning_content" not in str(e) or know.get("no_think"):
+                raise
+            know["no_think"] = True            # 要求带上以前每一轮的思考，可是没有：这个模型以后不开思考
+            return send(n, low)
+
+    def ladder(most, low):
+        sizes = sorted({n for n in (most, 8000, want) if n <= most}, reverse=True)
+        sizes = [n for n in sizes if n <= know.get("max", most)] or [min(know["max"], most)]
+        err = None
+        for n in sizes:
+            for lo in ([low, None] if low and not know.get("no_effort") else [None]):
+                try:
+                    data = send(n, lo)
+                except LLMError as e:
+                    if not _limit(e):
+                        raise
+                    err = err or e
+                    continue
+                if err and n < sizes[0]:
+                    know["max"] = n
+                elif err:
+                    know["no_effort"] = True
+                return data, n
+        raise err
+
+    data, n = ladder(top, effort)
+    if cut(data) and (not said(data) or n < 16000):         # 长报告写了大半的，不从头重写
+        know.pop("max", None)
+        try:
+            more, _ = ladder(own or (top if n < top else top * 2), low)
+            data = more if said(more) or not said(data) else data
+        except LLMError:
+            pass
+    if cut(data) and not said(data):
+        raise LLMError(TOO_LONG)
+    return data
 
 
 def _chat_anthropic(ai, base, messages, tools, max_tokens, temperature, timeout):
@@ -119,13 +172,14 @@ def _chat_anthropic(ai, base, messages, tools, max_tokens, temperature, timeout)
             conv.append({"role": "assistant", "content": blocks})
         else:
             conv.append({"role": m["role"], "content": m["content"]})
-    payload = {"model": ai["model"], "max_tokens": max(max_tokens, 4000), "temperature": temperature, "messages": conv}
+    payload = {"model": ai["model"], "temperature": temperature, "messages": conv}
     if system:
         payload["system"] = system
     if tools:
         payload["tools"] = [{"name": t["name"], "description": t["description"], "input_schema": t["parameters"]}
                             for t in tools]
-    data = _post(url, headers, payload, timeout)
+    data = _fit(ai, url, headers, payload, timeout, max(max_tokens, 4000), None, lambda d: isinstance(d, dict) and d.get("stop_reason") == "max_tokens",
+                lambda d: any(b.get("text") or b.get("type") == "tool_use" for b in d.get("content") or []), low=None)
     text, calls = "", []
     for b in data.get("content", []):
         if b.get("type") == "text":
@@ -140,8 +194,8 @@ def complete(ai: dict, prompt: str, system: str = None, max_tokens: int = 1200, 
     for i in range(retries + 1):
         try:
             return chat(ai, msgs, max_tokens=max_tokens, effort=effort)["content"]
-        except Exception as e:           # 推理被截断、超时：再试一次（断线在 _post 里已经重试过）
-            if i >= retries or not ("截断" in str(e) or "timed out" in str(e)):
+        except Exception as e:           # 超时：再试一次（断线在 _post 里、被截断在 chat 里已经重试过）
+            if i >= retries or "timed out" not in str(e):
                 raise
 
 
@@ -160,7 +214,6 @@ def ask_json(ai: dict, ask, system: str = None, max_tokens: int = 1200, effort: 
 
 def parse_json(raw: str) -> dict:
     """从模型回复里稳妥地取出 JSON 对象（兼容 ```json 代码块、前后多余文字）。"""
-    import re
     txt = (raw or "").strip()
     txt = re.sub(r"^```(?:json)?\s*|\s*```$", "", txt)
     start = txt.find("{")

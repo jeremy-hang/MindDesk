@@ -260,6 +260,8 @@ def run_tool(name, args, cfg, actions):
         from . import library
         mid, hist = str(args.get("email_id")), ""
         m = st["messages"].get(mid)
+        if not m:
+            library.complete([mid])                     # 只收了标题和开头的历史邮件：现在补全，附件名也才有
         card = None if m else library.get(mid)          # 看板里已经清掉的旧邮件，从资料库拿信息
         try:
             full = mail.read_body(mid, 16000)
@@ -406,7 +408,7 @@ def chat(history):
     def _run(r):
         if (r["content"] or "").strip():
             interim.append(r["content"].strip())
-        msgs.append({"role": "assistant", "content": r["content"] or "",
+        msgs.append({"role": "assistant", "content": r["content"] or "", **({"reasoning_content": r["reasoning"]} if r.get("reasoning") else {}),
                      "tool_calls": [{"id": c["id"], "type": "function",
                                      "function": {"name": c["name"], "arguments": json.dumps(c["arguments"], ensure_ascii=False)}}
                                     for c in r["tool_calls"]]})

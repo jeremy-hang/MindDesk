@@ -40,6 +40,8 @@ const VIEWS=[
 ];
 const TITLES={agenda:'日程',alerts:LABEL.alert,forwards:LABEL.forward,waits:LABEL.waits,compose:'写邮件',todos:LABEL.all,mine:LABEL.todo,approves:LABEL.approve,suspected:LABEL.suspected,done:LABEL.done};
 
+/* 页面自己出错时说出来，不能让人点了没反应 */
+for(const k of ['error','unhandledrejection'])addEventListener(k,e=>{const x=e.reason||e.error;if((x instanceof TypeError||x instanceof ReferenceError||x instanceof RangeError)&&!/fetch|network|load failed/i.test(x.message))toast('这一步没有成功，页面出错了。刷新后再试一次',6000)});
 function toast(m,ms=3500){if(FP_BG)return;const t=$('#toast');t.textContent=m;t.classList.remove('act');t.classList.add('show');clearTimeout(t._h);t._h=setTimeout(()=>t.classList.remove('show'),ms)}
 /* 改完就自动保存：联系人和设置共用。run() 存一次，返回 true / false；show(状态) 负责显示：saving、ok、bad。
    存的过程中又改了，存完接着存；没存上的留着，过 10 秒再试 */
@@ -904,7 +906,7 @@ function faqHtml(md){let h='',ul=false,q=false;const end=()=>{if(ul)h+='</ul>';u
 let FAQP=null;   // 「关于」和「设置」都显示这一份，只读一遍
 async function faqFill(el){if(!el||el.innerHTML)return;FAQP=FAQP||fetch('/static/faq'+(curLang()==='zh'?'':'.en')+'.md').then(r=>{if(!r.ok)throw 0;return r.text()});
   try{const h=faqHtml(await FAQP);if(!el.innerHTML)el.innerHTML=h}catch(e){FAQP=null;toast('常见问题没有读出来，请重启 MindDesk 后再试',5000)}}
-const PRESETS={deepseek:['DeepSeek','openai','https://api.deepseek.com/v1','deepseek-chat'],qwen:['通义千问','openai','https://dashscope.aliyuncs.com/compatible-mode/v1','qwen-plus'],doubao:['豆包','openai','https://ark.cn-beijing.volces.com/api/v3',''],kimi:['Kimi','openai','https://api.moonshot.cn/v1','moonshot-v1-32k'],claude:['Claude','anthropic','https://api.anthropic.com','']};
+const PRESETS={deepseek:['DeepSeek','openai','https://api.deepseek.com/v1','deepseek-flash'],qwen:['通义千问','openai','https://dashscope.aliyuncs.com/compatible-mode/v1','qwen-plus'],doubao:['豆包','openai','https://ark.cn-beijing.volces.com/api/v3',''],kimi:['Kimi','openai','https://api.moonshot.cn/v1','moonshot-v1-32k'],claude:['Claude','anthropic','https://api.anthropic.com','']};
 function modelHtml(m){const act=(CFG.ai||{}).active===m.id;
   return `<div class="mcard ${act?'act-on':''}" data-id="${esc(m.id)}">
    <div class="mline"><label class="m-use" title="用这个模型"><input type="radio" name="m_active" value="${esc(m.id)}" ${act?'checked':''} aria-label="使用 ${esc(m.name||'这个模型')}" onchange="modelPick()"></label><div class="m-n"><b></b><span></span></div>
@@ -915,7 +917,8 @@ function modelHtml(m){const act=(CFG.ai||{}).active===m.id;
    <div class="row"><label>接口类型</label><select class="m_type"><option value="openai" ${m.api_type!=='anthropic'?'selected':''}>OpenAI 兼容（DeepSeek / 通义千问 / 豆包 / Kimi / 公司内部模型等）</option><option value="anthropic" ${m.api_type==='anthropic'?'selected':''}>Anthropic Claude</option></select></div>
    <div class="row"><label>接口地址</label><input type="text" class="m_url" value="${esc(m.base_url)}" placeholder="例如 https://api.deepseek.com/v1"></div>
    <div class="row"><label>API Key</label><input type="password" class="m_key" value="${esc(m.api_key)}"></div>
-   <div class="row"><label>模型名称</label><input type="text" class="m_model" value="${esc(m.model)}" placeholder="例如 deepseek-chat"></div>
+   <div class="row"><label>模型名称</label><input type="text" class="m_model" value="${esc(m.model)}" placeholder="例如 deepseek-flash"></div>
+   <div class="row"><label>回答上限</label><div><input type="number" class="m_max" min="1000" max="400000" step="1000" value="${m.max_out||''}" placeholder="自动"><div class="tipline">一次最多写多少 token，思考也算在里面。一般不用填，会自动给足</div></div></div>
    <div class="row" style="margin:0"><label></label><div style="display:flex;gap:8px"><button class="btn sm" onclick="testModel(this)">测试连接</button><button class="btn sm pri" onclick="modelDone(this)">${ic('check')}完成</button></div></div></div></div>`}
 /* 平时一个模型一行：名称、用的哪个模型、哪个地址；点「编辑」才展开 */
 function modelLines(){const cs=[...document.querySelectorAll('.mcard')],cur=aiForm().active;cs.forEach(c=>{const m=readModel(c);let h='';try{h=new URL(m.base_url).host}catch(e){h=m.base_url}
@@ -927,7 +930,7 @@ async function modelDone(b){const c=b.closest('.mcard'),m=readModel(c);if(!model
 function modelPick(){modelLines();modelDirty()}
 async function modelDel(b){const c=b.closest('.mcard');if(readModel(c).base_url&&!await uiConfirm(`删除模型「${c.querySelector('.m-n b').textContent}」？`,{ok:'删除'}))return;c.remove();modelLines();modelDirty()}
 function preset(el,k){const c=el.closest('.mcard'),v=PRESETS[k];if(!c.querySelector('.m_name').value)c.querySelector('.m_name').value=v[0];c.querySelector('.m_type').value=v[1];c.querySelector('.m_url').value=v[2];if(v[3])c.querySelector('.m_model').value=v[3];toast('已填好接口地址，请填写 API Key'+(v[3]?'':'和模型名称'))}
-function readModel(c){return {id:c.dataset.id,name:c.querySelector('.m_name').value.trim()||c.querySelector('.m_model').value.trim(),api_type:c.querySelector('.m_type').value,base_url:c.querySelector('.m_url').value.trim(),api_key:c.querySelector('.m_key').value.trim(),model:c.querySelector('.m_model').value.trim(),timeout:60}}
+function readModel(c){return {id:c.dataset.id,name:c.querySelector('.m_name').value.trim()||c.querySelector('.m_model').value.trim(),api_type:c.querySelector('.m_type').value,base_url:c.querySelector('.m_url').value.trim(),api_key:c.querySelector('.m_key').value.trim(),model:c.querySelector('.m_model').value.trim(),max_out:+c.querySelector('.m_max').value||0,timeout:60}}
 async function testModel(b){const c=b.closest('.mcard');const res=c.querySelector('.m_res');res.style.color='';res.textContent='测试中…';const r=await post('/api/ai_test',readModel(c));res.style.color=r.ok?'var(--green)':'var(--red)';res.textContent=r.ok?'连接正常':'失败：'+r.error;res.title=r.ok?'模型回复：'+r.reply:r.error}
 let smMethod='outlook';
 const smTip=()=>D.mail_kind==='imap'?'用当前连接的邮箱发给自己，不用再填授权码。':olName('用这台电脑上的')+' 发给自己：不用授权码，需要电脑和 Outlook 都开着。';
@@ -2474,7 +2477,7 @@ function renderKB(){const box=$('#v-kb');if(!box||view!=='kb')return;
 /* 资料库规模：问资料是在这里面找 */
 function kbLibLine(){const L=KB.lib;if(!L||!L.cards)return'会读邮件正文、会议纪要、会议要点，和相关的表格附件';
   const t=`资料库 ${L.cards} 封邮件${L.sent?`（其中你发出的 ${L.sent} 封）`:''}，最早到 ${+L.first.slice(5,7)}月${+L.first.slice(8,10)}日${L.first.slice(0,4)!==String(new Date().getFullYear())?'（'+L.first.slice(0,4)+'年）':''}`;
-  return esc(L.running&&L.msg?`${t} · ${L.msg}`:L.pending?`${t} · 还有 ${L.pending} 封等 AI 在后台整理`:t)}
+  return esc(L.running&&L.msg?`${t} · ${L.msg}`:L.pending?`${t} · 还有 ${L.pending} 封等 AI 在后台整理`:L.later?`${t} · 更早的邮件先收了标题和开头，问到时会读全文`:t)}
 async function kbAsk(){const t=$('#kb_ask');const q=(t?t.value:KB.ask.q).trim();if(!q)return toast('先写下要问什么');const A=KB.ask={q,busy:true,res:null};renderKB();aiStart('kb','问资料：'+q,()=>go('kb'));
   const r=await post('/api/kb/ask',{q});A.busy=false;if(!r.ok){toast('没问成：'+(r.error||''),6000)}else A.res=r.result;renderKB();aiEnd('kb',r.ok,view==='kb')}
 function kbCite(n){const s=((KB.ask.res||{}).sources||[]).find(x=>x.n===n);if(!s)return;if(s.kind==='mail')kbMail(s.msg_id,s.in_db!==false);else kbDoc(s.kind,s.key)}
@@ -2625,33 +2628,43 @@ async function loadPeople(){if(PEOPLE)return PEOPLE;const r=await getJ('/api/dir
   (r.contacts||[]).forEach(c=>{if(c.email&&!seen.has(c.email)){seen.add(c.email);PEOPLE.push({name:c.name,email:c.email,title:c.title||'',provs:c.groups||[],src:'dir',count:999})}});
   (r.suggestions||[]).forEach(c=>{if(!seen.has(c.email)){seen.add(c.email);PEOPLE.push({name:c.name,email:c.email,title:'',provs:[],src:'mail',count:c.count})}});
   return PEOPLE}
-function personOf(e){return (PEOPLE||[]).find(p=>p.email===e)||(CP&&CP.info.participants.find(p=>p.email===e))||null}
+const mailRe=/^[\w.+-]+@[\w-]+(\.[\w-]+)+$/;
+function personOf(e){const k=String(e).toLowerCase();return (PEOPLE||[]).find(p=>p.email.toLowerCase()===k)||(CP&&CP.info.participants.find(p=>p.email===e))||null}
 function rcpHtml(key,ph){return `<div class="rcp" data-key="${key}" onclick="this.querySelector('input').focus()"></div>`}
 function mountRecips(root){(root||document).querySelectorAll('.rcp').forEach(el=>{const key=el.dataset.key;const def=RCP[key];if(!def)return;drawRcp(el,def)})}
-function drawRcp(el,def){const list=def.get();
-  el.innerHTML=list.map((e,i)=>{const p=personOf(e);return `<span class="cp ${p?'':'ext'}" title="${esc(e)}">${av(p?p.name:e)}${esc(p&&p.name?p.name:e)}${p&&p.name?`<em>${esc(p.title||'')}</em>`:''}<b onclick="event.stopPropagation();rcpRemove('${el.dataset.key}',${i})">×</b></span>`}).join('')
-    +`<input placeholder="${list.length?'':esc(def.ph||'输入姓名或邮箱搜索')}"><div class="dd"></div>`;
+function drawRcp(el,def){const list=def.get(),more=def.more||[];
+  el.innerHTML=list.map((e,i)=>{const p=personOf(e)||more.find(p=>p.email===e);return `<span class="cp ${p?'':'ext'}" title="${esc(e)}">${av(p?p.name:e)}${esc(p&&p.name?p.name:e)}${p&&p.name?`<em>${esc(p.title||'')}</em>`:''}${def.ext&&isExt(e)?'<i class="auext">外部</i>':''}<b onclick="event.stopPropagation();rcpRemove('${el.dataset.key}',${i})">×</b></span>`}).join('')
+    +`<input ${def.label?`aria-label="${esc(def.label)}"`:''} autocomplete="off" placeholder="${list.length?'':esc(def.ph||'输入姓名或邮箱搜索')}"><div class="dd"></div>`;
   const inp=el.querySelector('input'),dd=el.querySelector('.dd');let hl=0,opts=[];
+  const all=()=>(PEOPLE||[]).concat([...(CP&&CP.info.participants||[]),...more].filter(p=>!(PEOPLE||[]).some(x=>x.email===p.email)).map(p=>({...p,title:p.title||'',provs:[],src:'mail',count:p.count||0})));
   const show=()=>{const q=inp.value.trim().toLowerCase();const cur=def.get();
-    let pool=(PEOPLE||[]).concat((CP&&CP.info.participants||[]).filter(p=>!(PEOPLE||[]).some(x=>x.email===p.email)).map(p=>({...p,provs:[],src:'mail',count:0})));
+    let pool=all();
     pool=pool.filter(p=>!cur.includes(p.email));
     if(q)opts=pool.filter(p=>(p.name+p.email+p.title+(p.provs||[]).join('')).toLowerCase().includes(q)).sort((a,b)=>(b.name.toLowerCase().startsWith(q)?1:0)-(a.name.toLowerCase().startsWith(q)?1:0)||b.count-a.count).slice(0,12);
     else opts=pool.sort((a,b)=>b.count-a.count).slice(0,12);
-    const isMail=/^[\w.+-]+@[\w-]+(\.[\w-]+)+$/.test(inp.value.trim());
+    const isMail=mailRe.test(inp.value.trim());
     hl=Math.min(hl,Math.max(opts.length-1,0));
     dd.innerHTML=(q?'':'<div class="gh">常用联系人</div>')+opts.map((p,i)=>`<div class="op ${i===hl?'hl':''}" data-i="${i}">${av(p.name)}<span>${esc(p.name)}</span><span class="tt2">${esc([p.title,(p.provs||[]).join('、')].filter(Boolean).join(' · ')||(p.src==='mail'?'邮件往来 '+p.count+' 封':''))}</span><span class="em">${esc(p.email)}</span></div>`).join('')
       +(isMail&&!opts.some(o=>o.email===inp.value.trim().toLowerCase())?`<div class="op" data-mail="1">${ic('mail')}<span>使用 ${esc(inp.value.trim())}</span></div>`:'')
       +(!opts.length&&!isMail?'<div class="gh">没有找到，可以直接输入完整邮箱</div>':'');
     dd.classList.add('on');
     dd.querySelectorAll('.op').forEach(o=>o.onmousedown=ev=>{ev.preventDefault();if(o.dataset.mail)add(inp.value.trim().toLowerCase());else add(opts[+o.dataset.i].email)})};
-  const add=e=>{const l=def.get();if(e&&!l.includes(e)){l.push(e);def.set(l)}const key=el.dataset.key;drawRcp(el,def);const ni=el.querySelector('input');ni.focus();def.changed&&def.changed()};
-  inp.onfocus=show;inp.oninput=()=>{hl=0;show()};inp.onblur=()=>setTimeout(()=>dd.classList.remove('on'),120);
+  const add=e=>{let l=def.get();if(e&&!l.includes(e)){if(def.one)l=[];l.push(e);def.set(l)}const key=el.dataset.key;drawRcp(el,def);const ni=el.querySelector('input');ni.focus();def.changed&&def.changed()};
+  /* 打了字没点选就去保存：写的是完整邮箱、或者只对得上一个人的姓名，直接算上；剩下认不出的原样还回来 */
+  el.rcpTake=()=>{const v=inp.value.trim();if(!v)return '';const ps=all(),l=def.get(),one=t=>{t=t.trim();if(mailRe.test(t))return t.toLowerCase();const h=[...new Set(ps.filter(p=>p.name===t).map(p=>p.email))];return h.length===1?h[0]:''};
+    const bad=[],got=one(v)?[one(v)]:v.split(/[,，;；、]+/).filter(t=>t.trim()).flatMap(t=>{if(one(t))return [one(t)];const w=t.trim().split(/\s+/).map(one);if(w.every(Boolean))return w;bad.push(t.trim());return []});
+    const n=[...new Set([...l,...got])];def.set(def.one?n.slice(-1):n);drawRcp(el,def);el.querySelector('input').value=bad.join('、');return bad.join('、')};
+  inp.onfocus=show;inp.oninput=ev=>{hl=0;if(ev.isComposing)return dd.classList.remove('on');show()};   // 拼音还没选字时先不弹名单，免得和输入法的候选框叠在一起
+  inp.addEventListener('compositionend',()=>{hl=0;show()});inp.onblur=()=>setTimeout(()=>dd.classList.remove('on'),120);
   inp.onkeydown=ev=>{if(ev.isComposing)return;
     if(ev.key==='ArrowDown'){hl=Math.min(hl+1,opts.length-1);show();ev.preventDefault()}
     else if(ev.key==='ArrowUp'){hl=Math.max(hl-1,0);show();ev.preventDefault()}
     else if(ev.key==='Enter'||ev.key===','||ev.key==='，'||ev.key===';'){const v=inp.value.trim().toLowerCase();ev.preventDefault();
-      if(/^[\w.+-]+@[\w-]+(\.[\w-]+)+$/.test(v))add(v);else if(opts[hl])add(opts[hl].email)}
+      if(mailRe.test(v))add(v);else if(opts[hl])add(opts[hl].email)}
     else if(ev.key==='Backspace'&&!inp.value){const l=def.get();if(l.length){l.pop();def.set(l);drawRcp(el,def);el.querySelector('input').focus();def.changed&&def.changed()}}}}
+/* 保存前把还没点选的字收进来；有认不出的就停下来说明 */
+function rcpDone(...keys){for(const k of keys){const el=document.querySelector(`.rcp[data-key="${k}"]`),bad=el&&el.rcpTake?el.rcpTake():'';
+  if(bad){toast(`认不出「${bad}」。从名单里选，或者写完整邮箱`,5000);el.querySelector('input').focus();return false}}return true}
 function rcpRemove(key,i){const def=RCP[key];const l=def.get();l.splice(i,1);def.set(l);const el=document.querySelector(`.rcp[data-key="${key}"]`);if(el)drawRcp(el,def);def.changed&&def.changed()}
 
 /* ---------- 转发窗口里的智能助理 ---------- */
@@ -3738,13 +3751,14 @@ let RU=null;
 const RU_ACTS=[['split','拆分给各人'],['forward_to','整封转发给某人'],['star','加进待办，标为重点'],['todo','加进待办'],['fyi','不提醒（归到仅供知悉）'],['low','归到低优先级']];
 const RU_TIP='附件是一张总表，就按表里的内容拆开；别人已经拆好的，就按文件名里的人名或分组，各发各的';
 /* 会不会自动发，一眼能看到：自动发送 / 先存草稿 / 不能自动发（写明原因） */
-const ruMode=x=>!['split','forward_to'].includes(x.action)?'':x.send?'<span class="chip c-ok">自动发送</span>':x.block?`<span class="chip c-mode">只存草稿</span><span>${esc(x.block)}</span>`:'<span class="chip c-mode">先存草稿</span><span>可以改成自动发送</span>';
+const RU_OFF={to:'改过收件人，要重新打开',cond:'改过条件，要重新打开',mail:'改过邮件内容，要重新打开'};
+const ruMode=x=>!['split','forward_to'].includes(x.action)?'':x.send?'<span class="chip c-ok">自动发送</span>':x.block?`<span class="chip c-mode">只存草稿</span><span>${esc(x.block)}</span>`:RU_OFF[x.send_off]?`<span class="chip c-wait">自动发送已关</span><span>${RU_OFF[x.send_off]}</span>`:'<span class="chip c-mode">先存草稿</span><span>可以改成自动发送</span>';
 function ruWho(x){return x.who||x.sender?`<b>${esc(x.who||x.sender)}</b> 发来`:'任何人发来'}
 function ruLine(x){return `<span class="auw">当</span>${ruWho(x)}主题含「<b>${esc(x.kw||x.example)}</b>」的邮件 <span class="auw">就</span><b>${esc(x.label)}</b>`}
 function ruLabel(x){return RU.actions[x.action].replace('{to}',(x.to||[]).map(e=>nameOf(e)||e).join('、'))}
 function ruCur(){const u=RU;if(!u)return null;const sg=u.suggest.map(x=>({...x,sg:true,id:'sg:'+x.sid,label:ruLabel(x),on:true}));return [...sg,...u.items].find(x=>x.id===u.sel)||null}
 async function rulesDraw(r){const el=$('#v-rules');if(!el)return;const keep=RU&&RU.sel,hist=(RU&&RU.hist)||{};if(r)RU=r;
-  else{if(!RU)el.innerHTML='<div class="wbwait"><div class="spinner"></div>正在读取……</div>';await loadDir();const x=await post('/api/rules',{op:'get'});if(!x.ok){el.innerHTML=`<div class="wbwait">${esc(x.error||'重启 MindDesk 后可用')}</div>`;return}RU=x.rules}
+  else{if(!RU)el.innerHTML='<div class="wbwait"><div class="spinner"></div>正在读取……</div>';await loadPeople();const x=await post('/api/rules',{op:'get'});if(!x.ok){el.innerHTML=`<div class="wbwait">${esc(x.error||'重启 MindDesk 后可用')}</div>`;return}RU=x.rules}
   if(view!=='rules')return;const u=RU;u.hist=hist;u.sel=keep;
   const all=[...u.suggest.map(x=>({...x,id:'sg:'+x.sid})),...u.items];if(!all.some(x=>x.id===u.sel))u.sel=(all[0]||{}).id;
   const src={learned:'自动学到',edit:'你改过分类',user:''};
@@ -3760,29 +3774,31 @@ async function rulesDraw(r){const el=$('#v-rules');if(!el)return;const keep=RU&&
   el.innerHTML=`<div class="aubox"><div style="min-width:0">
    ${u.suggest.length?`<div class="panel ausg"><div class="ph"><h2>${ic('spark')}从你的邮件里发现的规律</h2><span class="n">${u.suggest.some(x=>x.ai)?'AI 已帮你挑过':'按你最近怎么处理统计'}</span></div>${u.suggest.map(x=>row({...x,id:'sg:'+x.sid},true)).join('')}</div>`:''}
    <div class="panel aulist"><div class="ph"><h2>我的自动化</h2><span class="n">${u.items.length||''}</span><span class="sp"></span><button class="btn sm pri" onclick="ruNew()">${ic('plus')}新建</button></div>${u.items.length?u.items.map(x=>row(x)).join(''):`<div class="auempty">还没有自动化。点右上角「新建」，或者等上面出现建议。</div>`}</div></div>
-   <div class="panel audtl" id="auDtl">${ruDetail()}</div></div>`;ruLoadHist()}
+   <div class="panel audtl" id="auDtl"></div></div>`;ruPaint();ruLoadHist()}
 /* 每次具体怎么做：一行步骤（邮件到了 → 拆好 → 放进草稿箱 → 你确认后发送），下面一张小表写拆给谁、收件人、抄送、附件 */
 function ruFlow(x,h,pend){const p=h.plan||{groups:[]},nm=a=>a.length?esc(a.join('、')):'<em>—</em>';
   const draftAct=['split','forward_to'].includes(x.action),who=x.who||x.sender?esc(x.who||x.sender):'任何人';
   const step=(n,t,sub,cls='')=>`<div class="aup ${cls}"><i>${n}</i><div><b>${t}</b>${sub?`<span>${sub}</span>`:''}</div></div>`;
+  const ppl=(n,e)=>n.length?n.map((t,i)=>esc(t)+((e||[])[i]&&isExt(e[i])?'<i class="auext">外部</i>':'')).join('、'):'<em>—</em>';
+  /* 点收件人、抄送那一格就能改 */
+  const cell=(i,f,g,h)=>x.sg?`<span>${h}</span>`:`<button type="button" class="aucell" onclick="ruRoute(${i},'${f}')" title="${f==='to'?'点一下改收件人':'点一下改抄送'}${g.own?'。现在和联系人里的分组不一样':''}">${h}${ic('pen')}</button>`;
   const steps=[step(1,`${who}的邮件到了`,`主题里有「${esc(x.kw||x.example)}」`)];
   let table='';
   if(x.action==='split'){
     steps.push(step(2,p.groups.length?`拆成 ${p.groups.length} 份`:'按分组拆开','每份只带自己的数据'));
-    const row=(g,i)=>RU.rt===i?ruRouteForm(x,g,i):`<div class="augr ${g.off?'off':''}"><b>${esc(g.name)}${g.own?'<i class="auown" title="只在这条自动化里改过">已改</i>':''}${x.send&&!g.off&&!ruSame(x,g)?'<i class="auown" title="这一份还没核对过收件人，先放草稿箱。关掉「自动发送」再打开，就能重新核对">要你确认</i>':''}</b>
-      ${g.off?'<span class="mut">这份不发</span><span></span>':`<span>${g.to.length?nm(g.to):'<em class="bad">还没设</em>'}</span><span>${nm(g.cc)}</span>`}<span>${nm(g.files)}</span>
-      ${x.sg?'<span></span>':`<a class="lnk" onclick="ruRoute(${i})">改</a>`}</div>`;
-    table=p.groups.length?`<div class="augt"><div class="augh"><span>拆给</span><span>收件人</span><span>抄送</span><span>附件</span><span></span></div>${p.groups.map(row).join('')}</div>
-      <div class="tipline">拆法按上一封「${esc(p.from.subject.trim().slice(0,30))}」。收件人和抄送默认用<a class="lnk" onclick="go('contacts')">联系人</a>里的分组；点「改」只改这条自动化</div>`
+    const row=(g,i)=>RU.rt===i?ruRouteForm(x,g,i):`<div class="augr ${g.off?'off':''}"><b>${esc(g.name)}${x.send&&!g.off&&!ruSame(x,g)?'<i class="auown" title="这一份还没核对过收件人，先放草稿箱。关掉「自动发送」再打开，就能重新核对">要你确认</i>':''}</b>
+      ${g.off?cell(i,'to',g,'<em>这份不发</em>')+'<span></span>':cell(i,'to',g,g.to.length?ppl(g.to,g.to_e):'<em class="bad">还没设</em>')+cell(i,'cc',g,ppl(g.cc,g.cc_e))}<span>${nm(g.files)}</span></div>`;
+    table=p.groups.length?`<div class="augt"><div class="augh"><span>拆给</span><span>收件人</span><span>抄送</span><span>附件</span></div>${p.groups.map(row).join('')}</div>
+      <div class="tipline">拆法按上一封「${esc(p.from.subject.trim().slice(0,30))}」。收件人和抄送默认用<a class="lnk" onclick="go('contacts')">联系人</a>里的分组${x.sg?'':'；点名字就能改，只改这条自动化'}</div>`
       :'<div class="tipline">这一类还没拆过。下一封到了，会按<a class="lnk" onclick="go(\'contacts\')">联系人</a>里的分组拆好，拆完这里能看到每份发给了谁</div>'}
   else if(x.action==='forward_to'){const g=p.groups[0]||{to:[],cc:[]};steps.push(step(2,x.quote?'带原邮件转发':'不带原邮件转发',x.quote?'附上完整原邮件和附件':'只发正文和附件'));
-    table=`<div class="augt"><div class="augh"><span>转发</span><span>收件人</span><span>抄送</span><span></span><span></span></div>${RU.rt===0?ruRouteForm(x,{name:'整封',to:x.to||[],cc:x.cc||[]},0,true):`<div class="augr"><b>整封</b><span>${g.to.length?nm(g.to):'<em class="bad">还没设</em>'}</span><span>${nm(g.cc)}</span><span></span>${x.sg?'<span></span>':`<a class="lnk" onclick="ruRoute(0)">改</a>`}</div>`}</div>`}
+    table=`<div class="augt"><div class="augh"><span>转发</span><span>收件人</span><span>抄送</span><span></span></div>${RU.rt===0?ruRouteForm(x,{name:'整封',to:g.to,cc:g.cc},0,true):`<div class="augr"><b>整封</b>${cell(0,'to',g,g.to.length?ppl(g.to,x.to):'<em class="bad">还没设</em>')}${cell(0,'cc',g,ppl(g.cc,x.cc))}<span></span></div>`}</div>`}
   else steps.push(step(2,esc(x.label)));
   if(x.send)steps.push(step(3,'直接发出',x.action==='split'?'拆得有疑问的留在草稿箱':'发完在「消息」里告诉你','hot'));
   else if(draftAct){steps.push(step(3,'放进草稿箱','在「消息」里提醒你'));
     steps.push(step(4,'你确认后发送',pend.length?`${pend.length} 封等你发送`:'不会自动发出去',pend.length?'hot':''))}
   if(draftAct&&!x.sg){const why=!x.sender?'要指定发件人才能用':!ruTo(x).length?'先拆过一次、有了收件人才能用':'';
-    table+=`<label class="ausend ${x.send?'on':''}"><span class="sw"><input type="checkbox" ${x.send?'checked':''} ${why&&!x.send?'disabled':''} aria-label="自动发送" onchange="ruSendOn(this)"><i></i></span><span><b>自动发送</b><small>${x.send?'已打开，不用你确认，直接发出':why||'现在先存草稿，等你确认。打开后直接发出'}</small></span></label>`}
+    table+=`<label class="ausend ${x.send?'on':''}"><span class="sw"><input type="checkbox" ${x.send?'checked':''} ${why&&!x.send?'disabled':''} aria-label="自动发送" onchange="ruSendOn(this)"><i></i></span><span><b>自动发送</b><small>${x.send?'已打开，不用你确认，直接发出':why||(x.send_off?'你改过内容，已经关掉。打开时会再核对一次收件人':'现在先存草稿，等你确认。打开后直接发出')}</small></span></label>`}
   if(draftAct&&!x.sg)table+=ruMail(x);
   const tail=draftAct&&!pend.length&&!D.allow_send?`<div class="tipline">草稿也可以在邮箱的草稿箱里发。想在这里一键发送，先<a class="lnk" onclick="goSet('安全')">开启发送</a></div>`:'';
   return `<div class="auflow"><div class="aupipe">${steps.join('<span class="aua">›</span>')}</div>${table}${tail}</div>`}
@@ -3797,27 +3813,36 @@ function ruMail(x){const fw=x.action==='forward_to';
   return `<div class="rumail">${fw?`<div class="rumr"><b>原邮件</b>${ruKindHtml(x.quote,'ruQuote')}<small>${x.quote?'对方能看到原邮件是谁发的、发给了谁，和以前的往来':'对方只看到正文，原文里的表格格式不变'}</small></div>`:''}
     <details ${RU.tplOpen===x.id?'open':''} ontoggle="RU.tplOpen=this.open?${jsArg(x.id)}:null"><summary><b>邮件模板</b><small>${x.tpl?'已设置，每次都按它写':fw?'没设，用默认写法':'没设，按每一份的内容写'}</small></summary>${ruTplForm('ru_tpl',x.action,x.tpl)}
     <div class="aubtn"><button class="btn sm pri" id="ru_tpl_b" disabled onclick="ruTplSave()">保存模板</button>${x.tpl?`<a class="lnk" onclick="ruTplSave('')">不用模板</a>`:''}<span class="tipline">${fw?'':'主题和附件不变，每一份都用这个模板'}</span></div></details></div>`}
-async function ruMailSave(b){const x=ruCur();if(!x)return;const was=x.send;
-  if(was&&!await uiConfirm('邮件内容变了，「自动发送」会先关掉。看过新的草稿，再重新打开。',{title:'保存修改？',ok:'保存'}))return;
-  const r=await ruOp({op:'mail',id:x.id,...b});if(r)toast(r.result.send_off?'已保存，自动发送已关掉，核对后再打开':'已保存')}
+async function ruMailSave(b){const x=ruCur();if(!x)return;const r=await ruOp({op:'mail',id:x.id,...b});if(r)ruSaved(r)}
 const ruQuote=q=>{const x=ruCur();if(x&&!!x.quote!==q)ruMailSave({quote:q})};
 const ruTplSave=v=>ruMailSave({tpl:v===undefined?$('#ru_tpl').value:v});
-/* 在流程表里直接改某一份发给谁：收件人、抄送可以写姓名或邮箱；拆分的只对这条自动化生效，不动联系人里的分组 */
-function ruRouteForm(x,g,i,whole){const v=a=>esc((a||[]).join('、'));
-  return `<div class="augr auedr"><b>${esc(g.name)}</b>
-    <input id="rt_to" list="ru_tl" value="${g.off?'':v(g.to)}" placeholder="姓名或邮箱" title="多个用顿号隔开">
-    <input id="rt_cc" list="ru_tl" value="${g.off?'':v(g.cc)}" placeholder="不抄送">
-    <span class="mut">${whole?'原邮件的附件':esc((g.files||[]).join('、')||'—')}</span><span></span>
-    <div class="auedb">${whole?'':`<label class="ck"><input type="checkbox" id="rt_off" ${g.off?'checked':''}>这份不发</label>`}<span class="sp"></span>
-      ${g.own?`<a class="lnk" onclick="ruRouteSave(${jsArg(g.name)},false,true)">恢复联系人里的</a>`:''}<button class="btn sm ghost" onclick="ruRoute(null)">取消</button>
-      <button class="btn sm pri" onclick="ruRouteSave(${jsArg(g.name)},${whole?'true':'false'})">保存</button></div></div>${ruDl()}`}
-function ruRoute(i){RU.rt=i;$('#auDtl').innerHTML=ruDetail();const t=$('#rt_to');if(t)t.focus()}
-const ruNames=id=>(($(id)||{}).value||'').split(/[,，;；、\s]+/).filter(Boolean).map(v=>{const c=(DIR||[]).find(c=>c.email===v.toLowerCase());return c?c.email:v});
-async function ruRouteSave(group,whole,reset){const x=ruCur();if(!x)return;const to=ruNames('#rt_to'),cc=ruNames('#rt_cc'),off=!!($('#rt_off')||{}).checked;
-  const r=whole?await post('/api/rules',{op:'edit',id:x.id,to,cc}):await post('/api/rules',{op:'route',id:x.id,group,to,cc,off,reset:!!reset});
-  if(!r.ok)return toast(r.error,6000);RU.rt=null;toast(reset?'已恢复成联系人里的设置':whole?'已保存':'已保存，只对这条自动化生效');
-  if(whole)RU.sel=r.result.id;RU.hist={};rulesDraw(r.rules)}
-function ruSel(id){RU.sel=id;RU.rt=null;document.querySelectorAll('#v-rules .aui').forEach(e=>e.classList.toggle('on',e.getAttribute('onclick')===`ruSel('${id}')`));$('#auDtl').innerHTML=ruDetail();ruLoadHist()}
+/* 在流程表里直接改某一份发给谁：和写邮件一样按姓名挑人；拆分的只对这条自动化生效，不动联系人里的分组 */
+function ruRouteForm(x,g,i,whole){
+  return `<div class="augr auedr"><b>${esc(g.name)}</b><div>${rcpHtml('rt_to')}</div><div>${rcpHtml('rt_cc')}</div>
+    <span class="mut">${whole?'原邮件的附件':esc((g.files||[]).join('、')||'—')}</span>
+    <div class="auedb">${whole?'':`<label class="ck"><input type="checkbox" id="rt_off" ${g.off?'checked':''}>这份不发</label>`}${g.own?`<a class="lnk" onclick="ruRouteBase()">恢复联系人里的</a>`:''}
+      <span class="sp"></span>${x.send?'<span class="mut">自动发送开着，保存后就按这些人发</span>':''}<button class="btn sm ghost" onclick="ruRoute(null)">取消</button>
+      <button class="btn sm pri" id="rt_save" onclick="ruRouteSave()">保存</button></div></div>`}
+const ruRow=()=>{const x=ruCur();return x.action==='forward_to'?{name:'整封',to_e:x.to||[],cc_e:x.cc||[]}:RU.hist[x.id].plan.groups[RU.rt]};
+/* 详情重画：选人框要跟着重新装上 */
+function ruPaint(){const el=$('#auDtl');if(!el)return;const x=ruCur();if(x&&(!RU.ed||RU.ed.id!==x.id))RU.ed={id:x.id,to:[...(x.to||[])],cc:[...(x.cc||[])]};
+  const on=(k,o,f,label,ph,changed)=>RCP[k]={get:()=>o()[f],set:l=>{o()[f]=l},label,ph,changed,ext:true};
+  on('rt_to',()=>RU.rf,'to','收件人','输入姓名选人');on('rt_cc',()=>RU.rf,'cc','抄送','不抄送');
+  on('au_to',()=>RU.ed,'to','转发给','输入姓名选人',ruDirty);on('au_cc',()=>RU.ed,'cc','抄送','不抄送',ruDirty);
+  el.innerHTML=ruDetail();mountRecips(el)}
+function ruRoute(i,f){RU.rt=i;if(i!=null){const g=ruRow();RU.rf={to:[...(g.to_e||[])],cc:[...(g.cc_e||[])]}}ruPaint();const t=i!=null&&document.querySelector(`.rcp[data-key="rt_${f||'to'}"] input`);if(t)t.focus()}
+function ruRouteBase(){const g=ruRow();RU.rf={to:[...g.base_to],cc:[...g.base_cc]};$('#rt_off').checked=false;mountRecips($('.auedr'))}
+const ruEq=(a,b)=>{const n=l=>[...new Set((l||[]).map(e=>String(e).trim().toLowerCase()))].sort().join();return n(a)===n(b)};
+async function ruRouteSave(){const x=ruCur();if(!x)return;const g=ruRow(),whole=x.action==='forward_to',off=!!($('#rt_off')||{}).checked;
+  if(!off&&!rcpDone('rt_to','rt_cc'))return;
+  const to=RU.rf.to,cc=RU.rf.cc.filter(e=>!to.includes(e));if(!off&&!to.length)return toast(whole?'收件人不能空':'收件人不能空。这份不想发，就勾「这份不发」');
+  const b=$('#rt_save');if(b)b.disabled=true;const keep=x.send&&!off?{to,cc}:undefined;
+  const r=await post('/api/rules',whole?{op:'edit',id:x.id,to,cc,keep}:{op:'route',id:x.id,group:g.name,to,cc,off,reset:!off&&ruEq(to,g.base_to)&&ruEq(cc,g.base_cc),keep});
+  if(!r.ok){if(b)b.disabled=false;return toast(r.error,6000)}
+  RU.rt=null;ruSaved(r);if(whole)RU.sel=r.result.id;RU.hist={};rulesDraw(r.rules)}
+/* 改了条件或邮件内容，自动发送会先停：存完说一声，点一下就能接着自动发 */
+const ruSaved=r=>r.result.send_off?toastGo('已保存。内容变了，自动发送先停了',async()=>{const id=r.result.id;if(view!=='rules'||RU.sel!==id)return;await ruLoadHist();const x=ruCur();if(x&&ruTo(x).length)ruSendGo(x)},10000,'重新打开'):toast(r.result.send?'已保存，自动发送还开着':'已保存');
+function ruSel(id){RU.sel=id;RU.rt=null;document.querySelectorAll('#v-rules .aui').forEach(e=>e.classList.toggle('on',e.getAttribute('onclick')===`ruSel('${id}')`));ruPaint();ruLoadHist()}
 function ruDetail(){const x=ruCur();if(!x)return `<div class="auempty">${ic('zap')}<br>点左边一条，在这里看它管哪些邮件、做了什么、有哪些草稿等你发</div>`;
   const acts=RU_ACTS.some(a=>a[0]===x.action)?RU_ACTS:[...RU_ACTS,[x.action,x.label]];
   const h=RU.hist[x.id],st=h&&h.stats,wait='<div class="wbwait"><div class="spinner sm"></div></div>';
@@ -3853,8 +3878,8 @@ function ruDetail(){const x=ruCur();if(!x)return `<div class="auempty">${ic('zap
     ${!x.sg&&x.sender&&['split','forward_to','star'].includes(x.action)?`<div class="f"><label></label><label class="ck auaim"><input type="checkbox" ${x.ai_match!==false?'checked':''} onchange="ruOp({op:'ai_match',id:'${x.id}',on:this.checked},this.checked?'已打开 AI 判断':'已改成只按关键词')">
       <span>关键词没对上时，让 AI 判断${esc(x.who||'这个人')}的邮件是不是这一类${D.ai_enabled?'':'（开启 AI 后生效）'}</span></label></div>`:''}
     <div class="f"><label>怎么处理</label><div><select id="au_act" onchange="ruDirty()">${acts.map(([k,l])=>`<option value="${k}" ${k===x.action?'selected':''}>${l}</option>`).join('')}</select><div class="tipline" id="au_tip" ${x.action==='split'?'':'hidden'}>${RU_TIP}</div></div></div>
-    <div id="au_tow" style="${x.action==='forward_to'?'':'display:none'}"><div class="f"><label>转发给</label><input id="au_to" list="ru_tl" value="${esc((x.to||[]).join(', '))}" placeholder="邮箱，多个用逗号隔开" oninput="ruDirty()"></div>
-      <div class="f"><label>抄送</label><input id="au_cc" list="ru_tl" value="${esc((x.cc||[]).join(', '))}" placeholder="可空" oninput="ruDirty()"></div>${ruDl()}</div>
+    <div id="au_tow" style="${x.action==='forward_to'?'':'display:none'}"><div class="f"><label>转发给</label><div oninput="ruDirty()">${rcpHtml('au_to')}</div></div>
+      <div class="f"><label>抄送</label><div oninput="ruDirty()">${rcpHtml('au_cc')}</div></div></div>
     ${x.sg?'':`<div class="aubtn"><button class="btn pri" id="au_save" disabled onclick="ruEdit('${x.id}')">保存修改</button><span class="sp"></span><a class="lnk danger" onclick="ruDel('${x.id}')">删除这条</a></div>`}
    </div></details></div>`}
 /* 改「主题里有」时实时看最近哪些邮件会算进这一类 */
@@ -3870,37 +3895,40 @@ async function ruAiEdit(id){const t=($('#au_ai')||{}).value.trim(),b=$('#au_aib'
     ${x.unsure?`<div class="bad">${esc(x.unsure)}</div>`:''}
     ${x.changes.length?`<div class="aubtn"><button class="btn sm pri" onclick="ruAiApply('${id}')">应用</button><button class="btn sm ghost" onclick="$('#au_air').innerHTML=''">不用了</button></div>`:''}</div>`}
 async function ruAiApply(id){const r=await post('/api/rules',{op:'apply',id,changes:RU.aiEdit||{}});if(!r.ok)return toast(r.error,6000);
-  toast('已按你说的改好');RU.sel=r.result.id;RU.hist={};RU.aiEdit=null;rulesDraw(r.rules)}
+  RU.sel=r.result.id;RU.hist={};RU.aiEdit=null;rulesDraw(r.rules);r.result.send_off?ruSaved(r):toast('已按你说的改好')}
 function ruOpenEdit(){const d=$('#auDtl .auedit');if(!d)return;d.open=true;d.scrollIntoView({block:'start'});const k=$('#au_kw');if(k)k.focus({preventScroll:true})}
 async function ruLoadHist(force){const x=ruCur();if(!x||(RU.hist[x.id]&&!force))return;const id=x.id;
   const r=await post('/api/rules',x.sg?{op:'history',sender:x.sender,keyword:x.kw||x.key,action:x.action,to:x.to||[]}:{op:'history',id});RU.hist[id]=r.ok?r.result:{mails:[],pending:[],stats:null};
-  if(RU.sel===id&&$('#auDtl')){const ed=$('#auDtl .auedit'),open=ed&&ed.open;$('#auDtl').innerHTML=ruDetail();if(open)$('#auDtl .auedit').open=true}}
+  if(RU.sel===id&&$('#auDtl')){const ed=$('#auDtl .auedit'),open=ed&&ed.open;ruPaint();if(open)$('#auDtl .auedit').open=true}}
 async function ruPeek(a){const el=a.closest('.aud').querySelector('.audb');if(!el.hidden){el.hidden=true;a.textContent='预览正文';return}
   el.hidden=false;a.textContent='收起';el.textContent='正在读取……';const r=await post('/api/box/draft_text',{id:a.closest('.aud').dataset.d});el.textContent=r.ok?(r.result.body||'（正文是空的）'):('读不到：'+r.error)}
 async function ruSend(ids){await loadDir();const ok=await sendDrafts(ids);if(ok)await ruLoadHist(true)}
 function ruDirty(){const a=$('#au_act');if(a)$('#au_tip').hidden=a.value!=='split';if(a)$('#au_tow').style.display=a.value==='forward_to'?'':'none';const b=$('#au_save');if(b)b.disabled=false}
-const ruList=id=>(($(id)||{}).value||'').split(/[,，;；\s]+/).filter(Boolean);
-const ruDl=()=>`<datalist id="ru_tl">${(DIR||[]).slice(0,300).map(c=>`<option value="${esc(c.email||'')}">${esc(c.name||'')}</option>`).join('')}</datalist>`;
-async function ruEdit(id){const to=ruList('#au_to');const b=$('#au_save');b.disabled=true;
-  const r=await post('/api/rules',{op:'edit',id,keyword:$('#au_kw').value.trim(),action:$('#au_act').value,to,cc:ruList('#au_cc')});if(!r.ok){b.disabled=false;return toast(r.error,5000)}
-  toast('已保存');RU.sel=r.result.id;RU.hist={};rulesDraw(r.rules)}
-async function ruAcceptEdit(sid){const to=ruList('#au_to'),x=ruCur();
-  const r=await post('/api/rules',{op:'add',action:$('#au_act').value,sender:x.sender,keyword:$('#au_kw').value.trim(),to:to.length?to:x.to,cc:ruList('#au_cc')});if(!r.ok)return toast(r.error,5000);
+async function ruEdit(id){const x=ruCur(),action=$('#au_act').value,keyword=$('#au_kw').value.trim(),fw=action==='forward_to';if(fw&&!rcpDone('au_to','au_cc'))return;
+  const {to,cc}=RU.ed,b=$('#au_save'),same=action===x.action&&keyword===(x.kw||x.example);
+  b.disabled=true;const r=await post('/api/rules',{op:'edit',id,keyword,action,to,cc,keep:x.send&&same&&fw?{to,cc:cc.filter(e=>!to.includes(e))}:undefined});if(!r.ok){b.disabled=false;return toast(r.error,5000)}
+  RU.sel=r.result.id;RU.hist={};rulesDraw(r.rules);ruSaved(r)}
+async function ruAcceptEdit(sid){if($('#au_act').value==='forward_to'&&!rcpDone('au_to','au_cc'))return;const {to,cc}=RU.ed,x=ruCur();
+  const r=await post('/api/rules',{op:'add',action:$('#au_act').value,sender:x.sender,keyword:$('#au_kw').value.trim(),to:to.length?to:x.to,cc});if(!r.ok)return toast(r.error,5000);
   toast('已设好，以后自动处理');RU.sel=r.result.id;RU.hist={};rulesDraw(r.rules)}
 async function ruOp(b,ok){const r=await post('/api/rules',b);if(!r.ok){toast(r.error,5000);return null}if(ok)toast(ok);if(b.op==='update'&&b.delete)RU.sel=null;rulesDraw(r.rules);return r}
 /* 直接发出：点一次、核对过收件人就开通；两个总开关没开的，在同一个确认框里说清楚、一起打开 */
 const ruTo=x=>x.action==='forward_to'?((x.to||[]).length?[{name:'',to_e:x.to,cc_e:x.cc||[]}]:[]):(((RU.hist[x.id]||{}).plan||{}).groups||[]).filter(g=>!g.off&&(g.to_e||[]).length);
 const ruSame=(x,g)=>{const k=(x.send_to||{})[g.name],n=a=>[...new Set((a||[]).map(e=>String(e).trim().toLowerCase()))].sort().join();return !!k&&n(k.to)===n(g.to_e)&&n(k.cc)===n(g.cc_e)};
-async function ruSendOn(el){const x=ruCur();if(!x)return;const on=el.checked;
-  if(!on){if(!await ruOp({op:'send',id:x.id,on:false},'已关闭，以后先放进草稿箱'))el.checked=true;return}
-  const gs=ruTo(x),lab=a=>(a||[]).map(e=>(nameOf(e)?nameOf(e)+' ':'')+e+(isExt(e)?'【外部】':'')).join('、'),ext=gs.some(g=>[...g.to_e,...(g.cc_e||[])].some(isExt)),sp=x.action==='split';
-  const ok=await uiConfirm(`${x.who||x.sender} 发来、主题里有「${x.kw||x.example}」的邮件，以后${sp?'拆好就直接发出':'会直接转发'}：\n\n${gs.map(g=>`${g.name?g.name+'：':'收件人：'}${lab(g.to_e)}${(g.cc_e||[]).length?`，抄送 ${lab(g.cc_e)}`:''}`).join('\n')}\n\n${ext?'⚠ 有外部地址，公司邮件会自动发到外面，请确认允许这样做。\n\n':''}· 发出后收不回来\n· 发件人可以被冒充，主题对得上也会发出\n${sp?'· 拆得有疑问的不发，留在草稿箱等你看':(x.quote?'· 原邮件的附件和往来记录会一起发出':'· 原邮件的内容和附件会一起发出')}\n· 以后改了收件人或条件，要重新打开${D.auto_send?'':'\n\n「设置 → 安全」里的「允许发送邮件」和「允许自动发送」会一起打开。'}`,{title:'以后不用确认，直接发出？',ok:'我知道风险，直接发出',danger:true});
-  if(!ok){el.checked=false;return}
-  for(const [need,p,b] of [[!D.allow_send,'/api/safety',{on:false}],[!D.auto_send,'/api/auto_send',{on:true}]])if(need){const r=await post(p,b);if(!r.ok){el.checked=false;return toast(r.error==='not found'?'MindDesk 有更新，重启后才能用':'没有打开：'+r.error,5000)}}
-  CFG=null;const seen={};gs.forEach(g=>seen[g.name]={to:g.to_e,cc:g.cc_e||[]});const r=await ruOp({op:'send',id:x.id,on:true,seen},'已打开，下一封开始直接发出');await load();if(!r&&view==='rules')rulesDraw()}
+/* 真正打开、关掉了，开关才跟着变：先拨回原样，成功后整页重画 */
+async function ruSendOn(el){const x=ruCur();if(!x)return;const on=el.checked;el.checked=!!x.send;
+  if(!on)return ruOp({op:'send',id:x.id,on:false},'已关闭，以后先放进草稿箱');
+  /* 收件人就列在上面的表里，点一下直接生效，不再弹窗；只有两个总开关还没开过时说明一次 */
+  if(!D.allow_send||!D.auto_send){
+    if(!await uiConfirm('第一次用，要先允许 MindDesk 自动发邮件。以后打开别的自动化不再问。\n\n· 按上面表里的收件人发，发出后收不回来\n· 拆得有疑问的不发，留在草稿箱\n· 想全部停掉：设置 → 安全',{title:'允许自动发送？',ok:'允许并打开'}))return;
+    for(const [need,p,b] of [[!D.allow_send,'/api/safety',{on:false}],[!D.auto_send,'/api/auto_send',{on:true}]])if(need){const r=await post(p,b);if(!r.ok)return toast(r.error==='not found'?'MindDesk 有更新，重启后才能用':'没有打开：'+r.error,5000)}CFG=null}
+  await ruSendGo(x)}
+async function ruSendGo(x){const seen={};ruTo(x).forEach(g=>seen[g.name]={to:g.to_e,cc:g.cc_e||[]});const r=await ruOp({op:'send',id:x.id,on:true,seen});
+  if(r)toastBack('自动发送已打开，下一封开始直接发出',()=>ruOp({op:'send',id:x.id,on:false},'已关闭，以后先放进草稿箱'));else if(view==='rules')rulesDraw();
+  if(!D.auto_send)await load()}
 async function ruDel(id){const x=RU.items.find(r=>r.id===id);if(!x||!await uiConfirm(`删除这条自动化？\n主题含「${x.kw||x.example}」的邮件以后不再这样处理，改回由 AI 判断。`))return;ruOp({op:'update',id,delete:true},'已删除')}
 /* 新建：说一句话让 AI 填好，或者自己填，或者从最近的邮件里点一封。都只是填表，看过再保存 */
-async function ruNew(){if(!MAILS)await loadMails();await loadDir();const ms=(MAILS||[]).slice(0,40);
+async function ruNew(){if(!MAILS)await loadMails();await loadPeople();const ms=(MAILS||[]).slice(0,40);
   const ppl=[...new Map(ms.filter(m=>m.from).map(m=>[m.from,m.sender||''])).entries()];
   const m=document.createElement('div');m.className='mask on';m.id='ruNew';
   m.innerHTML=`<div class="modal" style="width:min(600px,100%)" role="dialog" aria-label="新建自动化"><div class="mh"><h3>新建自动化</h3><button class="x" onclick="$('#ruNew').remove()" aria-label="关闭">×</button></div>
@@ -3909,22 +3937,25 @@ async function ruNew(){if(!MAILS)await loadMails();await loadDir();const ms=(MAI
       <div class="auai-in"><textarea id="ru_ai" rows="2" placeholder="比如：小王每周发的销售周报，按部门拆好分给各部门负责人" onkeydown="if((event.metaKey||event.ctrlKey)&&event.key==='Enter')ruAi()"></textarea>
       <button class="btn pri" id="ru_aib" onclick="ruAi()">${ic('spark')}填好</button></div><div id="ru_air"></div>`
       :`<div class="tipline">${ic('spark')}开启 AI 后，说一句话就能填好，比如「小王每周发的销售周报，按部门拆好分给各负责人」。<a class="lnk" onclick="$('#ruNew').remove();goSet('大模型')">去开启</a></div>`}</div>
-    <div class="f"><label>当谁发来（可以不填，不填就是任何人）</label><input id="ru_s" list="ru_sl" placeholder="发件人邮箱"><datalist id="ru_sl">${ppl.map(([e,n])=>`<option value="${esc(e)}">${esc(cnName(n))}</option>`).join('')}</datalist></div>
+    <div class="f"><label>当谁发来（可以不填，不填就是任何人）</label>${rcpHtml('ru_s')}</div>
     <div class="f"><label>邮件主题里有</label><input id="ru_k" placeholder="比如：周报数据（日期、编号不用写）"></div>
     <div class="f"><label>怎么处理</label><select id="ru_a" onchange="ruAct()">${RU_ACTS.map(([k,l])=>`<option value="${k}">${l}</option>`).join('')}</select><div class="tipline" id="ru_tip">${RU_TIP}</div></div>
-    <div id="ru_tow" style="display:none"><div class="f"><label>转发给</label><input id="ru_to" list="ru_tl" placeholder="邮箱，多个用逗号隔开"></div>
-      <div class="f"><label>抄送</label><input id="ru_cc" list="ru_tl" placeholder="可空"></div>${ruDl()}
+    <div id="ru_tow" style="display:none"><div class="f"><label>转发给</label>${rcpHtml('ru_to')}</div>
+      <div class="f"><label>抄送</label>${rcpHtml('ru_cc')}</div>
       <div class="f"><label>原邮件</label><div id="ru_kind">${ruKindHtml(false,'ruNewKind')}</div><div class="tipline">不带：对方只看到正文和附件，表格格式不变。带：下面附上完整原邮件</div></div></div>
     <details id="ru_tplw" hidden><summary>邮件模板（可以不设）</summary><div id="ru_tplf"></div></details>
     ${ms.length?`<details class="aupick"><summary>从最近的邮件里选一封，自动填好</summary><div>${ms.slice(0,12).map((x,i)=>`<div class="aupi" onclick="ruPick(${i})"><b>${esc(shortName(x.sender||x.from))}</b><span>${esc(x.subject)}</span></div>`).join('')}</div></details>`:''}
    </div><div class="dlg-f"><span class="tipline">先存草稿，保存后可以打开自动发送</span><span class="sp"></span><button class="btn" onclick="$('#ruNew').remove()">取消</button><button class="btn pri" onclick="ruSave(this)">保存</button></div></div>`;
-  m.onclick=e=>{if(e.target===m)m.remove()};document.body.appendChild(m);RU_MS=ms;RU_Q=false;ruAct();($('#ru_ai')||$('#ru_s')).focus()}
+  m.onclick=e=>{if(e.target===m)m.remove()};RU_N={s:[],to:[],cc:[]};const more=ppl.map(([email,n])=>({email:email.toLowerCase(),name:cnName(n)||email}));
+  for(const [k,label,ph] of [['s','发件人','输入姓名选人，不填就是任何人'],['to','转发给','输入姓名选人'],['cc','抄送','不抄送']])RCP['ru_'+k]={get:()=>RU_N[k],set:l=>{RU_N[k]=l},label,ph,more,one:k==='s'};
+  document.body.appendChild(m);mountRecips(m);RU_MS=ms;RU_Q=false;ruAct();($('#ru_ai')||$('#ru_k')).focus()}
+let RU_N={s:[],to:[],cc:[]};
 let RU_MS=[];
 let RU_Q=false;function ruNewKind(q){RU_Q=q;$('#ru_kind').innerHTML=ruKindHtml(q,'ruNewKind')}
 function ruAct(){const v=$('#ru_a').value,w=$('#ru_tplw'),old=($('#ru_ntpl')||{}).value||'';w.hidden=!['split','forward_to'].includes(v);$('#ru_tplf').innerHTML=w.hidden?'':ruTplForm('ru_ntpl',v,old);
   $('#ru_tow').style.display=v==='forward_to'?'':'none';$('#ru_tip').hidden=v!=='split'}
-function ruFill(x){$('#ru_s').value=x.sender||'';$('#ru_k').value=x.keyword||'';if(x.action){$('#ru_a').value=x.action;ruAct()}if(typeof x.quote==='boolean')ruNewKind(x.quote);
-  if(x.to)$('#ru_to').value=x.to.join(', ');if(x.cc)$('#ru_cc').value=x.cc.join(', ')}
+function ruFill(x){RU_N.s=x.sender?[x.sender]:[];$('#ru_k').value=x.keyword||'';if(x.action){$('#ru_a').value=x.action;ruAct()}if(typeof x.quote==='boolean')ruNewKind(x.quote);
+  if(x.to)RU_N.to=[...x.to];if(x.cc)RU_N.cc=[...x.cc];mountRecips($('#ruNew'))}
 async function ruPick(i){const x=RU_MS[i];if(!x)return;$('.aupick').open=false;
   const r=await post('/api/rules',{op:'pattern',msg_id:x.id});if(!r.ok)return toast(r.error,4000);ruFill(r.result);$('#ru_k').focus()}
 async function ruAi(){const t=($('#ru_ai').value||'').trim();if(!t)return $('#ru_ai').focus();const b=$('#ru_aib'),out=$('#ru_air');b.disabled=true;
@@ -3934,8 +3965,8 @@ async function ruAi(){const t=($('#ru_ai').value||'').trim();if(!t)return $('#ru
   out.innerHTML=`<div class="auai-r">${x.say?`<div>AI 理解为：${esc(x.say)}</div>`:''}
     <div class="${x.n?'':'bad'}">${x.n?`最近有 ${x.n} 封符合，最近一封「${esc(x.example.slice(0,36))}」`:'最近没有符合的邮件，看看下面的发件人和主题对不对'}</div>
     ${x.unsure?`<div class="bad">${esc(x.unsure)}</div>`:''}<div class="mut">已填到下面，看过再保存</div></div>`}
-async function ruSave(b){const action=$('#ru_a').value;b.disabled=true;
-  const r=await post('/api/rules',{op:'add',action,sender:$('#ru_s').value.trim(),keyword:$('#ru_k').value.trim(),to:ruList('#ru_to'),cc:ruList('#ru_cc'),quote:RU_Q,tpl:($('#ru_ntpl')||{}).value||''});b.disabled=false;if(!r.ok)return toast(r.error,5000);
+async function ruSave(b){const action=$('#ru_a').value;if(!rcpDone('ru_s',...(action==='forward_to'?['ru_to','ru_cc']:[])))return;b.disabled=true;
+  const r=await post('/api/rules',{op:'add',action,sender:RU_N.s[0]||'',keyword:$('#ru_k').value.trim(),to:RU_N.to,cc:RU_N.cc,quote:RU_Q,tpl:($('#ru_ntpl')||{}).value||''});b.disabled=false;if(!r.ok)return toast(r.error,5000);
   $('#ruNew').remove();toast('已保存，以后新邮件到了就自动处理');RU.sel=r.result.id;rulesDraw(r.rules)}
 
 /* ---------- 消息：替你做了什么、要提醒你什么，都留一条 ---------- */

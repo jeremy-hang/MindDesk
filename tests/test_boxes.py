@@ -241,6 +241,27 @@ class 两个邮箱(Base):
         with mock.patch.object(demobox, "iter_new", side_effect=RuntimeError("连不上")), self.assertRaises(RuntimeError):
             engine.scan()
 
+    def test_正在用Outlook时来信_只收信_停下来马上核对状态(self):
+        n, real, use = [], demobox.message_states, [True]
+        with mock.patch.object(demobox, "message_states", lambda ids: (n.append(1), real(ids))[1]), mock.patch.object(mail, "in_use", lambda: use[0]):
+            put(A, ("库存明细", "li@corp.test"))
+            with mock.patch.object(mail, "tells", lambda: True), mock.patch.object(engine, "_marks", lambda c: {"a": {"sent": 1, "inbox": 1}}):
+                self.assertEqual((engine.scan(auto=True)["new"], len(n)), (1, 0))
+                self.assertTrue(self.msg("库存明细")["todo_id"])           # 收信、生成待办照常
+                self.assertFalse(engine.touched(self.cfg()))
+                use[0] = False
+                self.assertTrue(engine.touched(self.cfg()))
+                with mail.using(None):
+                    d = demobox._Box()
+                    with d as x:
+                        next(m for m in x["mails"].values() if m["subject"] == "库存明细")["replied"] = True
+                engine.refresh_status()                                   # 你回复了：待办马上变
+                self.assertEqual((len(n), engine.load_state()["todos"][self.msg("库存明细")["todo_id"]]["status"]), (1, "suspected"))
+                self.assertFalse(engine.touched(self.cfg()))
+            use[0] = True
+            engine.scan(auto=True)                                        # 看不出变动的邮箱：和以前一样，每次都核对
+            self.assertEqual(len(n), 2)
+
     def test_加邮箱_旧数据留着_新邮件标明来自哪个(self):
         todo = self.msg("公司报表")["todo_id"]
         self.add()

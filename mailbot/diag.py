@@ -101,11 +101,16 @@ def _outlook(cfg):
     except Exception as e:
         out.append(f"问不到 Outlook：{e}")
     out.append(f"直接读原文：{outwin._RAW_OFF['why'] or '没有报错'}；排队等着改的标签 {outwin.labels_left()} 封；安全提示暂停同步：{'是' if outwin.held() else '否'}")
-    out.append("各项 Outlook 操作（次数 / 平均秒 / 最慢秒 / 出错）：")
+    up, hist = max(1, time.time() - START), outwin.HISTORY
+    used = {k: v["sum"] for k, v in outwin.TIMES.items() if not k.endswith(hist)}
+    share = sum(used.values()) / up, max(used, key=used.get, default=""), up
+    from . import library
+    out.append(f"MindDesk 占着 Outlook 的时间：平时 {sum(used.values()):.0f} 秒，占运行时间的 {share[0]:.1%}；你离开时补历史邮件 {sum(v['sum'] for k, v in outwin.TIMES.items() if k.endswith(hist)):.0f} 秒；历史邮件{'还没补完' if library.left(cfg) else '已经补完'}")
+    out.append("各项 Outlook 操作（次数 / 平均秒 / 最慢秒 / 出错；歇着的时间不算）：")
     for k, v in sorted(outwin.TIMES.items(), key=lambda x: -x[1]["sum"]):
         out.append(f"  {k}：{v['n']} / {v['sum'] / v['n']:.2f} / {v['max']:.1f} / {v['bad']}")
     got, err = wincheck.collect()
-    tips = wincheck.judge(got, a, outwin.TIMES, bool(cfg.get("outlook_categories")))
+    tips = wincheck.judge(got, a, outwin.TIMES, bool(cfg.get("outlook_categories")), share)
     return tips or ["没看出明显的原因"], out + ["", "【这台电脑】"] + wincheck.lines(got, err)
 
 

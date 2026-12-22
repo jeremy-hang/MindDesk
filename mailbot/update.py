@@ -5,11 +5,15 @@
 - 更新前把旧程序备份到 data/backup/程序-<版本号>/，新程序有语法错误或安装中途出错就换回旧的。
 """
 import datetime as dt
+import hashlib
+import http.client
 import io
 import json
 import os
 import re
 import shutil
+import socket
+import ssl
 import subprocess
 import sys
 import threading
@@ -23,11 +27,14 @@ from . import REPO, __version__, engine, osutil
 
 API = "https://api.github.com"
 WEB = "https://github.com"
-HOSTS = ("api.github.com", "github.com", "codeload.github.com")
+CODE = "https://codeload.github.com"
+HOSTS = ("api.github.com", "github.com", "codeload.github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com")
+PACK = "MindDesk-mac.zip"                    # 发布页里的源码包，各系统通用：和 GitHub 按标签现打的包内容一样，但能断点续传、能核对
 MAX_ZIP = 60_000_000
 KEEP = {"data", "config.json", "data-location.json", ".git", ".venv"}          # 更新时绝不碰的
 _state = {"info": None, "checked": None, "next": 0}
 _lock = threading.Lock()
+BY_HAND = "可以换个网络再试；还不行就点「在网页上查看」，用浏览器下载新版，解压后双击新文件夹里的「启动MindDesk」，设置和数据会自动接过来"
 JOB = {"state": "", "text": "", "error": "", "to": "", "pct": None}        # 正在进行的更新：run 进行中 / done 装好了 / fail 没成功
 MAX_WAIT = 2700                                               # 下载最多等 45 分钟；完全没动静的 40 秒就停
 
@@ -43,15 +50,17 @@ def _ver(v):
     return tuple(int(x) for x in (m.group(1).split(".") + ["0"] * 4)[:4]) if m else (0, 0, 0, 0)
 
 
-def _get(url, limit=3_000_000, wait=60, show=None):
-    """下载。wait 是总共最多等几秒：只限制每次读取的话，网速很慢时会没完没了。"""
-    end = time.monotonic() + wait
-    req = urllib.request.Request(url, headers={"User-Agent": "MindDesk", "Accept": "application/vnd.github+json, */*"})
-    with urllib.request.urlopen(req, timeout=40) as r:
+def _get(url, limit=3_000_000, wait=60, show=None, raw=None, accept="application/vnd.github+json, */*"):
+    """下载。wait 是总共最多等几秒：只限制每次读取的话，网速很慢时会没完没了。
+    raw：已经收到的部分，会接着往后下；中途断开时，收到的都留在里面。"""
+    end, raw = time.monotonic() + wait, bytearray() if raw is None else raw
+    head = {"User-Agent": "MindDesk", "Accept": accept, **({"Range": f"bytes={len(raw)}-"} if raw else {})}
+    with urllib.request.urlopen(urllib.request.Request(url, headers=head), timeout=40) as r:
         u = urllib.parse.urlparse(r.geturl())            # 中途被转到别处的一律不要
         if u.scheme != "https" or u.hostname not in HOSTS:
             raise ValueError("更新地址被转到了 GitHub 以外的网站，已停止")
-        raw = bytearray()
+        if raw and r.status != 206:                      # 对方不支持接着下：从头来
+            raw.clear()
         while True:
             part = r.read1(65536)
             if not part:
@@ -66,6 +75,102 @@ def _get(url, limit=3_000_000, wait=60, show=None):
     return bytes(raw)
 
 
+def _reason(e):
+    """没连上的原因，说成看得懂的话。"""
+    e = e.reason if isinstance(e, urllib.error.URLError) and isinstance(getattr(e, "reason", None), Exception) else e
+    if isinstance(e, urllib.error.HTTPError):
+        return f"服务器返回错误 {e.code}"
+    if isinstance(e, (json.JSONDecodeError, UnicodeError)):
+        return "收到的不是更新信息，可能被公司网络拦下了"
+    if isinstance(e, ssl.SSLCertVerificationError):
+        return "网站证书没有通过核对，常见于公司的安全软件或代理"
+    if isinstance(e, socket.gaierror):
+        return "找不到服务器的地址"
+    if isinstance(e, (socket.timeout, TimeoutError)):
+        return "服务器没有回应，或者网速太慢"
+    if isinstance(e, ConnectionRefusedError):
+        return "连接被拒绝"
+    if isinstance(e, (ConnectionError, http.client.HTTPException, ssl.SSLError)):
+        return "连接中途被断开"
+    return str(e)[:100] or type(e).__name__
+
+
+def _lines(info):
+    """能下到更新包的几条线路：(名字, 地址, Accept)。它们先连的服务器各不相同，常见的是 github.com 不通、别的通；
+    所以前两条不经过 github.com。都是 GitHub 自己的服务器，下完都要核对：发布包对指纹（没有指纹的不用），源码包逐个文件对（_genuine）。
+    发布包能接着下，源码包不能。"""
+    out, rp, tag = [], info["repo"], info["tag"]
+    pack = info.get("size") and info.get("sha")
+    if pack and info.get("asset"):
+        out.append(("发布包", f"{API}/repos/{rp}/releases/assets/{info['asset']}", "application/octet-stream"))       # 刚从这里查到新版本，多半是通的
+    out.append(("源码包", f"{CODE}/{rp}/zip/refs/tags/{tag}", "*/*"))
+    if pack:
+        out.append(("发布包", f"{WEB}/{rp}/releases/download/{tag}/{PACK}", "*/*"))
+    return out
+
+
+def _genuine(raw, info):
+    """源码包是 GitHub 现打的，没有整包指纹：拿这一版的官方文件清单，逐个核对内容。多一个、少一个、改过一个字，都不装。"""
+    tree = json.loads(_get(f"{API}/repos/{info['repo']}/git/trees/{info['tag']}?recursive=1").decode("utf-8"))
+    want = {e["path"]: e["sha"] for e in tree.get("tree") or [] if e.get("type") == "blob"}
+    mark = lambda d: hashlib.sha1(b"blob %d\0" % len(d) + d).hexdigest()
+    seen = set()
+    with zipfile.ZipFile(io.BytesIO(raw)) as z:
+        if sum(i.file_size for i in z.infolist()) > 300_000_000:
+            return False
+        for i in z.infolist():
+            if i.is_dir():
+                continue
+            path, d = i.filename.partition("/")[2], z.read(i)
+            if want.get(path) not in (mark(d), mark(d.replace(b"\r\n", b"\n"))):      # .bat 打包时换成了 Windows 的换行
+                return False
+            seen.add(path)
+    return bool(want) and not tree.get("truncated") and all(p.startswith("docs/") for p in set(want) - seen)      # 说明文档的截图本来就不进包
+
+
+def _download(info, show):
+    """下载更新包。几条线路轮着试，最多三轮：不通就马上换下一条；断了但有进展的，接着往下下。"""
+    end, why, lines = time.monotonic() + MAX_WAIT, "", _lines(info)
+    size, sha, pack = info.get("size") or 0, info.get("sha") or "", bytearray()        # pack：发布包收到的部分，换线路也能接着用
+    for turn in range(3):
+        for line in list(lines):
+            name, url, accept = line
+            whole = name == "发布包"
+            while True:
+                raw = pack if whole else bytearray()
+                had = len(raw)
+                try:
+                    _get(url, MAX_ZIP, max(1, end - time.monotonic()), show, raw, accept)
+                    if whole and len(raw) < size:
+                        raise ConnectionResetError("没有收完就断了")
+                    if whole and (len(raw) != size or sha and hashlib.sha256(raw).hexdigest() != sha):
+                        raise ValueError("收到的文件和发布的不一样")
+                    if raw[:2] != b"PK":
+                        raise ValueError("收到的不是更新包，可能被公司网络拦下了")
+                    if not whole and not _genuine(bytes(raw), info):
+                        raise ValueError("收到的文件和发布的不一样")
+                    return bytes(raw)
+                except (OSError, http.client.HTTPException, ValueError) as e:
+                    why = _reason(e)
+                    engine.log(f"更新包没有下完（{name}，{urllib.parse.urlparse(url).hostname}，已收到 {len(raw) / 1e6:.1f} MB）：{why}（{type(e).__name__} {str(e)[:120]}）")
+                    if time.monotonic() >= end:
+                        raise ValueError("到 GitHub 的网络太慢，下载没有完成。" + BY_HAND) from e
+                    if isinstance(e, ValueError):                    # 内容不对：收到的不能要
+                        raw.clear()
+                    if isinstance(e, ValueError) or isinstance(e, urllib.error.HTTPError) and e.code < 500:      # 再试也一样：这条不用了
+                        lines.remove(line)
+                        break
+                if not whole or len(raw) - had < 65536:
+                    break
+                JOB["text"] = "网络断了，正在接着下载"
+                time.sleep(1)
+            JOB["text"] = "这条线路不通，正在换一条"
+        if not lines:
+            break
+        time.sleep(min(3 * turn + 2, max(0, end - time.monotonic())))
+    raise ValueError(f"下载没有成功：{why}。" + BY_HAND)
+
+
 def check():
     """查最新版本。返回给页面显示的信息。"""
     rp = repo()
@@ -75,14 +180,14 @@ def check():
         j = json.loads(_get(f"{API}/repos/{rp}/releases/latest").decode("utf-8"))
     except urllib.error.HTTPError as e:
         raise ValueError({404: "这个仓库不存在，或者还没有发布过版本", 403: "查询太频繁，请过一会儿再试"}.get(e.code, f"更新服务器返回错误 {e.code}"))
-    except (OSError, ValueError) as e:
-        raise ValueError("连不上更新服务器，请检查网络") from e
+    except (OSError, http.client.HTTPException, ValueError) as e:
+        raise ValueError(f"连不上更新服务器：{_reason(e)}。请检查网络") from e
     tag = str(j.get("tag_name") or "")
     if not re.fullmatch(r"[\w.\-+]{1,60}", tag):
         raise ValueError("最新版本的编号不对，请联系作者")
-    # 更新包和安装包里的 Mac 版内容一样，用它的大小算进度（下载时 GitHub 不说总共多大）
-    size = next((a.get("size") for a in j.get("assets") or [] if a.get("name") == "MindDesk-mac.zip"), 0)
-    info = {"size": size if isinstance(size, int) else 0, "latest": tag.lstrip("vV"), "tag": tag, "new": _ver(tag) > _ver(__version__), "notes": str(j.get("body") or "")[:4000], **notes(str(j.get("body") or "")[:4000]),
+    pack = next((a for a in j.get("assets") or [] if a.get("name") == PACK), {})
+    size, sha = pack.get("size"), re.fullmatch(r"sha256:([0-9a-f]{64})", str(pack.get("digest") or ""))
+    info = {"asset": pack.get("id") if isinstance(pack.get("id"), int) else 0, "size": size if isinstance(size, int) else 0, "sha": sha.group(1) if sha else "", "latest": tag.lstrip("vV"), "tag": tag, "new": _ver(tag) > _ver(__version__), "notes": str(j.get("body") or "")[:4000], **notes(str(j.get("body") or "")[:4000]),
             "date": str(j.get("published_at") or "")[:10], "repo": rp, "url": f"{WEB}/{rp}/releases/tag/{tag}"}
     _state.update(info=info, checked=dt.datetime.now().isoformat(timespec="seconds"))
     return info
@@ -321,14 +426,8 @@ def install(tag):
         _git("pull", "--ff-only")
         where = "git"
     else:
-        try:
-            JOB["text"] = "正在下载"
-            raw = _get(f"{WEB}/{info['repo']}/archive/refs/tags/{tag}.zip", MAX_ZIP, MAX_WAIT,
-                       _progress(info.get("size") or 0))
-        except TimeoutError as e:
-            raise ValueError("到 GitHub 的网络太慢，下载没有完成。可以换个网络再试，或者点「在网页上查看」手动下载") from e
-        except OSError as e:
-            raise ValueError("下载没有成功，请检查网络后再试") from e
+        JOB["text"] = "正在下载"
+        raw = _download(info, _progress(info.get("size") or 0))
         tmp = os.path.join(engine.DATA, "update_tmp")
         shutil.rmtree(tmp, ignore_errors=True)
         os.makedirs(tmp)

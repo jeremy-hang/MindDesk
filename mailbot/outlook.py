@@ -21,6 +21,10 @@ LS = "\x1d"  # 列表分隔
 _FORBIDDEN = re.compile(r"\b(send|delete|permanently|move|redirect|reply|forward)\b", re.I)
 
 
+class Later(RuntimeError):
+    """不着急的后台读取：你回来用电脑了，先停下，等你离开再接着做。不是出错。"""
+
+
 class SafetyViolation(Exception):
     pass
 

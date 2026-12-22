@@ -6,12 +6,14 @@
 - 搜索用 SQLite 全文索引（trigram，中文直接可搜），两个字的词（如「浙江」）用 LIKE 补上；
 - 只读 Outlook，不改邮件；卡片里每条都带原邮件 id，可以回到原文核对。
 """
+import contextlib
 import datetime as dt
 import json
 import os
 import re
 import sqlite3
 import threading
+import time
 
 from . import accounts, engine
 
@@ -148,16 +150,19 @@ def capture_sent(days, source="scan", heads=()):
     n = 0
     got = have([m["id"] for m in heads]) if heads else ()
     known = {m["id"]: m["time"] for m in heads if m["id"] in got} if heads else _times() if source == "backfill" else {}
+    if source == "backfill":
+        mail.only_away()
     for batch in mail.iter_new(mail.sent_expr(cfg), known, days, max_body=BODY_MAX):
         known = have([m["id"] for m in batch])
         n += add([sent_card(m, cfg, source) for m in batch if m["id"] not in known])
         if source == "backfill":
             STATUS["msg"] = f"补收你发出的邮件：已收 {n} 封（到 {batch[-1]['time'][:10]}）"
+            mail.only_away()
     return n
 
 
-def add(cards):
-    """写入卡片（同一封邮件再写会覆盖）。"""
+def add(cards, keep=False):
+    """写入卡片（同一封邮件再写会覆盖）。keep：已经有的不动。"""
     cards = [x for x in cards if x and x.get("id")]
     if not cards:
         return 0
@@ -165,6 +170,8 @@ def add(cards):
         c = _conn()
         try:
             with c:
+                if keep:
+                    cards = [x for x in cards if not c.execute("SELECT 1 FROM cards WHERE id=?", (x["id"],)).fetchone()]
                 for x in cards:
                     _put(c, x)
         finally:
@@ -173,10 +180,10 @@ def add(cards):
 
 
 def _times():
-    """已经收进来的 {编号: 时间}。"""
+    """已经收进来的 {编号: 时间}。只收了标题和开头的（source 是 list）不算，全文还要读。"""
     c = _conn()
     try:
-        return {r[0]: r[1] for r in c.execute("SELECT id, time FROM cards")}
+        return {r[0]: r[1] for r in c.execute("SELECT id, time FROM cards WHERE source IS NOT 'list'")}
     finally:
         c.close()
 
@@ -190,7 +197,7 @@ def have(ids):
         out = set()
         for i in range(0, len(ids), 500):
             part = ids[i:i + 500]
-            out |= {r[0] for r in c.execute(f"SELECT id FROM cards WHERE id IN ({','.join('?' * len(part))})", part)}
+            out |= {r[0] for r in c.execute(f"SELECT id FROM cards WHERE source IS NOT 'list' AND id IN ({','.join('?' * len(part))})", part)}
         return out
     finally:
         c.close()
@@ -299,7 +306,7 @@ def related(grams_fn, qg, limit=10, days=400):
     cut = (dt.datetime.now() - dt.timedelta(days=days)).isoformat()
     c = _conn()
     try:
-        rows = c.execute("SELECT id, time, subject, sender, sender_name, recipients, category, summary, digest, facts, topics, attachments,"
+        rows = c.execute("SELECT id, time, subject, sender, sender_name, recipients, category, summary, digest, facts, topics, attachments, source,"
                          " substr(body, 1, 1500) AS body FROM cards WHERE time >= ? AND category != 'low'", (cut,)).fetchall()
     finally:
         c.close()
@@ -317,23 +324,25 @@ def stats():
     c = _conn()
     try:
         n, first = c.execute("SELECT COUNT(*), MIN(time) FROM cards").fetchone()
-        pending = c.execute("SELECT COUNT(*) FROM cards WHERE enriched=0 AND category!='low' AND time >= ?",
+        pending = c.execute("SELECT COUNT(*) FROM cards WHERE enriched=0 AND source IS NOT 'list' AND category!='low' AND time >= ?",
                             (_enrich_cut(),)).fetchone()[0]
         sent = c.execute("SELECT COUNT(*) FROM cards WHERE category='sent'").fetchone()[0]
         return {"cards": n or 0, "pending": pending, "sent": sent, "first": first, "backfill": _meta(c, "backfill"),
-                "running": STATUS["running"], "msg": STATUS["msg"]}
+                "running": STATUS["running"], "msg": STATUS["msg"], "later": left()}
     finally:
         c.close()
 
 
 # ---------------- 补收历史 + 后台整理 ----------------
 def backfill(days=BACKFILL_DAYS, tag=""):
-    """第一次：把 Outlook 收件箱过去半年的邮件做成卡片（先按规则分类，概要留给后台 AI 整理）。只读 Outlook。"""
+    """第一次：把 Outlook 收件箱过去半年的邮件做成卡片（先按规则分类，概要留给后台 AI 整理）。只读 Outlook。
+    只在你离开电脑时做，回来就停（抛出 mail.Later）。"""
     from . import mail
     from .analyzer import analyze_rules, is_self_mail
     cfg = accounts.conf()                                      # 有几个邮箱时，由 _background 指明在补哪一个
     st = engine.load_state()
     n = 0
+    mail.only_away()
     STATUS.update(running=True, msg="正在从 Outlook 补收过去半年的邮件……")
     try:
         # 已经收过的不再读：补到一半关机、重启，下次接着补，不从头来
@@ -351,6 +360,7 @@ def backfill(days=BACKFILL_DAYS, tag=""):
                 cards.append(card_from(m, res, "backfill"))
             n += add(cards)
             STATUS["msg"] = f"补收历史邮件：已收 {n} 封（到 {batch[-1]['time'][:10]}）"
+            mail.only_away()
         c = _conn()
         try:
             with c:
@@ -433,9 +443,9 @@ def enrich(max_batches=40):
         for _ in range(max_batches):
             c = _conn()
             try:
-                rows = c.execute("SELECT * FROM cards WHERE enriched=0 AND category!='low' AND time >= ? ORDER BY time DESC LIMIT ?",
+                rows = c.execute("SELECT * FROM cards WHERE enriched=0 AND source IS NOT 'list' AND category!='low' AND time >= ? ORDER BY time DESC LIMIT ?",
                                  (_enrich_cut(), ENRICH_BATCH)).fetchall()
-                left = c.execute("SELECT COUNT(*) FROM cards WHERE enriched=0 AND category!='low' AND time >= ?",
+                left = c.execute("SELECT COUNT(*) FROM cards WHERE enriched=0 AND source IS NOT 'list' AND category!='low' AND time >= ?",
                                  (_enrich_cut(),)).fetchone()[0]
             finally:
                 c.close()
@@ -458,6 +468,145 @@ def background():
     from . import mail
     with mail.low():
         _background()
+
+
+def left(cfg=None):
+    """还有没有邮箱的历史邮件没补完。"""
+    cfg = cfg or engine.load_config()
+    c = _conn()
+    try:
+        return any(not _meta(c, k + accounts.tag(b, cfg)) for b in accounts.each(cfg) for k in ("backfill", "backfill_sent"))
+    finally:
+        c.close()
+
+
+_out_job, _out_at = threading.Lock(), {"next": 0}
+STEP = 15                    # 列表一次取几天的
+
+
+def _boxes_to_list(cfg):
+    c = _conn()
+    try:
+        return [b for b in accounts.each(cfg) for t in [accounts.tag(b, cfg)] if _kind(b) == "outlook"
+                and not (_meta(c, "outlined" + t) or _meta(c, "backfill" + t) and _meta(c, "backfill_sent" + t))]
+    finally:
+        c.close()
+
+
+def _kind(b):
+    from . import mail
+    return mail.kind(b)
+
+
+def outline_left(cfg=None):
+    return time.time() >= _out_at["next"] and bool(_boxes_to_list(cfg or engine.load_config()))
+
+
+def _listed(m, cfg, sent):
+    """列表里的一封 → 卡片：有标题、人和开头一段，全文以后再读。"""
+    from .analyzer import SELF_SYS, analyze_rules, is_self_mail
+    if not sent:
+        return None if is_self_mail(m, cfg) else dict(card_from(m, analyze_rules(m, cfg), "list"), enriched=False)
+    if m.get("to"):                                                # Mac 的列表里就有收件人地址
+        return sent_card(m, cfg, "list")
+    who = [n for n in m.get("to_names") or [] if n not in (cfg.get("my_name"), cfg.get("account"))]
+    if not who or SELF_SYS.match(m.get("subject") or ""):
+        return None
+    return {"id": str(m["id"]), "time": m["time"], "subject": m["subject"], "sender": (cfg.get("account") or "").lower(), "sender_name": cfg.get("my_name") or "我",
+            "category": "sent", "priority": 3, "summary": m["subject"][:120], "recipients": who[:12], "attachments": [], "body": _clean_body(m.get("body"), "sent"),
+            "engine": "rules", "enriched": False, "source": "list"}
+
+
+def outline():
+    """第一次：先把过去半年的邮件按列表收进来（标题、发件人、开头一段），几分钟就能搜到，不用等全文补完。
+    一次只取十几天的，取完歇一会儿；你一用 Outlook 就停，下次接着取。"""
+    from . import kb, mail
+    if not _out_job.acquire(blocking=False):
+        return
+    n = 0
+    try:
+        cfg = engine.load_config()
+        todo = {accounts.key(b) for b in _boxes_to_list(cfg)}
+        for one in accounts.loop(cfg, "收历史邮件的列表"):
+            with one as b:
+                if accounts.key(b) not in todo:
+                    continue
+                accounts.skip_closed(b)
+                tag, now = accounts.tag(b, cfg), dt.datetime.now().replace(hour=0, minute=0, second=0, microsecond=0) + dt.timedelta(days=1)
+                for folder in ("inbox", "sent"):
+                    k = f"outline:{folder}{tag}"
+                    c = _conn()
+                    try:
+                        end = _meta(c, k) or now.isoformat()                        # 已经往回取到哪天了
+                    finally:
+                        c.close()
+                    while end > (now - dt.timedelta(days=BACKFILL_DAYS)).isoformat():
+                        if mail.in_use():
+                            return
+                        t0, until = time.monotonic(), dt.datetime.fromisoformat(end)
+                        since = until - dt.timedelta(days=STEP)
+                        got = mail.outline(folder, since, until)
+                        if got is None:                                              # 不能按时间段取的（Mac）：一次过，取一批歇一下
+                            since = now - dt.timedelta(days=BACKFILL_DAYS)
+                            expr = mail.inbox_expr(b["account"]) if folder == "inbox" else mail.sent_expr(b)
+                            parts = mail.iter_new(expr, _times(), BACKFILL_DAYS, 0, with_body=False, batch=50)
+                        else:
+                            parts = [got]
+                        for part in parts:
+                            n += add([_listed(m, b, folder == "sent") for m in part], keep=True)
+                            if folder == "inbox":
+                                kb.listed(part)
+                            time.sleep(min(20, max(1, 2 * (time.monotonic() - t0))))
+                            t0 = time.monotonic()
+                        end = since.isoformat()
+                        c = _conn()
+                        try:
+                            with c:
+                                _meta(c, k, end)
+                        finally:
+                            c.close()
+                c = _conn()
+                try:
+                    with c:
+                        _meta(c, "outlined" + tag, engine.now().isoformat(timespec="seconds"))
+                finally:
+                    c.close()
+    except Exception as e:
+        _out_at["next"] = time.time() + 600
+        engine.log(f"收历史邮件的列表没有做完，稍后接着做：{e}")
+    finally:
+        _out_job.release()
+        if n:
+            engine.log(f"资料库：按列表收下 {n} 封历史邮件，已经能搜到，全文之后再补")
+
+
+def complete(ids, most=5):
+    """你正在等答案：这几封里只有标题和开头的，现在就把全文读出来。返回 {编号: 卡片}，读不了的不在里面。"""
+    from . import mail
+    out = {}
+    for i in ids:
+        c = _conn()
+        try:
+            r = c.execute("SELECT * FROM cards WHERE id=? AND source='list'", (str(i),)).fetchone()
+        finally:
+            c.close()
+        if not r or len(out) >= most:
+            continue
+        try:
+            with accounts.using(accounts.owner(i)) if accounts.routed() else contextlib.nullcontext():
+                m = mail.fill([{"id": str(i), "time": r["time"], "partial": True}], BODY_MAX)[0]
+                body = m.get("body") or mail.read_body(str(i), BODY_MAX)
+        except Exception as e:
+            engine.log(f"读历史邮件的全文没有成功：{e}")
+            continue
+        if m.get("unreadable"):
+            continue
+        old = _out(r)
+        card = {**{k: r[k] for k in ("id", "time", "subject", "sender", "sender_name", "category", "priority", "summary", "digest", "engine")}, "facts": old["facts"], "topics": old["topics"],
+                "recipients": old["to"], "attachments": m.get("attachments") or old["attachments"], "body": _clean_body(body, r["category"]), "enriched": bool(r["enriched"]), "source": "backfill"}
+        add([card])
+        out[str(i)] = card
+    return out
 
 
 def _fill_box(tag):
@@ -494,7 +643,10 @@ def _background():
         for one in accounts.loop(cfg, "资料库补收"):              # 每个邮箱各补一次，后来加的邮箱也会补
             with one as b:
                 accounts.skip_closed(b)
-                _fill_box(accounts.tag(b, cfg))
+                try:
+                    _fill_box(accounts.tag(b, cfg))
+                except mail.Later:                               # 你回来了：这个邮箱的历史先不补，别的邮箱和 AI 整理照常
+                    pass
         enrich()
     except Exception as e:
         STATUS.update(running=False, msg="")

@@ -28,7 +28,7 @@ import zlib
 
 from . import accounts, osutil
 from .osutil import notify  # noqa: F401  统一接口的一部分（见 mail.py）
-from .outlook import SafetyViolation, _ctl
+from .outlook import Later, SafetyViolation, _ctl
 
 SENT, CALENDAR = 2, 1                     # 上层按编号取「已发送」和日历，这里是固定值
 F_DELETED, F_SENT, F_INBOX, F_CALENDAR, F_CONTACTS, F_DRAFTS, F_JUNK = 3, 5, 6, 9, 10, 16, 23
@@ -71,7 +71,7 @@ def _denied(e):
 
 def _stop(e):
     """单封出错可以跳过；被安全红线或 Outlook 拦下的不能跳过，否则会存下一批没有发件人和正文的邮件。"""
-    if isinstance(e, (SafetyViolation, Blocked)):
+    if isinstance(e, (SafetyViolation, Blocked, Later)):
         raise e
     if _denied(e):
         raise Blocked(BLOCKED_MSG) from e
@@ -89,9 +89,9 @@ def _patient(f, *a):
 
 # 读一个属性要跨进程问 Outlook，来回次数就是读信快慢的关键。通用的写法每拿到一个对象，都要先问三四次「你是什么类型」，
 # 每个属性再问一次编号。这里直接调用：同一类对象的属性编号是固定的，问过一次就记住。
-_METHODS = set("""Activate ActiveExplorer Add ClearTaskFlag CreateRecipient Display GetArray GetDefaultFolder GetExchangeDistributionList GetExchangeUser GetFirst GetItemFromID
+_METHODS = set("""Activate ActiveExplorer Add ClearTaskFlag CreateRecipient Display GetArray GetDefaultFolder GetExchangeDistributionList GetExchangeUser GetFirst GetFolderFromID GetItemFromID
     GetNamespace GetNext GetOrganizer GetProperty GetRootFolder GetTable Item MarkAsTask Resolve ResolveAll Restrict Save SaveAsFile SetProperty Sort""".split())
-_TYPES = {"GetNamespace": "ns", "Accounts": "accs", "DeliveryStore": "store", "GetDefaultFolder": "folder", "GetRootFolder": "folder", "GetTable": "table",
+_TYPES = {"GetNamespace": "ns", "Accounts": "accs", "DeliveryStore": "store", "GetDefaultFolder": "folder", "GetFolderFromID": "folder", "GetRootFolder": "folder", "GetTable": "table",
           "Columns": "cols", "Recipients": "rcps", "Attachments": "atts", "PropertyAccessor": "pa", "Items": "items", "Restrict": "items", "Folders": "folders",
           "AddressEntry": "ae", "Sender": "ae", "GetOrganizer": "ae", "GetExchangeUser": "eu", "GetExchangeDistributionList": "edl", "CreateRecipient": "rcp"}
 _MEMBER = {"accs": "acc", "cols": "col", "rcps": "rcp", "atts": "att", "folders": "folder"}      # 集合里取出来的是哪一类；邮件夹里什么都有，不记
@@ -274,15 +274,18 @@ def _loop():
     except ImportError:
         pass
     while True:
-        level, _, job = _jobs.get()
-        _state["level"] = level
-        _do(job)
+        _do(_jobs.get()[2])
 
 
 def _do(job):
     if not job["lock"].acquire(blocking=False):            # 等太久，调用的人已经放弃了：不要再做
         return
-    t0 = time.monotonic()
+    if job.get("level") == 2 and not osutil.away():         # 排队的时候你回来了
+        job["error"] = Later(LATER)
+        job["done"].set()
+        return
+    t0, keep = time.monotonic(), {k: _state.get(k) for k in ("level", "quick", "rest", "wait", "last")}
+    _state.update(level=job.get("level", 0), quick=job.get("quick"), rest=0.0, wait=0.0, last=t0)
     try:
         with accounts.using(job["box"]):                     # 交代这件事的人在操作哪个邮箱，这里就对着哪个
             job["result"] = job["f"](_ns(), *job["a"], **job["k"])
@@ -294,7 +297,9 @@ def _do(job):
             _user["on"] = False
             e = Blocked(BLOCKED_MSG)
         job["error"] = e if isinstance(e, (RuntimeError, ValueError)) else OutlookError("Outlook 出错：" + _why(e))
-    _timed(job["f"].__name__, t0, "error" in job)
+    late = isinstance(job.get("error"), Later)
+    _timed(job["f"].__name__ + (HISTORY if job.get("level") == 2 else ""), time.monotonic() - t0 - _state["rest"], "error" in job and not late)
+    _state.update(keep)
     job["done"].set()
 
 
@@ -314,13 +319,15 @@ def _using():
 
 # 每种 Outlook 操作做了几次、一共多久、最慢一次多久、出错几次：卡的时候看这个就知道是谁占着
 TIMES, _told = {}, {"at": 0.0}
+HISTORY = "（补历史）"                                       # 这类只在你离开电脑时做，和平时的分开记
 
 
-def _timed(name, t0, bad):
-    n, s = TIMES.setdefault(name, {"n": 0, "sum": 0.0, "max": 0.0, "bad": 0}), time.monotonic() - t0
+def _timed(name, s, bad):
+    """s：真正占着 Outlook 的秒数，中间歇着和让出去的不算。"""
+    n = TIMES.setdefault(name, {"n": 0, "sum": 0.0, "max": 0.0, "bad": 0})
     n["n"], n["sum"], n["max"], n["bad"] = n["n"] + 1, n["sum"] + s, max(n["max"], s), n["bad"] + bad
     from .engine import log
-    if s > (20 if name == "_load" else 2):                 # 成批读信本来就要几秒，中间会让出来
+    if s > (20 if name.startswith("_load") else 2):                 # 成批读信本来就要几秒，中间会让出来
         log(f"Outlook 操作慢：{name} 用了 {s:.0f} 秒{'（你当时正在用 Outlook）' if _front['on'] else ''}")
     if time.time() - _told["at"] > 3600:                   # 每小时记一笔，重启以后也查得到
         if _told["at"]:
@@ -328,30 +335,53 @@ def _timed(name, t0, bad):
         _told["at"] = time.time()
 
 
+HANDS, WAIT_ONE, WAIT_JOB = 1.2, 4, 60        # 手停下这么久才去读；一封最多等几秒；一件事里一共最多等几秒
+
+
 def _let():
     """后台每读一封就看一下：有更要紧的（你点的操作、正在同步的新邮件）在等，先做它。
-    Outlook 一次只能做一件事，一直不停地问，它自己的窗口也会卡，所以顺便歇一下。"""
-    me = _state.get("level", 0)
-    while me:
-        try:
-            x = _jobs.get_nowait()
-        except queue.Empty:
-            break
-        if x[0] >= me:
-            _jobs.put(x)
-            break
-        _do(x[2])
-        _state["level"] = me
-    busy = _using() and not _user["on"]                    # 你正在用 Outlook：多歇一会儿，让它的窗口跟得上
-    time.sleep(0.2 if busy else 0.04 if me == 2 else 0.002)
+    Outlook 一次只能做一件事，我们问的时候它的窗口就动不了，所以：
+    - 补历史邮件这类不着急的，你一回来用电脑就停，等你离开再接着补；
+    - 平时收新邮件，你正在 Outlook 里打字、点鼠标时，等手停下来再读下一封；
+    - 其他时候，读得越慢歇得越久，不连着占。"""
+    me, t0 = _state.get("level", 0), time.monotonic()
+    try:
+        while me:
+            try:
+                x = _jobs.get_nowait()
+            except queue.Empty:
+                break
+            if x[0] >= me:
+                _jobs.put(x)
+                break
+            _do(x[2])
+        if me == 2 and not osutil.away():
+            raise Later(LATER)
+        if not me or _state.get("quick"):
+            time.sleep(0.002)
+        elif me == 1 and _using():
+            while _state["wait"] < WAIT_JOB and time.monotonic() - t0 < WAIT_ONE and osutil.idle_seconds() < HANDS and _jobs.empty():
+                time.sleep(0.1)
+                _state["wait"] += 0.1
+        else:
+            time.sleep(0.04 if me == 2 else min(0.5, max(0.002, (t0 - (_state.get("last") or t0)) / 2)))
+    finally:
+        _state["last"] = time.monotonic()
+        _state["rest"] = (_state.get("rest") or 0) + _state["last"] - t0
 
 
+def in_use():
+    """你正在用 Outlook：不着急的同步先等等。"""
+    return osutil.WIN and _using()
+
+
+LATER = "你正在用电脑，等你离开时再接着补"
 _mine = threading.local()
 
 
 @contextlib.contextmanager
 def low():
-    """不着急的后台任务（补收半年的历史邮件这些）包在里面：排在最后，让着同步和你点的操作。"""
+    """不着急的后台任务（补收半年的历史邮件这些）包在里面：排在最后，而且只在你离开电脑时做，你在用时会抛出 Later。"""
     _mine.low = True
     try:
         yield
@@ -381,11 +411,14 @@ def _com(wait=300, bulk=False, give=False):
                 if not (_state["thread"] and _state["thread"].is_alive()):
                     _state["thread"] = threading.Thread(target=_loop, daemon=True, name="outlook")
                     _state["thread"].start()
-            job = {"f": f, "a": a, "k": k, "box": accounts.current(), "done": threading.Event(), "lock": threading.Lock()}
+            level = 2 if getattr(_mine, "low", False) else int(bulk or give)
+            if level == 2 and not osutil.away():
+                raise Later(LATER)
+            job = {"f": f, "a": a, "k": k, "box": accounts.current(), "done": threading.Event(), "lock": threading.Lock(), "level": level, "quick": give}
             with _start:
                 _state["n"] += 1
-                _jobs.put((2 if bulk and getattr(_mine, "low", False) else int(bulk or give), _state["n"], job))
-            late = _await(job, wait)
+                _jobs.put((level, _state["n"], job))
+            late = _await(job, max(wait, 600) if level == 2 else wait)       # 不着急的排在最后，多等一会儿
             if late:
                 began = not job["lock"].acquire(blocking=False)
                 if isinstance(late, Blocked):
@@ -432,6 +465,9 @@ class _DB:
             CREATE TABLE IF NOT EXISTS bad(id INTEGER PRIMARY KEY, n INTEGER);
             CREATE TABLE IF NOT EXISTS heads(id INTEGER PRIMARY KEY, time TEXT, j TEXT);
             """)
+            if "at" not in [r[1] for r in self.c.execute("PRAGMA table_info(items)")]:      # 收到的时间；「-」是不在收件箱里
+                self.c.execute("ALTER TABLE items ADD COLUMN at TEXT")
+                self.c.execute("ALTER TABLE items ADD COLUMN folder TEXT")            # 移到了哪个文件夹
             if not self.c.execute("SELECT 1 FROM sqlite_sequence WHERE name='items'").fetchone():
                 self.c.execute("INSERT INTO sqlite_sequence(name, seq) VALUES('items', ?)", (base(_account()),))
             self.c.commit()
@@ -445,11 +481,12 @@ class _DB:
         self.c.close()
 
 
-def _ids(entries, store):
-    """一批 Outlook 编号换成数字编号，没见过的新分配。"""
+def _ids(entries, store, times=()):
+    """一批 Outlook 编号换成数字编号，没见过的新分配。times：各是什么时候收到的，记下来，以后只查需要的那一段。"""
     with _DB() as d:
         for e in entries:
             d.execute("INSERT INTO items(entry, store) SELECT ?, ? WHERE NOT EXISTS(SELECT 1 FROM items WHERE entry=?)", (e, store, e))
+        d.executemany("UPDATE items SET at=? WHERE entry=? AND (at IS NULL OR at='-')", list(zip(times, entries)))
         return [str(d.execute("SELECT id FROM items WHERE entry=?", (e,)).fetchone()[0]) for e in entries]
 
 
@@ -656,9 +693,31 @@ _COLS = {"subject": "Subject", "name": "SenderName", "addr": "SenderEmailAddress
 _meta = {}
 
 
+_lists = {}                                  # {(邮箱, 文件夹, 几天, …): (变动记号, 时间, 列表, 标题这些)}
+
+
+def _heads(folder, days, limit=0, full=False):
+    """从新到旧：[(编号, 时间, Outlook 编号)]。full：顺便把标题、发件人这些记在 _meta 里。
+    先看文件夹有没有变过：没变就用上次的，不用把列表重新筛选、排序。正好收一封删一封可能看不出来，所以最多用十分钟。"""
+    k, now = (_account(), folder, days, limit, full), time.time()
+    mark = _folder_mark(folder)
+    old = _lists.get(k)
+    if old and mark and old[0] == mark and now - old[1] < 600 and not _user["on"]:
+        if full:
+            _meta.clear()
+            _meta.update(old[3])
+        return list(old[2])
+    got = _heads_read(folder, days, limit, full)
+    if days <= 60:
+        while len(_lists) >= 20:
+            _lists.pop(next(iter(_lists)))
+        _lists[k] = mark, now, got, dict(_meta) if full else {}
+    return list(got)
+
+
 @_com(bulk=True)
-def _heads(ns, folder, days, limit=0, full=False):
-    """从新到旧：[(编号, 时间, Outlook 编号)]。一次成批取，几千封也很快。full：顺便把标题、发件人这些记在 _meta 里。"""
+def _heads_read(ns, folder, days, limit=0, full=False):
+    """一次成批取，几千封也很快。"""
     st = _store(ns)
     f = st.GetDefaultFolder(F_INBOX if folder == "inbox" else F_SENT)
     since = dt.datetime.now() - dt.timedelta(days=days)
@@ -672,10 +731,11 @@ def _heads(ns, folder, days, limit=0, full=False):
     e, t, c = (names.index(x) for x in ("EntryID", "ReceivedTime", "MessageClass"))
     at = {k: names.index(n) for k, n in _COLS.items() if n in names} if full else {}
     while not tb.EndOfTable and not (limit and len(out) >= limit):
+        _let()
         for r in tb.GetArray(200) or ():
             if r[t] is not None and str(r[c] or "").startswith(("IPM.Note", "IPM.Schedule.Meeting")):
                 out.append((r[e], _time(r[t]).isoformat(timespec="seconds"), dict({k: r[p] for k, p in at.items()}, cls="mail" if str(r[c]).startswith("IPM.Note") else "meeting")))
-    ids = _ids([x[0] for x in out], st.StoreID)
+    ids = _ids([x[0] for x in out], st.StoreID, [x[1] for x in out])
     if full:
         _meta.clear()
         _meta.update((i, x[2]) for i, x in zip(ids, out))
@@ -688,7 +748,10 @@ def _load(ns, part, max_body, with_body, folder="inbox"):
     用邮件列表里看得到的标题、发件人先收进来，标上 unreadable（原因）；上层每次同步会再试，能读了就补全。"""
     out, bad, sid = [], [], _store(ns).StoreID
     for i, t, e_ in part:
-        _let()
+        try:
+            _let()
+        except Later:                                       # 你回来了：读到哪算哪，剩下的下次再读
+            break
         try:
             it = ns.GetItemFromID(e_, sid)
             if it is None:
@@ -918,6 +981,69 @@ def recent_ids(folder, n, start=1):
     return [x[0] for x in _heads(folder, 14, n + start - 1)[start - 1:start - 1 + n]]
 
 
+def _stamp_of(f):
+    """文件夹里有几封、几封没读、最后一次变动是什么时候。只问文件夹自己，不碰里面的邮件。问不到就是空的。"""
+    n, unread, at = (_prop(f, P + x, None) for x in ("36020003", "36030003", "670A0040"))
+    return (n, unread, str(at or "")) if n is not None and unread is not None else None
+
+
+@_com(60, bulk=True)
+def _folder_mark(ns, folder):
+    return _stamp_of(_store(ns).GetDefaultFolder(F_INBOX if folder == "inbox" else F_SENT))
+
+
+def marks():
+    """收件箱和已发送的变动记号。和上次不一样，就是有人动过：来了信、发了信、标了旗、回复了。"""
+    return {k: _folder_mark(k) for k in ("inbox", "sent")}
+
+
+TO_NAMES = P + "0E04001F"
+
+
+@_com(60, bulk=True)
+def outline(ns, folder, since, until):
+    """一段时间里的邮件列表：标题、发件人、收件人姓名和正文开头一小段。成批取，一封都不打开。有的邮箱列表里不给正文，就只取前面几样。"""
+    try:
+        return _outline(ns, folder, since, until, True)
+    except Exception as e:
+        _stop(e)
+        return _outline(ns, folder, since, until, False)
+
+
+def _outline(ns, folder, since, until, text):
+    st = _store(ns)
+    tb = st.GetDefaultFolder(F_INBOX if folder == "inbox" else F_SENT).GetTable(f"[ReceivedTime] >= '{since:%Y-%m-%d %H:%M}' AND [ReceivedTime] < '{until:%Y-%m-%d %H:%M}'")
+    tb.Columns.Add("ReceivedTime")
+    cols = dict(_COLS, names=TO_NAMES, **({"text": BODY} if text else {}))
+    for n in cols.values():
+        if n != "Subject":
+            _try(lambda: tb.Columns.Add(n))
+    names, out = [tb.Columns.Item(i).Name for i in range(1, tb.Columns.Count + 1)], []
+    at = {k: names.index(n) for k, n in cols.items() if n in names}
+    e, t, c = (names.index(x) for x in ("EntryID", "ReceivedTime", "MessageClass"))
+    while not tb.EndOfTable:
+        _let()
+        for r in tb.GetArray(100) or ():
+            if r[t] is not None and str(r[c] or "").startswith("IPM.Note"):
+                out.append((r[e], _time(r[t]).isoformat(timespec="seconds"), {k: r[p] for k, p in at.items()}))
+    ids = _ids([x[0] for x in out], st.StoreID, [x[1] for x in out])
+    return [dict(_light(i, at_, m), body=_clean(str(m.get("text") or "")).strip(), to_names=[_ctl(x.strip()) for x in str(m.get("names") or "").split(";") if x.strip()])
+            for i, (_, at_, m) in zip(ids, out)]
+
+
+def _parts(rows, step, *a):
+    """一批批读。你回来用电脑时读到一半会停：先把读到的交出去，再说明剩下的以后读。"""
+    k = 0
+    while k < len(rows):
+        part = rows[k:k + step]
+        got = _load(part, *a)
+        if got:
+            yield got
+        if len(got) < len(part):
+            raise Later(LATER)
+        k += step
+
+
 def iter_new(folder, known, days, max_body=3000, with_body=True, batch=50):
     """最近 days 天里还没记录过的邮件，一批批给。known：{已有的邮件编号: 时间}。"""
     return iter_folder(folder, days, max_body, with_body, batch, known)
@@ -938,15 +1064,12 @@ def iter_folder(folder, days, max_body=3000, with_body=True, batch=50, known=())
         if got:
             yield got
         rows = [x for x in rows if x[0] not in old]
-    step = min(batch, 25)                  # 批次小一点，界面上的操作不用等太久
-    for k in range(0, len(rows), step):
-        got = _load(rows[k:k + step], max_body, with_body, folder)
+    for got in _parts(rows, min(batch, 10), max_body, with_body, folder):      # 批次小一点，界面上的操作不用等太久
         if not with_body:
             with _DB() as d:
                 d.executemany("INSERT OR REPLACE INTO heads(id, time, j) VALUES(?, ?, ?)",
                               [(int(m["id"]), m["time"], json.dumps(m, ensure_ascii=False)) for m in got if not m.get("unreadable")])
-        if got:
-            yield got
+        yield got
 
 
 def _light(i, t, m):
@@ -957,8 +1080,8 @@ def _light(i, t, m):
             "is_read": not m.get("unread"), "replied": verb in (102, 103), "forwarded": verb == 104, "conversation": str(m.get("talk") or ""), "body": "", "partial": True}
 
 
-def fill(msgs):
-    """把只有标题的几封补全。"""
+def fill(msgs, size=3000):
+    """把只有标题的几封补全。size：正文最多要多少字。"""
     ids = [m["id"] for m in msgs if m.get("partial")]
     if not ids:
         return msgs
@@ -966,8 +1089,8 @@ def fill(msgs):
         e = {i: d.execute("SELECT entry FROM items WHERE id=?", (int(i),)).fetchone()[0] for i in ids}
     full = {}
     rows = [(m["id"], m["time"], e[m["id"]]) for m in msgs if m["id"] in e]
-    for k in range(0, len(rows), 25):
-        full.update((x["id"], x) for x in _load(rows[k:k + 25], 3000, True))
+    for got in _parts(rows, 10, size, True):
+        full.update((x["id"], x) for x in got)
     return [full.get(m["id"], m) for m in msgs]
 
 
@@ -1049,33 +1172,53 @@ def inline_images(ns, msg_id, cids, dest):
     return out
 
 
-_seen = {"at": 0, "key": None, "box": None}
+_seen = {"at": 0, "key": None, "box": None, "days": 0}
 FLAG = P + "10900003"
+SPANS = (8, 35, 100, 400)                     # 查状态往回看几天：够用就行，不每次都把几千封翻一遍
 
 
-def _inbox_states(st):
-    """收件箱最近几千封的 {Outlook 编号: (旗标, 回复标记)}。同一次同步会分几批来问，一分钟内用同一份。"""
-    f = st.GetDefaultFolder(F_INBOX)
-    key = _account()
-    if _seen["key"] == key and time.time() - _seen["at"] < 60:
-        return _seen["box"]
-    box = {"name": _try(lambda: f.Name, ""), "rows": {}}
+def _table_states(f, days):
+    """一个文件夹最近 days 天的 ({Outlook 编号: (旗标, 回复标记)}, {Outlook 编号: 时间})；days 是 0 就看最近 6000 封。成批取，不打开邮件。"""
+    out, at = {}, {}
     try:
-        tb = f.GetTable()
+        tb = f.GetTable(f"[ReceivedTime] >= '{dt.datetime.now() - dt.timedelta(days=days):%Y-%m-%d %H:%M}'") if days else f.GetTable()
         for n in (FLAG, VERB, "ReceivedTime"):
             tb.Columns.Add(n)
         tb.Sort("ReceivedTime", True)
         names = [tb.Columns.Item(i).Name for i in range(1, tb.Columns.Count + 1)]
-        e, a, b = (names.index(x) for x in ("EntryID", FLAG, VERB))
-        while not tb.EndOfTable and len(box["rows"]) < 6000:
-            for r in tb.GetArray(500) or ():
-                box["rows"][r[e]] = (r[a] or 0, r[b] or 0)
+        e, a, b, t = (names.index(x) for x in ("EntryID", FLAG, VERB, "ReceivedTime"))
+        while not tb.EndOfTable and len(out) < 6000:
+            for r in tb.GetArray(200) or ():
+                out[r[e]] = (r[a] or 0, r[b] or 0)
+                if not days and r[t] is not None:
+                    at[r[e]] = _time(r[t]).isoformat(timespec="seconds")
             _let()
     except Exception as x:                 # 有的邮箱取不到这两列：退回一封封看
         _stop(x)
-        box["rows"] = {}
-    _seen.update(at=time.time(), key=key, box=box)
+        return {}, {}
+    return out, at
+
+
+def _inbox_states(st, days):
+    """收件箱的状态。同一次同步会分几批来问，一分钟内用同一份；收件箱没动过的，十分钟内也不重新取。"""
+    f, key, age = st.GetDefaultFolder(F_INBOX), _account(), time.time() - _seen["at"]
+    mark = _stamp_of(f)
+    same = age < 60 or age < 600 and mark and mark[2] and mark == _seen.get("mark") and not _user["on"]
+    if _seen["key"] == key and same and (not _seen["days"] or days and days <= _seen["days"]):
+        return _seen["box"]
+    rows, at = _table_states(f, days)
+    box = {"name": _try(lambda: f.Name, ""), "rows": rows, "at": at}
+    _seen.update(at=time.time(), key=key, box=box, days=days, mark=mark)
     return box
+
+
+def _span(rows):
+    """这几封最早是哪天收到的，决定往回看几天。有一封不知道时间，就看全部（只有第一次会这样，看完就记下来了）。"""
+    if any(r["at"] is None for r in rows):
+        return 0
+    old = min((r["at"] for r in rows if r["at"] != "-"), default=None)
+    need = (dt.datetime.now() - dt.datetime.fromisoformat(old)).total_seconds() / 86400 + 1 if old else 1
+    return next((d for d in SPANS if d >= need), 0)
 
 
 @_com(bulk=True)
@@ -1087,28 +1230,51 @@ def message_states(ns, msg_ids):
     with _DB() as d:
         rows = {str(r["id"]): r for k in range(0, len(ids), 500) for r in
                 d.execute(f"SELECT * FROM items WHERE id IN ({','.join('?' * len(ids[k:k + 500]))})", ids[k:k + 500])}
-    # 还在收件箱里的，一次把旗标和回复标记整列取回来，不用一封封打开；剩下的（移走、删掉的）才单独看
-    box = _inbox_states(st)
+    state = lambda x, name, deleted: {"replied": x[1] in (102, 103), "forwarded": x[1] == 104, "flag": {1: "completed", 2: "not completed"}.get(x[0], "not flagged"),
+                                      "folder": name, "deleted": deleted}
+    # 还在收件箱里的，一次把旗标和回复标记整列取回来，不用一封封打开
+    stay = [r for r in rows.values() if not r["folder"]]
+    days = _span(stay)
+    box = _inbox_states(st, days)
+    if not days and box["rows"]:
+        with _DB() as d:
+            d.executemany("UPDATE items SET at=? WHERE id=? AND at IS NULL", [(box["at"].get(r["entry"], "-"), r["id"]) for r in stay if r["at"] is None])
     for i, r in rows.items():
         if r["entry"] in box["rows"]:
-            flag, verb = box["rows"][r["entry"]]
-            res[i] = {"replied": verb in (102, 103), "forwarded": verb == 104, "flag": {1: "completed", 2: "not completed"}.get(flag, "not flagged"),
-                      "folder": box["name"], "deleted": False}
+            res[i] = state(box["rows"][r["entry"]], box["name"], False)
+    left = [i for i in rows if i not in res]
+    gone = [p for p in (_try(lambda k=k: st.GetDefaultFolder(k).FolderPath, "") for k in (F_DELETED, F_JUNK)) if p] if left else []
+    dead = lambda path: any(path == p or path.startswith(p + "\\") for p in gone)
+    # 移到别的文件夹里的：记得在哪个文件夹，也是一个文件夹一次取回来
+    where = {}
+    for i in left:
+        if rows[i]["folder"]:
+            where.setdefault((rows[i]["folder"], rows[i]["store"]), []).append(i)
+    for (fid, sid), part in where.items():
+        _let()
+        f = _try(lambda: ns.GetFolderFromID(fid, sid))
+        if f is None:
+            continue
+        got, name, bad = _table_states(f, _span([rows[i] for i in part]))[0], _try(lambda: f.Name, ""), dead(_try(lambda: f.FolderPath, ""))
+        res.update((i, state(got[rows[i]["entry"]], name, bad)) for i in part if rows[i]["entry"] in got)
+    # 剩下的是刚移走、刚删掉的，单独找一次，顺便记下在哪个文件夹
     lost = [r for i, r in rows.items() if i not in res and _try(lambda: ns.GetItemFromID(r["entry"], r["store"])) is None]
     _refind(ns, lost)
-    msg_ids = [i for i in ids if i not in res]
-    gone = [p for p in (_try(lambda k=k: st.GetDefaultFolder(k).FolderPath, "") for k in (F_DELETED, F_JUNK)) if p]
-    for i in msg_ids:
+    new = []
+    for i in [i for i in ids if i not in res]:
         _let()
         try:
             it = _item(ns, i, False)                           # 上面已经一起找过了
             f, verb = it.Parent, _prop(it, VERB, 0)
-            path = _try(lambda: f.FolderPath, "")
-            res[str(i)] = {"replied": verb in (102, 103), "forwarded": verb == 104, "flag": _flag(it), "folder": _try(lambda: f.Name, ""),
-                           "deleted": any(path == p or path.startswith(p + "\\") for p in gone)}
+            res[i] = {"replied": verb in (102, 103), "forwarded": verb == 104, "flag": _flag(it), "folder": _try(lambda: f.Name, ""), "deleted": dead(_try(lambda: f.FolderPath, ""))}
+            at = _try(lambda: _time(it.ReceivedTime).isoformat(timespec="seconds"))
+            if at:
+                new.append((_try(lambda: f.EntryID), at, int(i)))
         except Exception as e:
             _stop(e)
             continue
+    with _DB() as d:
+        d.executemany("UPDATE items SET folder=?, at=? WHERE id=?", new)
     return res
 
 

@@ -819,6 +819,44 @@ _SENT = {}                 # 已发送邮件的信息（不含正文），只在
 _TRIED = set()             # 看到过但没读成功的编号：不为同一封反复触发扫描
 
 
+_STATUS = {"at": 0.0, "marks": {}, "since": 0.0, "owed": True}      # 上次核对已发送、旗标和回复标记的情况
+
+
+def _marks(cfg):
+    out = {}
+    for b in accounts.each(cfg):
+        if mail.kind(b) == "outlook" and not accounts.why_not(b, auto=True):
+            with accounts.using(b) if accounts.many(cfg) else contextlib.nullcontext():
+                out[accounts.key(b)] = mail.marks()
+    return out
+
+
+def touched(cfg):
+    """你是不是刚发了信、标了旗、回复了。只问文件夹的变动记号，不翻邮件，所以每分钟都能看一次。
+    发了信马上核对；收件箱有变动（读一封信也算）最多五分钟核对一次。你正在用 Outlook 时等你停下来，最多等十分钟。"""
+    if not mail.tells():
+        return False
+    cur, old, t = _marks(cfg), _STATUS["marks"], time.time()
+    moved = lambda k: any(v.get(k) != (old.get(b) or {}).get(k) for b, v in cur.items())
+    if not cur or not (_STATUS["owed"] or moved("sent") or moved("inbox") and t - _STATUS["at"] >= 300):
+        _STATUS["since"] = 0.0
+        return False
+    _STATUS["since"] = _STATUS["since"] or t
+    return not mail.in_use() or t - _STATUS["since"] >= 600
+
+
+def refresh_status():
+    """不收信，只核对已发送、旗标和回复标记，待办马上跟着变。正在扫描就不用做，扫描里本来就有。"""
+    if not _scan_lock.acquire(blocking=False):
+        return None
+    keep = {k: SCAN_STATUS.get(k) for k in ("pct", "msg")}
+    try:
+        return _check_status(load_config(), False)
+    finally:
+        SCAN_STATUS.update(keep)
+        _scan_lock.release()
+
+
 def sent_heads(cfg, days):
     """最近 days 天发出的邮件（不含正文）。读过的留在内存里，每次只补新的。"""
     box = _SENT.setdefault((mail.kind(cfg), cfg["account"], cfg["sent_folder_id"]), {})
@@ -965,6 +1003,84 @@ def _span(st, bc, cfg, scan_days, started, full):
     # 每天第一次核对整个范围，平时看最近 7 天。按编号比对，已有的不再读，范围大也不慢
     days = scan_days if full or audit != started.date().isoformat() else min(scan_days, max(WINDOW, (started - last).total_seconds() / 86400 + 0.25))
     return False, last, days, (last - dt.timedelta(days=2)).isoformat()
+
+
+def _check_status(cfg, dry_run):
+    """核对已发送邮件、旗标、已回复 / 已转发，找出「可能已经办完」的待办。返回找到几件。"""
+    # Outlook 查询在锁外，写入时再合并
+    try:
+        marks = _marks(cfg) if mail.tells() else {}            # 先记下记号：核对的时候又有变动，下次还会再看
+    except mail.SafetyViolation:
+        raise
+    except Exception as e:
+        log(f"看不出邮箱有没有变动：{e}")
+        marks = {}
+    SCAN_STATUS.update(pct=88, msg="正在核对已发送邮件……")
+    sent_at = {}
+    try:
+        sent = []
+        for one in accounts.loop(cfg, "读取已发送邮件"):
+            with one as b:
+                accounts.skip_closed(b)
+                sent += sent_heads(b, 37)
+        sent.sort(key=lambda m: m["time"], reverse=True)
+        sent_at = {m["id"]: m["time"] for m in sent}
+    except Exception as e:
+        log(f"读取已发送邮件失败：{e}")
+        sent = []
+    # 我发出去的新邮件：需要对方回复的，自动加入「等待回复」
+    if cfg.get("auto_track_sent", True) and not dry_run:
+        try:
+            SCAN_STATUS.update(msg="正在检查你发出的邮件是否需要等回复……")
+            st_ = load_state()
+            seen = set(st_.get("sent_seen") or [])
+            fresh = []
+            for one in accounts.loop(cfg, "检查发出的邮件"):
+                with one as b:
+                    accounts.skip_closed(b)
+                    fresh += [m for x in mail.iter_new(mail.sent_expr(b), {i: t for i, t in sent_at.items() if i in seen}, 3) for m in x if m["id"] not in seen]
+            if fresh:
+                from . import waits
+
+                def judge(m):
+                    try:
+                        m["_track"], m["_deadline"], m["_reason"] = waits.needs_reply(
+                            m["subject"], m.get("body", ""), dt.datetime.fromisoformat(m["time"][:19]), cfg)
+                    except Exception as e:
+                        m["_track"] = False
+                        log(f"判断是否等回复失败：{e}")
+                    return m
+                with ThreadPoolExecutor(max_workers=4) as pool:
+                    fresh = list(pool.map(judge, fresh))
+                with _lock:
+                    st = load_state()
+                    n = waits.track_sent(st, fresh, cfg)
+                    st["sent_tracking_init"] = True
+                    save_state(st)
+                if n:
+                    log(f"等待回复：新增 {n} 件（你发出的邮件里要求对方回复）")
+        except Exception as e:
+            log(f"检查发出的邮件失败：{e}")
+
+    if not dry_run:                       # 你发出的新邮件也写进资料库（带正文，只读）
+        try:
+            from . import library
+            library.capture_sent(WINDOW, heads=sent)
+        except Exception as e:
+            log(f"资料库收录已发送邮件失败：{e}")
+    # 旗标、已回复 / 已转发一次查完（sync_status 里），再据此找「可能已办完」的待办
+    flags = {}
+    try:
+        SCAN_STATUS.update(pct=90, msg="正在同步已回复 / 已转发状态……")
+        sync_status(sent, out_flags=flags)
+    except Exception as e:
+        log(f"同步处理状态失败：{e}")
+    with _lock:
+        st = load_state()
+        suspected = _detect_handled(st, cfg, sent, flags or None)
+        save_state(st)
+    _STATUS.update(at=time.time(), marks=marks, since=0.0, owed=False)
+    return suspected
 
 
 def _scan(full, progress, dry_run=False, auto=False):
@@ -1137,71 +1253,11 @@ def _scan(full, progress, dry_run=False, auto=False):
         except Exception as e:
             log(f"存会议纪要失败：{e}")
 
-    # 核对已发送邮件 / 回复标记：Outlook 查询在锁外，写入时再合并
-    SCAN_STATUS.update(pct=88, msg="正在核对已发送邮件……")
-    sent_at = {}
-    try:
-        sent = []
-        for one in accounts.loop(cfg, "读取已发送邮件"):
-            with one as b:
-                accounts.skip_closed(b)
-                sent += sent_heads(b, 37)
-        sent.sort(key=lambda m: m["time"], reverse=True)
-        sent_at = {m["id"]: m["time"] for m in sent}
-    except Exception as e:
-        log(f"读取已发送邮件失败：{e}")
-        sent = []
-    # 我发出去的新邮件：需要对方回复的，自动加入「等待回复」
-    if cfg.get("auto_track_sent", True) and not dry_run:
-        try:
-            SCAN_STATUS.update(msg="正在检查你发出的邮件是否需要等回复……")
-            st_ = load_state()
-            seen = set(st_.get("sent_seen") or [])
-            fresh = []
-            for one in accounts.loop(cfg, "检查发出的邮件"):
-                with one as b:
-                    accounts.skip_closed(b)
-                    fresh += [m for x in mail.iter_new(mail.sent_expr(b), {i: t for i, t in sent_at.items() if i in seen}, 3) for m in x if m["id"] not in seen]
-            if fresh:
-                from . import waits
-
-                def judge(m):
-                    try:
-                        m["_track"], m["_deadline"], m["_reason"] = waits.needs_reply(
-                            m["subject"], m.get("body", ""), dt.datetime.fromisoformat(m["time"][:19]), cfg)
-                    except Exception as e:
-                        m["_track"] = False
-                        log(f"判断是否等回复失败：{e}")
-                    return m
-                with ThreadPoolExecutor(max_workers=4) as pool:
-                    fresh = list(pool.map(judge, fresh))
-                with _lock:
-                    st = load_state()
-                    n = waits.track_sent(st, fresh, cfg)
-                    st["sent_tracking_init"] = True
-                    save_state(st)
-                if n:
-                    log(f"等待回复：新增 {n} 件（你发出的邮件里要求对方回复）")
-        except Exception as e:
-            log(f"检查发出的邮件失败：{e}")
-
-    if not dry_run:                       # 你发出的新邮件也写进资料库（带正文，只读）
-        try:
-            from . import library
-            library.capture_sent(WINDOW, heads=sent)
-        except Exception as e:
-            log(f"资料库收录已发送邮件失败：{e}")
-    # 旗标、已回复 / 已转发一次查完（sync_status 里），再据此找「可能已办完」的待办
-    flags = {}
-    try:
-        SCAN_STATUS.update(pct=90, msg="正在同步已回复 / 已转发状态……")
-        sync_status(sent, out_flags=flags)
-    except Exception as e:
-        log(f"同步处理状态失败：{e}")
-    with _lock:
-        st = load_state()
-        suspected = _detect_handled(st, cfg, sent, flags or None)
-        save_state(st)
+    # 你正在用 Outlook 时，自动同步只收新邮件；状态等你停下来马上核对（见 touched）
+    light = auto and not dry_run and bool(st0_.get("last_scan")) and mail.tells() and mail.in_use()
+    if light:
+        _STATUS["owed"] = True
+    suspected = 0 if light else _check_status(cfg, dry_run)
 
     # 日历 & 分类（Outlook 操作在锁外）
     SCAN_STATUS.update(pct=93, msg="正在写入日历和分类……")

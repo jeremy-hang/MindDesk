@@ -290,6 +290,29 @@ def idle_seconds():
     return 0
 
 
+AWAY = 180                                    # 键盘鼠标这么多秒没动，才算你离开了
+
+
+def away():
+    """你是不是没在用电脑。费时间的后台活只在这时候做；查不到就当作正在用。"""
+    return idle_seconds() >= AWAY
+
+
+def gentle():
+    """后台程序让着你正在用的软件：电脑忙的时候，先紧着它们。"""
+    try:
+        if WIN:
+            import ctypes
+            k = ctypes.WinDLL("kernel32")
+            k.GetCurrentProcess.restype = ctypes.c_void_p
+            k.SetPriorityClass.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+            return bool(k.SetPriorityClass(k.GetCurrentProcess(), 0x4000))          # 低于正常
+        os.setpriority(os.PRIO_PROCESS, 0, 5)
+        return True
+    except (OSError, AttributeError):
+        return False
+
+
 def write_json(path, data, **kw):
     """整份写好再替换原文件，只有本人能读；写到一半断电也不会留下半截文件。"""
     import json
