@@ -354,7 +354,8 @@ def is_self_mail(msg: dict, cfg: dict) -> bool:
     if not SELF_SYS.match(msg.get("subject") or ""):
         return False
     sm = cfg.get("summary_mail") or {}
-    own = {x.strip().lower() for x in (cfg.get("account"), sm.get("user")) if x}
+    from .accounts import mine
+    own = mine(cfg) | {x.strip().lower() for x in (sm.get("user"),) if x}
     names = {x.lower() for x in SELF_NAMES} | {(sm.get("from_name") or "").strip().lower()} - {""}
     sender = (msg.get("sender") or "").strip().lower()
     name = (msg.get("sender_name") or msg.get("from_name") or "").strip().lower()

@@ -39,7 +39,7 @@ How it compares:
 | Finds tasks and due dates | No | Partly | **Yes, and shows why** |
 | Splits an Excel sheet by column and sends each person their rows | No | No | **Yes** |
 | Spots patterns in what you do and suggests automations | No | Rarely | **Yes** |
-| Sends mail on its own | Rules auto-forward | Some do | **Never. At most it saves drafts; you confirm every send** |
+| Sends mail on its own | Rules auto-forward | Some do | **Not by default, it only saves drafts. Automatic sending has to be turned on for each automation** |
 | Choice of model | n/a | Fixed by the vendor | **Yours: Claude or any OpenAI-compatible API, including in-house models** |
 
 ## Features
@@ -74,6 +74,8 @@ Drafts made by automations wait in one place. Preview each one, then send them a
 
 ### 5. And more
 
+- **Several mailboxes together**: one list, labelled by mailbox, and replies go out from the mailbox that received the email
+- **Forwards that keep their format**: table colours, borders and widths stay the same; include the original or not, and give automatic forwards your own template
 - **AI writing**: drafts replies, forwards and reminders from the thread history, and learns your style and signature
 - **Reply tracking**: for mail you sent that needs an answer, shows who replied, who hasn't and what is overdue
 - **Calendar and meetings**: before a meeting it gathers recent mail and open tasks for the attendees; afterwards it turns notes into minutes and a follow-up email
@@ -110,7 +112,7 @@ Your browser opens <http://127.0.0.1:8765>. Follow the setup to connect a mailbo
 
 | Mailbox | How it connects |
 |---|---|
-| Gmail, iCloud, QQ, NetEase, Tencent / Alibaba business mail and any other IMAP mailbox | macOS and Windows. Turn on IMAP in webmail and sign in with an app password, not your login password. Save several accounts and switch between them |
+| Gmail, iCloud, QQ, NetEase, Tencent / Alibaba business mail and any other IMAP mailbox | macOS and Windows. Turn on IMAP in webmail and sign in with an app password, not your login password. Use several at once |
 | Outlook.com, Microsoft 365, Exchange | Reads the Outlook already signed in on your computer, with no app password. Windows: Outlook (classic). Mac: legacy Outlook |
 
 ### Models

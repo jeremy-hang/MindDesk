@@ -1,7 +1,8 @@
 """转发、回复时正文下方的原邮件：和邮件软件自己转发的一样。
 
 - 完整的邮件头（发件人、发送时间、收件人、抄送、主题）；
-- 原邮件的正文原样带上：字体、颜色、表格、更早的往来记录都不变；
+- 原邮件的正文原样带上：字体、颜色、表格、更早的往来记录都不变（样式写到每个标签上，见 keepstyle.py）；
+- 不带原邮件（转达）：只有你写的话，加上原文里的表格，表格的样子不变；模板里可以用 {原文}、{表格} 指定放哪儿；
 - 正文里的图片一起带上（inline 交给邮箱模块放进草稿）；
 - 去掉脚本和会影响新正文的整页样式。
 """
@@ -9,17 +10,21 @@ import html as _html
 import os
 import re
 
-from . import engine, mail
+from . import engine, keepstyle, mail
 
 MARK = "divRplyFwdMsg"        # 各家 Outlook 通用的「原邮件从这里开始」标记，改草稿时靠它原样保留下面的内容
+KEEP = "mdKeepBlock"          # 转达时放进正文的原文、表格：改草稿时按原样式放回去
 _IMG = re.compile(r"(?is)<img\b[^>]*?\bsrc\s*=\s*[\"']?cid:([^\"'\s>]+)[^>]*>")
 
 
 def _clean(raw):
-    """(样式, 正文)：去掉脚本、事件、VML 和整页设置。"""
+    """(样式, 正文, 整页默认的字体等)：去掉脚本、事件、VML 和整页设置。"""
     raw = re.sub(r"(?is)<(script|iframe|object|embed|form|title)\b.*?</\1\s*>", "", raw or "")
     raw = re.sub(r"(?is)<!--\[if[^\]]*\]>(?:(?!<!\[endif\]).)*<!\[endif\]-->", "", raw)      # 只给旧软件看的部分
     css = "\n".join(re.sub(r"<!--|-->", "", x) for x in re.findall(r"(?is)<style\b[^>]*>(.*?)</style\s*>", raw))
+    page = re.search(r"(?is)<body\b[^>]*?\sstyle\s*=\s*(?:\"([^\"]*)\"|'([^']*)')", raw)
+    base = {k: v for w, _, p, d in keepstyle.rules(css) if len(p) == 1 and p[0][0] in ("body", "html", "*") and not p[0][1] and not p[0][2] for k, v in d}
+    base.update(keepstyle._decls((page[1] or page[2] or "") if page else ""))
     raw = re.sub(r"(?is)<style\b.*?</style\s*>|<head\b.*?</head\s*>", "", raw)
     m = re.search(r"(?is)<body\b[^>]*>(.*)", raw)
     body = re.sub(r"(?is)</?(html|body|meta|link|base)\b[^>]*>|<!doctype[^>]*>", "", m.group(1) if m else raw)
@@ -28,7 +33,70 @@ def _clean(raw):
     css = re.sub(r"(?s)/\*.*?\*/", "", css)
     css = re.sub(r"(?is)(?:^|(?<=\}))\s*(?:html|body|\*)\s*\{[^}]*\}", "", css)              # 会改到新写的正文
     css = re.sub(r"(?i)[^{};]*expression\([^;}]*|@import[^;]*;", "", css)
-    return css.strip(), body.strip()
+    return css.strip(), body.strip(), base
+
+
+def _load(email_id, fallback="", raw=None):
+    """原邮件的正文，样式都写到位：{"html", "main", "tables"}。读不到原格式时用纯文本。"""
+    try:
+        css, body, base = _clean(mail.read_html(email_id) if raw is None else raw)
+    except Exception as e:
+        engine.log(f"读取原邮件格式失败，改用纯文本：{e}")
+        css, body, base = "", "", {}
+    if not re.sub(r"(?s)<(?!img)[^>]+>|&nbsp;|\s", "", body):
+        body = engine.text_to_html(fallback)
+    try:
+        return keepstyle.keep(css, body, base), css
+    except Exception as e:                                 # 写法太怪、整理不了的：原样带上，不能因此转不出去
+        engine.log(f"原邮件的样式没能写到标签上，按原来的写法带上：{e}")
+        return {"html": body, "main": body, "tables": []}, css
+
+
+def _images(email_id, html):
+    """html 里用到的图片：[(cid, 文件路径)]。"""
+    cids = list(dict.fromkeys(_IMG.findall(html)))
+    if not cids:
+        return []
+    d = os.path.join(engine.DATA, "attachments", str(email_id), "正文图片")
+    try:
+        got = mail.inline_images(email_id, cids, d)
+        return [(c, got[c]) for c in cids if c in got]
+    except Exception as e:
+        engine.log(f"读取正文图片失败：{e}")
+        return []
+
+
+def tables(email_id, raw=None):
+    """原文里的数据表（只算这一封写的，不算下面引用的历史邮件），转达时原样带上。"""
+    return _load(email_id, raw=raw)[0]["tables"]
+
+
+SLOT = re.compile(r"\{(原文|表格)\}")
+
+
+def plain(text):
+    """下面已经附上完整原邮件时，正文里的 {原文}、{表格} 去掉，不放第二遍。"""
+    return re.sub(r"\n?[ \t]*\{(原文|表格)\}", "", text or "")
+
+
+def relay(email_id, text, fallback="", with_tables=True):
+    """不带原邮件的转发（转达）：你写的话 + 原文里的表格。返回 (HTML, 图片)。
+    text 里写了 {原文} 就在那里放原文（不含发件人那几行和历史邮件），写了 {表格} 就放表格；都没写，表格跟在最后。"""
+    k = None
+    if SLOT.search(text or "") or with_tables:
+        k = _load(email_id, fallback)[0]
+    parts = SLOT.split(text or "")
+    gap = f"<div id=\"{KEEP}\" style=\"margin:10px 0\">{{}}</div>"
+    out, used = "", False
+    for n, x in enumerate(parts):
+        if n % 2:
+            used = True
+            out += gap.format(k["main"]) if x == "原文" else "".join(gap.format(t) for t in k["tables"])
+        elif x.strip():
+            out += engine.text_to_html(x)
+    if not used and with_tables:
+        out += "".join(gap.format(t) for t in k["tables"])
+    return out, _images(email_id, out)
 
 
 def _people(email_id, rec):
@@ -55,21 +123,11 @@ def _who(lst):
 
 def build(email_id, rec, fallback=""):
     """返回 (加在正文后面的 HTML, 正文里的图片 [(cid, 文件路径)])。fallback：读不到原格式时用的纯文本。"""
-    try:
-        css, body = _clean(mail.read_html(email_id))
-    except Exception as e:
-        engine.log(f"读取原邮件格式失败，改用纯文本：{e}")
-        css, body = "", ""
-    if not re.sub(r"(?s)<(?!img)[^>]+>|&nbsp;|\s", "", body):
-        body = engine.text_to_html(fallback)
-    inline, cids = [], list(dict.fromkeys(_IMG.findall(body)))
-    if cids:
-        d = os.path.join(engine.DATA, "attachments", str(email_id), "正文图片")
-        try:
-            got = mail.inline_images(email_id, cids, d)
-            inline = [(c, got[c]) for c in cids if c in got]
-        except Exception as e:
-            engine.log(f"读取正文图片失败：{e}")
+    k, css = _load(email_id, fallback)
+    body = k["html"]
+    inline = _images(email_id, body)
+    # 样式已经写到每个标签上了。样式表里只留带 class 的：只写标签名的（p、table）会改到上面新写的正文和签名
+    css = re.sub(r"([^{}]+)\{[^{}]*\}", lambda m: m[0] if re.search(r"[.#@:]", m[1]) else "", css) if not re.search(r"@media", css) else ""
     to, cc = _people(email_id, rec)
     t = (rec.get("time") or "").replace("T", " ")
     m = re.match(r"(\d+)-(\d+)-(\d+) (\d+:\d+)", t)
@@ -81,6 +139,35 @@ def build(email_id, rec, fallback=""):
     return ((f"<style>{css}</style>" if css else "") + "<br>"
             + f"<div id=\"{MARK}\" style=\"border:none;border-top:solid #B5C4DF 1.0pt;padding:8px 0 0 0\">"
             + f"<p style=\"margin:0;line-height:1.5;{font}\">{head}</p></div><br><div>{body}</div>"), inline
+
+
+def _block_end(h, i, tag):
+    """从 i 处的开始标签，找到和它配对的结束位置。"""
+    n = 0
+    for m in re.finditer(rf"(?i)<(/?){tag}\b[^>]*>", h[i:]):
+        n += -1 if m[1] else 1
+        if n == 0:
+            return i + m.end()
+    return len(h)
+
+
+def parts(raw):
+    """草稿正文里要按原样式留着的几块（转达带的原文、表格，也包括自己在邮箱里贴的表格）。
+    返回 (正文 HTML，这几块换成了 {保留内容1} 这样的占位, [每一块的 HTML])。改草稿只能改文字，不能把表格变成一堆字。"""
+    css, body, base = _clean(raw)
+    h, out, blocks, at = keepstyle.keep(css, body, base)["main"], "", [], 0
+    for m in re.finditer(rf"(?i)<div\b[^>]*\bid\s*=\s*[\"']?(?:x_)*{KEEP}\b[^>]*>|<table\b[^>]*>", h):
+        if m.start() < at:
+            continue
+        div = m[0][:4].lower() == "<div"
+        end = _block_end(h, m.start(), "div" if div else "table")
+        x = h[m.start():end]
+        if not div and not (keepstyle._is_table(x) or keepstyle._inner(x, {})):
+            continue
+        blocks.append(x)
+        out += h[at:m.start()] + f"<p>{{保留内容{len(blocks)}}}</p>"
+        at = end
+    return out + h[at:], blocks
 
 
 def keep(raw):

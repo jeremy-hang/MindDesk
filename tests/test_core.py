@@ -765,6 +765,45 @@ def _src(p):
         return f.read()
 
 
+class 重复待办(unittest.TestCase):
+    """页面每次刷新都要找重复。以前两两比较，两千条待办要十几秒，页面一直转圈。"""
+    def plain(self, act):
+        """最直白的两两比较：结果必须和它一模一样。"""
+        from mailbot import plan
+        out = {}
+        for i, a in enumerate(act):
+            for b in act[i + 1:]:
+                if (a["kind"] == "forward") != (b["kind"] == "forward") or b["id"] in a["not_dupe_of"] or a["id"] in b["not_dupe_of"]:
+                    continue
+                same = plan._codes(a["title"]) & plan._codes(b["title"])
+                if same or plan.similar(a["title"], b["title"]) >= 0.8:
+                    why = f"单号相同：{sorted(same)[0]}" if same else "标题几乎一样"
+                    out.setdefault(a["id"], (b["id"], why))
+                    out.setdefault(b["id"], (a["id"], why))
+        return out
+
+    def make(self, r, n):
+        words = "项目 进度 周报 审批 采购 合同 十二月 第一轮 第二轮 数据 反馈 请 整理 A".split()
+        return [{"id": str(i), "status": "open", "kind": r.choice(["forward", "action", "action"]), "not_dupe_of": [str((i + 1) % n)] if r.random() < 0.1 else [],
+                 "title": r.choice(["", "", "待审批："]) + "".join(r.choices(words, k=r.randint(0, 7))) + r.choice(["", "", f"PO-{r.randint(100000, 100009)}", f" {r.randint(1, 30)}"])} for i in range(n)]
+
+    def test_和两两比较的结果一样(self):
+        import random
+        from mailbot import plan
+        r = random.Random(7)
+        for n in [5, 40, 80] * 12:
+            act = self.make(r, n)
+            self.assertEqual(plan.dupes({"todos": {t["id"]: t for t in act}}), self.plain(act))
+
+    def test_几千条待办也很快(self):
+        import time
+        from mailbot import plan
+        act = [{"id": str(i), "status": "open", "kind": "action", "not_dupe_of": [], "title": f"{('年底项目进度', '验收材料', '待修复问题清单', '导出功能')[i % 4]} 编号{i}"} for i in range(3000)]
+        t = time.process_time()
+        plan.dupes({"todos": {t["id"]: t for t in act}})
+        self.assertLess(time.process_time() - t, 5)
+
+
 class 待办和自动规则(unittest.TestCase):
     """手动加待办、星标重点、自动转发规则、消息：都只用临时数据。"""
     def setUp(self):
@@ -1059,7 +1098,7 @@ class 待办和自动规则(unittest.TestCase):
         self.assertTrue(next(m for m in autorules.history(r["id"]) if m["id"] == "n1")["ai"])   # 详情里能看到 AI 认出的
         eng = _src("mailbot/engine.py")
         self.assertIn("autorules.ai_match(cfg, ordered)", eng)                # 扫描时用上
-        self.assertLess(eng.index("autorules.ai_match(cfg, ordered)"), eng.index("for m, res in zip(ordered, results):\n                if m[\"id\"] in st[\"messages\"]"))   # 在锁外问 AI
+        self.assertLess(eng.index("autorules.ai_match(cfg, ordered)"), eng.index("for m, res in zip(ordered, results):\n                        if m[\"id\"] in st[\"messages\"]"))   # 在锁外问 AI
 
     def test_用到大模型的地方都经过ai_conf(self):
         """设置里的大模型存成「多个模型 + 当前用哪个」，直接拿 cfg["ai"] 给 llm 永远是没开 AI。"""

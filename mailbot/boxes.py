@@ -2,6 +2,9 @@
 - 草稿箱：和 AI 对话优化草稿，改好后写回 Outlook 里的同一封草稿（只改主题和正文，不发送）；
 - 已发送：设成「等待回复」追踪、找到这封对应的追踪状态。
 """
+import html as _html
+import re
+
 from . import engine, mail, mailhtml, waits, writer
 from .analyzer import strip_quoted
 
@@ -9,15 +12,36 @@ from .analyzer import strip_quoted
 # ---------------- 草稿箱：AI 优化 ----------------
 def draft_text(draft_id):
     """草稿的正文（去掉下面引用的历史邮件），用来编辑；历史邮件另外给 AI 参考。"""
+    from . import quote
     full = mail.read_body(str(int(draft_id)), 20000)
     body = strip_quoted(full).strip()
+    try:
+        html, blocks = quote.parts(mail.read_html(str(int(draft_id))))
+    except Exception as e:                                 # 读不到格式：当纯文字改
+        engine.log(f"读取草稿格式失败：{e}")
+        html, blocks = "", []
+    if blocks:                                             # 表格不能当文字改：换成占位，存的时候原样放回去
+        ctx = full[len(body):].strip() if full.startswith(body) else ""
+        return {"body": _text(html), "context": ctx[:4000], "keep": len(blocks)}
     ctx = full[len(body):].strip() if full.startswith(body) else full.replace(body, "", 1).strip()
-    return {"body": body, "context": ctx[:4000]}
+    return {"body": body, "context": ctx[:4000], "keep": 0}
+
+
+_HOLD = re.compile(r"\{保留内容(\d+)\}")
+
+
+def _text(h):
+    """HTML 正文 → 文字，段落和换行照旧。"""
+    h = re.sub(r"\s+", " ", h)
+    h = re.sub(r"(?i)<br\b[^>]*>|</(div|tr|li|h[1-6])\s*>", "\n", h)
+    h = re.sub(r"(?i)</p\s*>", "\n\n", h)
+    t = _html.unescape(re.sub(r"<[^>]+>", "", h)).replace("\xa0", " ")
+    return re.sub(r"\n{3,}", "\n\n", re.sub(r"[ \t]*\n[ \t]*", "\n", t)).strip()
 
 
 REFINE_SYS = """你是{name}的邮件助理，帮他修改一封还没发出的邮件草稿。
 按他的要求改主题和正文，没让改的地方尽量保持原样；不编造事实和数字，不确定的地方用【】标出来让他补。
-正文保留原来的称呼和落款；不要写引用的历史邮件。
+正文里的 {{保留内容1}} 这类是原文的表格，原样留着，位置可以挪；正文保留原来的称呼和落款；不要写引用的历史邮件。
 只输出 JSON：{{"reply": "一两句话说明改了什么", "subject": "主题", "body": "正文（纯文本，换行用 \\n）"}}"""
 
 
@@ -31,9 +55,11 @@ def refine(history, subject, body, to_names=None, context="", files=None):
            f"附件：{'、'.join(files or []) or '没有（正文不要提附件）'}\n当前主题：{subject}\n当前正文：\n{body[:6000] or '（还没写，按要求起草）'}"
            + (f"\n\n【下面引用的历史邮件，只作参考，不要写进正文】\n{context[:4000]}" if context else ""))
     j = writer.ask(ai, sys, ctx, "好的，要怎么改？", history, max_tokens=3000)
+    new = writer.tidy(j.get("body") or body)
+    lost = [x[0] for x in _HOLD.finditer(body) if x[0] not in new]      # AI 漏掉的表格补回来
     return {"reply": str(j.get("reply") or "改好了").strip(),
             "subject": (j.get("subject") or subject).strip(),
-            "body": writer.tidy(j.get("body") or body)}
+            "body": "\n\n".join([new] + lost)}
 
 
 def update_draft(draft_id, subject, body):
@@ -43,7 +69,12 @@ def update_draft(draft_id, subject, body):
         raise ValueError("这封草稿已经不在草稿箱里了（可能已发出），请刷新列表")
     from . import quote as quote_
     raw = mail.read_html(did)
-    html, kept = engine.text_to_html(body), quote_.keep(raw)
+    kept, blocks = quote_.keep(raw), []
+    if _HOLD.search(body):
+        blocks = quote_.parts(raw)[1]
+        if any(not 0 < int(n) <= len(blocks) for n in _HOLD.findall(body)):
+            raise ValueError("这封草稿刚在邮箱里改过，请重新打开再改")
+    html = "".join(blocks[int(x) - 1] if i % 2 else engine.text_to_html(x) if x.strip() else "" for i, x in enumerate(_HOLD.split(body)))
     quote = "" if kept else mailhtml.sanitize(raw)["quote"]
     if kept:                                               # 原邮件按原格式保留，表格、图片、字体都不变
         html += kept
@@ -77,8 +108,9 @@ def wait_for(st, m):
 def track(m, deadline=None):
     """把一封已发送邮件加入「等待回复」，并对一下已经收到的回信。"""
     cfg = engine.load_config()
-    me = (cfg.get("account") or "").lower()
-    to = [e.lower() for e in m.get("to") or [] if e and e.lower() != me]
+    from . import accounts
+    me = accounts.mine(cfg)
+    to = [e.lower() for e in m.get("to") or [] if e and e.lower() not in me]
     if not to:
         raise ValueError("这封邮件没有收件人，不用追踪")
     names = {(x.get("email") or "").lower(): x.get("name") or "" for x in cfg.get("directory") or []}

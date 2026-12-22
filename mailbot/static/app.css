@@ -1952,3 +1952,18 @@ details.auedit>summary{cursor:pointer;list-style:none}details.auedit>summary::be
 .updpt{display:flex;gap:10px;align-items:baseline;flex-wrap:wrap;margin-top:8px;font-size:13px}
 .sec-h{border-top:1px solid var(--line);margin-top:18px;padding-top:16px}.row[hidden]{display:none!important}
 .diagt{width:100%;height:min(46vh,420px);margin-top:12px;font:12px/1.6 ui-monospace,Consolas,monospace;resize:vertical;white-space:pre;overflow:auto}
+/* 几个邮箱一起用 */
+.bxl{display:flex;gap:10px;align-items:center;padding:8px 10px;border:1px solid var(--line);border-radius:10px;margin-bottom:6px;min-width:0}
+.bxl-i{color:var(--sub);display:inline-flex;flex:none}
+.bxl-b{flex:1;min-width:0}.bxl-b>div:first-child{display:flex;gap:6px;align-items:center;flex-wrap:wrap;overflow-wrap:anywhere}
+.bxl .btn{flex:none}
+.tg.bxt{max-width:120px;overflow:hidden;text-overflow:ellipsis;display:inline-block;background:none;border:1px solid var(--line);color:var(--sub)}
+.bxsel{max-width:150px;flex:none}
+.bxfrom{font-size:12px;color:var(--sub);margin:0 0 10px;overflow-wrap:anywhere}
+/* 转发方式、自动化里的邮件模板 */
+.fwk .tipline{margin-top:6px}.fwk .ck{display:flex;gap:6px;align-items:center;margin:8px 0 0;color:var(--ink2)}
+.fwtabs summary{font-size:12px;color:var(--sub);cursor:pointer;margin-top:6px}.fwtab{width:100%;height:240px;border:1px solid var(--line);border-radius:8px;margin-top:6px;background:#fff;resize:vertical}
+.rumail{margin-top:12px;border:1px solid var(--line);border-radius:10px;padding:4px 14px}.rumr{display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding:8px 0;border-bottom:1px solid var(--line)}
+.rumail b{font-size:13px;font-weight:600;color:var(--ink)}.rumail small{font-size:12px;color:var(--sub)}.rumail summary{cursor:pointer;padding:8px 0}.rumail summary small{margin-left:12px}.rumail .aubtn{padding:8px 0;align-items:center}
+.rutplh{display:flex;gap:4px;flex-wrap:wrap;align-items:center;margin:4px 0 6px}.rutplh .btn{padding:0 8px;height:26px;font-size:12px}.rutplh .sel{height:28px;max-width:180px}
+.rutpl textarea{width:100%;min-height:120px;resize:vertical}

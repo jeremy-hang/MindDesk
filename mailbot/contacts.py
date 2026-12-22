@@ -104,11 +104,12 @@ def normalize(entries):
 def suggestions(cfg, st, limit=40):
     """从收到的邮件里找常联系、但还不在通讯录里的人。"""
     known = {x["email"] for x in cfg.get("directory", [])}
-    me = cfg.get("account", "").lower()
+    from . import accounts
+    me = accounts.mine(cfg)
     cnt = {}
     for m in st.get("messages", {}).values():
         e = (m.get("sender") or "").lower()
-        if not e or e == me or e in known or is_system_sender(e, cfg):
+        if not e or e in me or e in known or is_system_sender(e, cfg):
             continue
         name = parse_name(m.get("sender_name"), e)
         c = cnt.setdefault(e, {"email": e, "name": name, "count": 0, "last": "", "groups": set()})
@@ -144,7 +145,8 @@ def split_targets(cfg):
     """拆分分发的对象：分组（地区、部门、客户…，来自「分组」设置）+ 通讯录里的每个人。
     返回 [{name, aliases, kind: group|person, region, contacts:[{name,email}], cc:[email]}]"""
     from .splitter import norm_prov
-    me = (cfg.get("account") or "").lower()
+    from . import accounts
+    me = accounts.mine(cfg)
     out, groups = [], set()
     for p in cfg.get("groups", []):
         groups.add(p["name"])
@@ -155,7 +157,7 @@ def split_targets(cfg):
     for x in cfg.get("directory", []):
         e = (x.get("email") or "").lower()
         n = (x.get("name") or "").strip()
-        if not e or e == me or len(n) < 2 or n in groups:
+        if not e or e in me or len(n) < 2 or n in groups:
             continue
         by_name.setdefault(n, []).append(x)
     for n, xs in by_name.items():
@@ -169,17 +171,17 @@ def split_targets(cfg):
 
 def search_people(cfg, st, q, limit=30):
     """按姓名 / 邮箱在所有往来过的人里找（看板里的邮件 + 资料库半年多的邮件），排除已在通讯录里的、自己和系统发件人。"""
-    from . import engine, library
+    from . import accounts, engine, library
     q = (q or "").strip().lower()
     if not q:
         return []
     known = {x["email"] for x in cfg.get("directory", [])}
-    me = cfg.get("account", "").lower()
+    me = accounts.mine(cfg)
     got = {}
 
     def add(e, disp, n, last):
         e = (e or "").lower()
-        if not e or e == me or e in known or is_system_sender(e, cfg):
+        if not e or e in me or e in known or is_system_sender(e, cfg):
             return
         name = parse_name(disp, e)
         if q not in (name + " " + (disp or "") + " " + e).lower():

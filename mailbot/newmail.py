@@ -63,8 +63,9 @@ def _resolve(items, cfg, typed=None):
                 emails += [c["email"] for c in t.get("contacts", [])]
             else:
                 unknown.append(v)
-    me = (cfg.get("account") or "").lower()
-    return [e for e in dict.fromkeys(emails) if e != me], unknown, groups
+    from . import accounts
+    me = accounts.mine(cfg)
+    return [e for e in dict.fromkeys(emails) if e not in me], unknown, groups
 
 
 NEW_SYS = """你是{name}（邮箱 {me}）的邮件助理，正在帮他写一封新邮件。他会用一句话说要发给谁、说什么。
@@ -243,8 +244,10 @@ def pcs_on_subject(draft):
 
 def save(draft):
     """按草稿生成 Outlook 草稿（不发送）。返回 [{draft_id, to, cc, target, files}]。"""
+    from . import accounts
     cfg = engine.load_config()
-    me = (cfg.get("account") or "").lower()
+    box = accounts.by_key(draft.get("box"), cfg)           # 从哪个邮箱发；没选就是默认邮箱
+    me = accounts.mine(cfg)
     subject = (draft.get("subject") or "").strip()
     body = draft.get("body") or ""
     if not subject and not (draft.get("mode") == "each" and pcs_on_subject(draft)):
@@ -252,12 +255,12 @@ def save(draft):
     pcs_on = [p for p in (draft.get("pieces") or []) if p.get("on", True)]
     if not body.strip() and not (draft.get("mode") == "each" and pcs_on and all((p.get("body") or "").strip() for p in pcs_on)):
         raise ValueError("正文是空的")
-    sig = mail.signature_html(cfg.get("signature_name")) or ""
+    sig = mail.signature_html(box.get("signature_name"), box) or ""
     fid = lambda f: f.get("id") if isinstance(f, dict) else f
     split_id = draft.get("split_file") if draft.get("mode") == "each" else None
     # 拆分分发：要拆分的那张总表绝不能当共同附件发给每个人
     common = [_path(fid(f)) for f in draft.get("files") or [] if fid(f) and fid(f) != split_id]
-    clean = lambda lst: [e.strip().lower() for e in lst or [] if EMAIL_RE.fullmatch(e.strip()) and e.strip().lower() != me]
+    clean = lambda lst: [e.strip().lower() for e in lst or [] if EMAIL_RE.fullmatch(e.strip()) and e.strip().lower() not in me]
     cc = clean(draft.get("cc"))
     jobs = []
     if draft.get("mode") == "each" and draft.get("pieces") is not None:
@@ -291,7 +294,7 @@ def save(draft):
     for jb in jobs:
         try:
             did = mail.create_draft(jb.get("subject") or subject, engine.text_to_html(jb["body"]) + sig, jb["to"], jb["cc"], jb["files"],
-                                       account=cfg["account"])
+                                       account=box["account"])
         except Exception as e:
             err = f"「{jb['target'] or '、'.join(jb['to'])}」生成失败：{e}"
             break
@@ -305,7 +308,7 @@ def save(draft):
         nm = st.setdefault("new_mails", {})
         for o in out:
             nm[o["draft_id"]] = {"subject": subject, "to": o["to"], "target": o["target"],
-                                 "time": engine.now().isoformat(), "sent": False, "track": bool(draft.get("track"))}
+                                 "time": engine.now().isoformat(), "sent": False, "track": bool(draft.get("track")), "box": accounts.key(box)}
         if draft.get("track"):
             key = "n" + out[0]["draft_id"]
             people = {}

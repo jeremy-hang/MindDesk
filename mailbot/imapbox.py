@@ -59,7 +59,7 @@ NAMES = {
     "trash": ("trash", "deleted messages", "deleted items", "deleted", "已删除", "已删除邮件", "垃圾桶"),
 }
 _lock = threading.RLock()
-_conns = {}
+_conns = {}                                               # {账号: {"lock", "c" 连接, "t" 上次用的时间}}，每个账号一条，互不等待
 _ready = set()
 imaplib.Commands.setdefault("ID", ("NONAUTH", "AUTH", "SELECTED"))
 imaplib._MAXLINE = max(imaplib._MAXLINE, 20_000_000)     # 邮箱很大时，搜索结果一行会很长
@@ -71,8 +71,17 @@ class MailError(RuntimeError):
 
 # ---------------- 设置 ----------------
 def _cfg():
-    from .engine import load_config
-    return load_config()
+    from . import accounts
+    return accounts.conf()
+
+
+def base(acc):
+    """这个账号的邮件编号从哪儿开始。从很大的数开始，每个账号错开：不会和 Outlook 或其他账号的编号相同，附件文件夹也就不会混在一起。"""
+    return 10 ** 10 + zlib.crc32(acc.strip().lower().encode()) % 100000 * 10 ** 8
+
+
+def owns(acc, i):
+    return base(acc) <= i < base(acc) + 10 ** 8
 
 
 def conf(cfg=None):
@@ -192,45 +201,45 @@ class _Session:
     """复用一个连接；断了就重连一次。用法：with _Session() as c。整段持有锁，IMAP 连接不能同时给两个线程用。"""
 
     def __enter__(self):
-        _lock.acquire()
+        m = conf()
+        if m.get("kind") != "imap" or not m.get("password"):
+            raise MailError("还没有设置邮箱，请到「设置」里填写")
+        with _lock:
+            self.x = x = _conns.setdefault(m["account"], {"lock": threading.RLock(), "k": None, "c": None, "t": 0})
+        x["lock"].acquire()
         try:
-            m = conf()
-            if m.get("kind") != "imap" or not m.get("password"):
-                raise MailError("还没有设置邮箱，请到「设置」里填写")
-            k, hit = _key(m), _conns.get("c")
-            if hit and hit[0] == k and time.time() - hit[2] < 600:
+            k = _key(m)
+            if x["c"] and x["k"] == k and time.time() - x["t"] < 600:
                 try:
-                    if hit[1].noop()[0] == "OK":
-                        hit[2] = time.time()
-                        return hit[1]
+                    if x["c"].noop()[0] == "OK":
+                        x["t"] = time.time()
+                        return x["c"]
                 except (OSError, imaplib.IMAP4.error):
                     pass
-            _drop()
-            c = _imap_open(m)
-            _conns["c"] = [k, c, time.time()]
-            return c
+            _drop(x)
+            x.update(c=_imap_open(m), k=k, t=time.time())
+            return x["c"]
         except BaseException:
-            _lock.release()
+            x["lock"].release()
             raise
 
     def __exit__(self, et, e, tb):
         try:
             if et and issubclass(et, (OSError, imaplib.IMAP4.error)):
-                _drop()
+                _drop(self.x)
                 if not issubclass(et, MailError):
                     raise MailError(f"和邮箱的连接中断了，请稍后再试（{str(e)[:80]}）") from e
         finally:
-            _lock.release()
+            self.x["lock"].release()
 
 
-def _drop():
-    hit = _conns.pop("c", None)
-    if hit:
+def _drop(x):
+    c, x["c"] = x["c"], None
+    if c:
         try:
-            hit[1].logout()                                # 不用 CLOSE：它会顺带清除标记为删除的邮件
+            c.logout()                                # 不用 CLOSE：它会顺带清除标记为删除的邮件
         except Exception:
             pass
-    _conns.pop("folders", None)
 
 
 def test(m):
@@ -303,9 +312,9 @@ def _folders(c):
 def _folder(c, which):
     if which == "inbox":
         return "INBOX"
-    f = _conns.get("folders")
+    f = getattr(c, "_mind_folders", None)
     if f is None:
-        f = _conns["folders"] = _folders(c)
+        f = c._mind_folders = _folders(c)
     if which not in f:
         raise MailError({"sent": "没有找到「已发送」文件夹", "drafts": "这个邮箱没有「草稿箱」文件夹，请先在网页版里建一个"}.get(which, "没有找到文件夹"))
     return f[which]
@@ -508,11 +517,9 @@ def _db(account=None):
         CREATE TABLE IF NOT EXISTS events(
           id INTEGER PRIMARY KEY AUTOINCREMENT, subject TEXT, start TEXT, end TEXT, notes TEXT, remind TEXT, told INTEGER DEFAULT 0);
         """)
-        # 邮件编号从很大的数开始，每个账号错开：不会和 Outlook 或其他账号的编号相同，附件文件夹也就不会混在一起
-        base = 10 ** 10 + zlib.crc32(acc.encode()) % 100000 * 10 ** 8
         if not c.execute("SELECT 1 FROM sqlite_sequence WHERE name='msgs'").fetchone():
-            c.execute("INSERT INTO sqlite_sequence(name, seq) VALUES('msgs', ?)", (base,))
-            c.execute("INSERT INTO sqlite_sequence(name, seq) VALUES('events', ?)", (base,))
+            c.execute("INSERT INTO sqlite_sequence(name, seq) VALUES('msgs', ?)", (base(acc),))
+            c.execute("INSERT INTO sqlite_sequence(name, seq) VALUES('events', ?)", (base(acc),))
         c.commit()
         try:
             os.chmod(p, 0o600)

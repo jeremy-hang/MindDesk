@@ -9,7 +9,7 @@ import time
 import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from . import REPO, __version__, boards, engine, flow, mail, osutil, briefing, forward, assistant, llm, mailer, manual, memory, plugins, scenes
+from . import REPO, __version__, accounts, boards, engine, flow, mail, osutil, briefing, forward, assistant, llm, mailer, manual, memory, plugins, scenes
 from .analyzer import forward_title, real_attachments
 
 STATIC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
@@ -205,7 +205,7 @@ def _p_rules(body):
     op = body.get("op")
     if op == "add":
         r = autorules.add(str(body.get("action") or ""), str(body.get("msg_id") or "") or None, body.get("sender") or "",
-                          body.get("keyword") or "", body.get("to") or [], cc=body.get("cc") or [])
+                          body.get("keyword") or "", body.get("to") or [], cc=body.get("cc") or [], quote=body.get("quote") is True, tpl=body.get("tpl") or "")
     elif op == "update":
         r = autorules.update(str(body.get("id") or ""), body.get("on"), bool(body.get("delete")))
     elif op == "find":
@@ -218,6 +218,8 @@ def _p_rules(body):
     elif op == "route":
         r = autorules.set_route(str(body.get("id") or ""), body.get("group"), body.get("to") or [], body.get("cc") or [],
                                 bool(body.get("off")), bool(body.get("reset")))
+    elif op == "mail":
+        r = autorules.set_mail(str(body.get("id") or ""), body.get("quote"), body.get("tpl"))
     elif op == "ai_match":
         r = autorules.set_ai_match(str(body.get("id") or ""), bool(body.get("on")))
     elif op == "send":
@@ -268,7 +270,7 @@ def _todo_view(t, st, now, warn=None):
         "sender": t.get("sender_name", ""), "last_time": t["last_time"], "count": len(t["msg_ids"]),
         "suspect_reason": t.get("suspect_reason", ""), "msg_id": (last or {}).get("id") or (t["msg_ids"] or [""])[-1],
         "snippet": (last or {}).get("snippet", "")[:300], "summary": (last or {}).get("summary", ""),
-        "attachments": (last or {}).get("attachments", []),
+        "attachments": (last or {}).get("attachments", []), "box": (last or {}).get("box") or "",
         "forward_msg": t.get("forward_msg"), "forward_groups": t.get("forward_groups") or [],
         "draft_groups": t.get("draft_groups") or [], "draft_notes": t.get("draft_notes") or [],
         "has_event": bool(t.get("event_id")),
@@ -848,7 +850,7 @@ def api_data():
     tv = lambda lst: [_enrich(_todo_view(t, st, now, warn), t, st, cfg, dp) for t in lst]
     from . import waits
     return {
-        "now": now.isoformat(), "ui_ver": _ui_ver(), "stale": _code_ver() != CODE_VER, "boot": BOOT, "mail_kind": mail.kind(cfg), "ol_hold": mail.held(), "win": osutil.WIN, "lang": cfg.get("lang") or "zh", "labels": scenes.labels(cfg), "tags": [t["name"] for t in scenes.scene(cfg).get("tags") or []], "update": _new_version(), "notices": _unread(), "last_scan": st.get("last_scan"), "stats": d["stats"], "tips": _tips(st, d, now),
+        "now": now.isoformat(), "ui_ver": _ui_ver(), "stale": _code_ver() != CODE_VER, "boot": BOOT, "mail_kind": mail.kind(cfg), "has_outlook": any(mail.kind(b) == "outlook" for b in accounts.each(cfg)), "boxes": [{k: b[k] for k in ("key", "account", "name", "main", "on", "error", "kind")} for b in accounts.view(cfg)] if accounts.many(cfg) else [], "ol_hold": mail.held(), "win": osutil.WIN, "lang": cfg.get("lang") or "zh", "labels": scenes.labels(cfg), "tags": [t["name"] for t in scenes.scene(cfg).get("tags") or []], "update": _new_version(), "notices": _unread(), "last_scan": st.get("last_scan"), "stats": d["stats"], "tips": _tips(st, d, now),
         "alerts": tv(d["alerts"]), "forwards": tv(d["forwards"]), "mine": tv(d["mine"]),
         "approves": tv(d["approves"]), "suspected": tv(d["suspected"]), "snoozed": tv(d["snoozed"]),
         "late": [{k: r.get(k) for k in ("id", "time", "subject", "sender_name", "summary", "category")} for r in engine.late_list(st)],
@@ -899,7 +901,7 @@ def api_messages(days=7):
                     "cat_label": names.get(m["category"], ""), "tag": m.get("tag") or "", "todo_id": m.get("todo_id"),
                     "attachments": real_attachments(m.get("attachments", [])), "to_me": m.get("to_me"),
                     "cc_me": m.get("cc_me"), "priority": m.get("priority", 3), "reason": m.get("reason", ""),
-                    "unreadable": m.get("unreadable") or "", "handled": _handled(m, st)})
+                    "unreadable": m.get("unreadable") or "", "handled": _handled(m, st), "box": m.get("box") or ""})
     out.sort(key=lambda m: m["time"], reverse=True)
     return out
 
@@ -915,22 +917,26 @@ def api_box(box, days=30, force=False):
     c = _BOX_CACHE.get(key)
     if c and not force and time.time() - c[0] < 60:
         return c[1]
-    if box == "sent":
-        if not cfg.get("sent_folder_id"):
-            raise ValueError("还没找到「已发送」文件夹，请到设置里重新选一下邮箱账号")
-        msgs = [m for b in mail.iter_folder(f"mail folder id {int(cfg['sent_folder_id'])}", days, 0,
-                                               with_body=False, batch=100) for m in b]
-    else:
-        msgs = mail.list_drafts(cfg["account"])
+    if box == "sent" and not cfg.get("sent_folder_id"):
+        raise ValueError("还没找到「已发送」文件夹，请到设置里重新选一下邮箱账号")
+    msgs, failed = [], []
+    for one in accounts.loop(cfg, "读取已发送" if box == "sent" else "读取草稿箱", need=True):
+        with one as bc:
+            accounts.skip_closed(bc)
+            got = [m for b in mail.iter_folder(mail.sent_expr(bc), days, 0, with_body=False, batch=100) for m in b] if box == "sent" else mail.list_drafts(bc["account"])
+            msgs += [dict(m, box=bc.get("_box") or "") for m in got]
+        if one.err:
+            failed.append(f"{accounts.name(one.b)} 没读到：{one.err}")
     st = engine.load_state()
     mine = set(st.get("new_mails", {}))
     for d in st.get("drafts", []):
         mine.update(str(x.get("draft_id")) for x in (d.get("result") or {}).get("drafts", []))
     from . import boxes
     out = [{"id": m["id"], "time": m["time"], "subject": m["subject"], "to": m.get("to", []), "cc": m.get("cc", []),
-            "attachments": real_attachments(m.get("attachments", [])), "by_app": m["id"] in mine,
+            "attachments": real_attachments(m.get("attachments", [])), "by_app": m["id"] in mine, "box": m["box"],
             "wait": boxes.wait_for(st, m) if box == "sent" else None} for m in msgs]
     out.sort(key=lambda m: m["time"], reverse=True)
+    out = {"result": out, "warn": "；".join(failed)}             # 有个邮箱没读到要写明，不能悄悄少几封
     _BOX_CACHE[key] = (time.time(), out)
     return out
 
@@ -1166,11 +1172,11 @@ def _p_msg_category(body):
 def _p_scan(body):
     if engine.SCAN_STATUS["running"]:
         return {"ok": False, "error": "正在扫描中"}
-    if body.get("auto") and mail.held():      # 打开程序时顺带的扫描：Outlook 弹过安全提示就不去碰，页面上会说明
+    if body.get("auto") and mail.blocked():      # 打开程序时顺带的扫描：Outlook 弹过安全提示就不去碰，页面上会说明
         return {}
     engine.SCAN_STATUS.update(running=True, msg="准备扫描……")
     full = bool(body.get("full"))
-    _bg(lambda: _scan_now(full) if body.get("auto") else mail.user_sync(lambda: _scan_now(full)))
+    _bg(lambda: _scan_now(full, True) if body.get("auto") else mail.user_sync(lambda: _scan_now(full)))
     return {}
 
 
@@ -1335,6 +1341,8 @@ def _p_setup(body):
         acc = m["user"].lower()
     new_key = engine.account_key(dict(cfg, account=acc, mail=m))
     moved = bool(cfg.get("setup_done")) and bool(cfg.get("account")) and new_key != engine.account_key(cfg)
+    if moved and accounts.many(cfg):
+        raise ValueError("你连着几个邮箱，不能直接换。请用「添加邮箱」加上新的，再把不用的移除")
     if moved and engine.SCAN_STATUS["running"]:
         return {"ok": False, "error": "正在扫描邮件，等它完成后再换邮箱"}
     if not acc:
@@ -1367,6 +1375,64 @@ def _p_setup(body):
     if moved:                                 # 换了账号：重启后台，换成这个账号自己的记录
         threading.Thread(target=_restart, daemon=True).start()
     return {"ids": ids, "restart": moved}
+
+
+@route("/api/boxes")
+def _p_boxes(body):
+    """「设置 → 我的邮箱」：添加、改名、停用、移除、设为默认。"""
+    op, k, cfg = body.get("op"), str(body.get("key") or ""), engine.load_config()
+    if op == "add":
+        if not cfg.get("setup_done"):
+            raise ValueError("请先完成首次设置")
+        kind = body.get("kind") if body.get("kind") in ("imap", "outlook") else "imap"
+        demo = mail.kind(cfg) == "demo"
+        if demo and not str(body.get("account") or "").endswith("@demo.test"):
+            raise ValueError("演示模式不能连接真实邮箱。请关掉它，双击「启动MindDesk」正式使用")
+        if demo:
+            acc, m = body["account"].strip().lower(), {"kind": "demo"}
+        elif kind == "imap":
+            from . import imapbox
+            want = str((body.get("mail") or {}).get("user") or "").strip().lower()
+            old = next((b.get("mail") for b in cfg.get("boxes") or [] if (b.get("account") or "").lower() == want), None)
+            m = imapbox.clean(body.get("mail") or {}, old)
+            acc = m["user"].lower()
+        else:
+            if not mail.can_outlook():
+                raise ValueError("这台电脑读不了 Outlook，请选「直接连邮箱」")
+            acc, m = str(body.get("account") or "").strip(), {"kind": "outlook"}
+            if not acc:
+                raise ValueError("请选择邮箱账号")
+            lst = mail.backend({"mail": m}).list_accounts()
+            hit = {x["name"].lower(): x for x in lst}.get(acc.lower())
+            if not hit or not hit.get("supported"):
+                raise ValueError("Outlook 里找不到这个账号，或者暂不支持它")
+            used = [x["name"] for x in lst if x.get("store") and x["store"] == hit.get("store") and x["name"].lower() != acc.lower()
+                    and any(mail.kind(b) == "outlook" and (b.get("account") or "").lower() == x["name"].lower() for b in accounts.each(cfg, off=True))]
+            if used:
+                raise ValueError(f"它和 {used[0]} 在 Outlook 里共用一个收件箱，已经在读了，不用再加")
+        if acc.lower() == (cfg.get("account") or "").strip().lower():
+            raise ValueError("这个邮箱已经在用了")
+        if kind == "imap" and not demo:
+            imapbox.test(m)                                    # 收信、发信都真的登录一次，不行当场说
+        with mail.using(dict(cfg, account=acc, mail=m, _box="new")):
+            ids = mail.backend().detect_ids(acc)
+        if not ids["sent_folder_id"]:
+            raise ValueError("没找到这个账号的「已发送」文件夹，请确认账号已在 Outlook 里登录并同步")
+        k = accounts.add(acc, m, ids, str(body.get("name") or "").strip()[:20])
+        engine.SCAN_STATUS.update(running=True, msg="准备读取新加的邮箱……")
+        _bg(lambda: (_scan_now(), _library_bg(), _bg(_kb_backfill)))
+    elif op == "main":
+        accounts.make_main(k)
+    elif op == "remove":
+        accounts.remove(k)
+    elif op == "set":
+        accounts.change(k, **{x: body[x] for x in ("name", "signature", "on") if x in body})
+    else:
+        raise ValueError("不认识的操作")
+    _BOX_CACHE.clear()
+    from . import agenda
+    agenda.clear_cache()
+    return {"key": k, "boxes": accounts.view(engine.load_config())}
 
 
 @route("/api/boards/save")
@@ -1880,7 +1946,8 @@ class H(BaseHTTPRequestHandler):
         if path == "/api/config":
             cfg = engine.load_config()
             m = cfg.get("mail") or {}
-            return self._send(200, dict(cfg, boards=boards.public(cfg), mail=dict({k: v for k, v in m.items() if k != "password"}, kind=mail.kind(cfg))))
+            cfg = {k: v for k, v in cfg.items() if k != "boxes_gone"}
+            return self._send(200, dict(cfg, boards=boards.public(cfg), boxes=accounts.view(cfg) if accounts.many(cfg) else [], mail=dict({k: v for k, v in m.items() if k != "password"}, kind=mail.kind(cfg))))
         if path.startswith("/api/people"):
             from . import contacts
             from urllib.parse import urlparse, parse_qs
@@ -1937,7 +2004,7 @@ class H(BaseHTTPRequestHandler):
             return self._send(200, {"ok": True, "result": res})
         if path == "/api/signatures":                   # Outlook 里现有的签名；没开 Outlook 就不读，免得把它叫起来
             try:
-                got = mail.backend().signatures() if mail.kind() == "outlook" and mail.outlook_running() else []
+                got = mail.signatures()
             except Exception as e:
                 engine.log(f"读取 Outlook 签名失败：{e}")
                 got = []
@@ -1950,17 +2017,17 @@ class H(BaseHTTPRequestHandler):
                 else "outlook" if osutil.has_outlook() else "imap"
             try:
                 outlook = mail.backend({"mail": {"kind": "outlook"}}) if want == "outlook" else None
-                accounts = outlook.list_accounts() if want == "outlook" else []
-                err = "" if accounts or want != "outlook" else "Outlook 里没有找到邮箱账号：请先打开 Outlook 并登录邮箱"
+                found = outlook.list_accounts() if want == "outlook" else []
+                err = "" if found or want != "outlook" else "Outlook 里没有找到邮箱账号：请先打开 Outlook 并登录邮箱"
             except Exception as e:
-                accounts, err = [], f"读取 Outlook 失败：{e}（请确认 Outlook 已打开）"
+                found, err = [], f"读取 Outlook 失败：{e}（请确认 Outlook 已打开）"
             signs = []
-            if accounts:
+            if found:
                 try:
                     signs = outlook.signatures()
                 except Exception as e:
                     engine.log(f"读取 Outlook 签名失败：{e}")
-            return self._send(200, {"done": bool(cfg.get("setup_done")), "accounts": accounts, "error": err,
+            return self._send(200, {"done": bool(cfg.get("setup_done")), "accounts": found, "used": sorted(accounts.mine(cfg)), "error": err,
                                     "account": cfg.get("account", ""), "my_name": cfg.get("my_name", ""),
                                     "kind": want, "can_outlook": mail.can_outlook(), "win": osutil.WIN,
                                     "mail": {k: v for k, v in (cfg.get("mail") or {}).items() if k != "password"},
@@ -1979,7 +2046,7 @@ class H(BaseHTTPRequestHandler):
                 if path == "/api/box/msg":
                     return self._send(200, {"ok": True, "result": api_box_msg((q.get("id") or ["0"])[0])})
                 box = (q.get("box") or ["sent"])[0]
-                return self._send(200, {"ok": True, "result": api_box("drafts" if box == "drafts" else "sent",
+                return self._send(200, {"ok": True, **api_box("drafts" if box == "drafts" else "sent",
                                                                        min(float((q.get("days") or ["30"])[0]), 365),
                                                                        (q.get("force") or [""])[0] == "1")})
             except Exception as e:
@@ -2170,9 +2237,9 @@ class H(BaseHTTPRequestHandler):
 _OUTLOOK_WARNED = {"day": None}
 
 
-def _scan_now(full=False):
+def _scan_now(full=False, auto=False):
     """扫描，然后给着急的新邮件备好草稿。"""
-    engine.scan(full=full)
+    engine.scan(full=full, auto=auto)
     flow.prepare()
 
 
@@ -2185,7 +2252,8 @@ def _library_bg():
 
 def _kb_backfill():
     """第一次（或上次 Outlook 没开没补成）：把过去半年邮件里的会议纪要补进资料。"""
-    if engine.load_state().get("kb_backfill") or not engine.load_config().get("setup_done") or not mail.outlook_running() or mail.held():
+    cfg, st = engine.load_config(), engine.load_state()
+    if all(st.get("kb_backfill" + accounts.tag(b, cfg)) for b in accounts.each(cfg)) or not cfg.get("setup_done") or not mail.outlook_running() or mail.blocked():
         return
     try:
         from . import kb
@@ -2195,6 +2263,14 @@ def _kb_backfill():
 
 
 _PEEK = {"at": 0}
+
+
+def _tell_failed(cfg):
+    """有几个邮箱时，哪个没收到就说哪个，一天只提醒一次。"""
+    from . import notices
+    for b in accounts.view(cfg) if accounts.many(cfg) else ():
+        if b["error"]:
+            notices.safe("system", f"{b['name']} 邮箱没收到新邮件：{b['error'][:60]}。其他邮箱照常", {"view": "settings"}, key=f"box:{b['key']}:{dt.date.today()}", popup=True, sub="有个邮箱没连上")
 
 
 def _auto_sync():
@@ -2236,14 +2312,14 @@ def _auto_sync():
         try:
             cfg = engine.load_config()
             mins = int(cfg.get("sync_minutes", 30) or 0)
-            if not mins or not cfg.get("setup_done") or engine.SCAN_STATUS.get("running") or mail.held():
+            if not mins or not cfg.get("setup_done") or engine.SCAN_STATUS.get("running") or mail.blocked() or time.time() < _PEEK.get("wait", 0):
                 continue
             last = engine.load_state().get("last_scan")
             due = not last or (dt.datetime.now() - dt.datetime.fromisoformat(last[:19])).total_seconds() >= mins * 60
             if not due:
                 # 没到同步时间：只比对一下编号，有新邮件才读。夜里和没人用电脑时 10 分钟看一次
                 quiet = dt.datetime.now().hour < 7 or dt.datetime.now().hour >= 23 or osutil.idle_seconds() > 600
-                gap = 600 if quiet else 60 if mail.kind(cfg) == "outlook" else 180
+                gap = 600 if quiet else 60 if all(mail.kind(b) == "outlook" for b in accounts.each(cfg)) else 180
                 if time.time() - _PEEK["at"] < gap - 5 or not mail.outlook_running():
                     continue
                 _PEEK["at"] = time.time()
@@ -2264,7 +2340,15 @@ def _auto_sync():
                 continue
             _OUTLOOK_WARNED["day"] = None                   # Outlook 打开过，下次再关掉时重新提醒
             engine.log(f"自动同步（每 {mins} 分钟）" if due else "发现新邮件")
-            _scan_now()
+            try:
+                _scan_now(auto=True)
+            except Exception:
+                if accounts.many(cfg):
+                    _PEEK["wait"] = time.time() + 300        # 都没收成：过 5 分钟再试，不每分钟把几个邮箱都连一遍
+                raise
+            if engine.main_failed():
+                _PEEK["wait"] = time.time() + 300
+            _tell_failed(cfg)
             _library_bg()
             _bg(_kb_backfill)                               # 新邮件先出来，历史的慢慢补
         except Exception as e:

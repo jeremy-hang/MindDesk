@@ -11,7 +11,7 @@ import secrets
 import threading
 import time
 
-from . import boards, contacts, engine, llm, mail, memory, plugins, quote, writer
+from . import accounts, boards, contacts, engine, llm, mail, memory, plugins, quote, writer
 from .analyzer import clean_subject, history_of, real_attachments, strip_quoted
 
 EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
@@ -37,18 +37,23 @@ def _html_body(email_id):
     """按原排版显示用的正文（安全整理过的 HTML）；读不到时界面退回纯文本。"""
     from . import mailhtml
     try:
-        r = mailhtml.sanitize(mail.read_html(email_id))
-        return {"body_html": r["html"][:120000], "quote_html": r["quote"][:120000]}
+        raw = mail.read_html(email_id)
+        r = mailhtml.sanitize(raw)
+        return {"body_html": r["html"][:120000], "quote_html": r["quote"][:120000], "tables": [t for t in quote.tables(email_id, raw) if len(t) < 300000][:20]}
     except Exception as e:
         engine.log(f"读取邮件 HTML 正文失败：{e}")
-        return {"body_html": "", "quote_html": ""}
+        return {"body_html": "", "quote_html": "", "tables": []}
 
 
 def start(email_id):
     """打开对话框时的基础信息 + 默认回复草稿（不调用 AI）。"""
     cfg = engine.load_config()
     m, body, to, cc = _original(email_id)
-    me = cfg["account"].lower()
+    try:
+        box, cannot = accounts.of_message(email_id, cfg, m), ""
+    except accounts.Gone as e:                         # 收信的邮箱已经移除：还能看，不能回
+        box, cannot = cfg, str(e)
+    me = accounts.mine(cfg)
     people = {}
     for x in cfg.get("directory", []):
         people[x["email"]] = x
@@ -62,15 +67,16 @@ def start(email_id):
         "summary": m.get("summary", ""),
         "sender_email": m.get("sender", ""), "time": m["time"],
         "body": strip_quoted(body)[:1500], **_html_body(email_id), "attachments": real_attachments(m.get("attachments", [])),
-        "participants": [label(e) for e in dict.fromkeys([m.get("sender", "")] + to + cc) if e and e != me],
-        "orig_to": [e for e in to if e and e != me],
-        "orig_cc": [e for e in cc if e and e != me],
+        "participants": [label(e) for e in dict.fromkeys([m.get("sender", "")] + to + cc) if e and e not in me],
+        "orig_to": [e for e in to if e and e not in me],
+        "orig_cc": [e for e in cc if e and e not in me],
+        "from_box": {"account": box.get("account") or "", "name": accounts.name(box), "cannot": cannot} if accounts.many(cfg) else None,
         "draft": {"action": "reply", "to": [m.get("sender", "")] if m.get("sender") else [], "cc": [],
                   "subject": "回复：" + clean_subject(m["subject"]), "body": "", "attach_original": False,
                   "quote": True},
         "ai_ready": llm.ready(engine.ai_conf(cfg)),
-        "signature": ((cfg.get("signature_text") or (cfg.get("mail") or {}).get("signature") or "").strip().split("\n")[0][:30]
-                      or cfg.get("signature_name") or ""),
+        "signature": ((box.get("signature_text") or (box.get("mail") or {}).get("signature") or "").strip().split("\n")[0][:30]
+                      or box.get("signature_name") or ""),
         "allow_send": bool(cfg.get("allow_send_after_confirm")),
     }
 
@@ -159,6 +165,12 @@ def _subject(ai, draft, action, cur_action, orig, last):
     return cur if cur and action == cur_action else pre + clean_subject(orig)
 
 
+def with_quote(draft, action):
+    """带不带原邮件：你选过的算数；没选过的，回复带上，转发不带（转达，只有写的话和原文里的表格）。"""
+    q = (draft or {}).get("quote")
+    return q if isinstance(q, bool) and ((draft or {}).get("action") == "forward") == (action == "forward") else action != "forward"
+
+
 def turn(email_id, history, draft, auto=False):
     """一轮对话：history=[{role, content}]，draft=当前草稿。返回 {say, draft, unresolved, warnings}。
     auto：他点了「智能处理」，由 AI 判断回复、转发、拆分还是不用写。"""
@@ -170,8 +182,9 @@ def turn(email_id, history, draft, auto=False):
         return _to_split(draft)
     ai = writer.model(cfg, "下面手动填写收件人和正文")
     m, body, to, cc = _original(email_id)
-    me = cfg["account"].lower()
-    parts = [e for e in dict.fromkeys([m.get("sender", "")] + to + cc) if e and e != me]
+    mine = accounts.mine(cfg)
+    me = accounts.of_message(email_id, cfg, m)["account"].lower()
+    parts = [e for e in dict.fromkeys([m.get("sender", "")] + to + cc) if e and e not in mine]
     dir_map = {x["email"]: x for x in cfg.get("directory", [])}
     plines = "\n".join(f"{(dir_map.get(e) or {}).get('name') or contacts.parse_name('', e)}｜{e}"
                        + ("（发件人）" if e == m.get("sender") else "") for e in parts)
@@ -185,6 +198,9 @@ def turn(email_id, history, draft, auto=False):
            f"\n\n当前草稿：{json.dumps(draft or {}, ensure_ascii=False)}"
            + (_advice(email_id, cfg) + AUTO if auto else f"\n\n注意：当前选择的操作是「{ {'reply': '回复', 'reply_all': '回复全部', 'forward': '转发'}.get((draft or {}).get('action'), '回复') }」，"
            f"收件人是 {', '.join((draft or {}).get('to') or []) or '空'}。除非我明确要求换成别的操作或别的人，否则保持这个操作和收件人，正文写给这些收件人。"))
+    if not with_quote(draft, "forward"):
+        n = len(quote.tables(email_id)) if (draft or {}).get("tables", True) else 0
+        sys += "\n\n如果是转发：对方看不到原邮件，正文要把事情说完整，不要写「见下方邮件」。当前草稿正文里的 {原文} 发出时会换成原邮件内容，他没要求保留就改写成你自己的说明。" + (f"原文里的 {n} 张表格会由程序原样放在正文后面，正文里不要再把表格抄成文字，写「见下表」就行。" if n else "")
     sys += plugins.prompt(" ".join([m.get("subject", ""), last, plines]), cfg)
     sys += boards.prompt_block(" ".join([m.get("subject", ""), last]), cfg)
     j = writer.ask(ai, sys, ctx, "好的，我已经看过这封邮件，请告诉我要怎么处理。", history, max_tokens=4000, effort="low")     # 已经让它先列事实，不用再长时间思考
@@ -219,7 +235,7 @@ def turn(email_id, history, draft, auto=False):
            "subject": _subject(d.get("subject"), draft, action, cur_action, m["subject"], last),
            "body": writer.tidy(d.get("body")),
            "attach_original": bool(d.get("attach_original")) if action == "forward" else False,
-           "quote": True}
+           "quote": with_quote(draft, action), "tables": (draft or {}).get("tables", True)}
     if action == cur_action and not new["to"] and (draft or {}).get("to"):
         new["to"] = [e for e in draft["to"] if e != me]
         new["cc"] = new["cc"] or [e for e in (draft.get("cc") or []) if e != me]
@@ -275,21 +291,26 @@ def save(email_id, draft):
     """按草稿内容存入 Outlook 草稿箱（不发送）。返回 draft_id。"""
     cfg = engine.load_config()
     m, body, _, _ = _original(email_id)
-    me = cfg["account"].lower()
-    to = [e for e in (draft.get("to") or []) if EMAIL_RE.fullmatch(e.strip()) and e.strip().lower() != me]
-    cc = [e for e in (draft.get("cc") or []) if EMAIL_RE.fullmatch(e.strip()) and e.strip().lower() != me]
+    box = accounts.of_message(email_id, cfg, m)                    # 哪个邮箱收到的，就从哪个邮箱回
+    me = accounts.mine(cfg)
+    to = [e for e in (draft.get("to") or []) if EMAIL_RE.fullmatch(e.strip()) and e.strip().lower() not in me]
+    cc = [e for e in (draft.get("cc") or []) if EMAIL_RE.fullmatch(e.strip()) and e.strip().lower() not in me]
     if not to:
         raise ValueError("没有收件人")
     files = []
     if draft.get("action") == "forward" and draft.get("attach_original"):
         files = mail.save_attachments(email_id, os.path.join(engine.DATA, "attachments", str(email_id), "原件"))
         files = [f for f in files if os.path.basename(f) in real_attachments([os.path.basename(f)])]
-    quoted, inline = "", []
-    if draft.get("quote", True):
+    sig = mail.signature_html(box.get("signature_name"), box) or ""
+    if with_quote(draft, draft.get("action")):
         quoted, inline = quote.build(email_id, m, body)
-    sig = mail.signature_html(cfg.get("signature_name"))
-    body_html = engine.text_to_html(draft.get("body", "")) + (sig or "") + quoted
-    did = mail.create_draft(draft.get("subject") or "", body_html, to, cc, files, account=cfg["account"],
+        body_html = engine.text_to_html(quote.plain(draft.get("body", ""))) + sig + quoted
+    elif draft.get("action") == "forward":
+        text, inline = quote.relay(email_id, draft.get("body", ""), body, draft.get("tables", True))
+        body_html = text + sig
+    else:
+        body_html, inline = engine.text_to_html(quote.plain(draft.get("body", ""))) + sig, []
+    did = mail.create_draft(draft.get("subject") or "", body_html, to, cc, files, account=box["account"],
                             ref=(email_id, "forward" if draft.get("action") == "forward" else "reply"), inline=inline)
     engine.log(f"已生成草稿（未发送）：{draft.get('subject')} -> {to} 抄送 {cc}")
     engine.record_action(email_id, {"type": draft.get("action") or "reply", "to": to, "cc": cc, "draft_id": str(did),
@@ -334,7 +355,18 @@ def send_prepare(draft_id):
         del _TOKENS[k]
     tok = secrets.token_hex(16)
     _TOKENS[tok] = {"draft_id": str(draft_id), "exp": now + TOKEN_TTL, "seen": _fingerprint(info)}
-    return {"token": tok, **info}
+    return {"token": tok, "from": _from(draft_id, cfg), **info}
+
+
+def _from(draft_id, cfg):
+    """这封会从哪个邮箱发出去。只有一个邮箱时不用说。"""
+    b = accounts.owner(draft_id, cfg) if accounts.many(cfg) else None
+    if b and mail.kind(b) == "outlook" and sum(mail.kind(x) == "outlook" for x in accounts.each(cfg, off=True)) > 1:      # Mac 的 Outlook 几个账号共用编号，按写草稿时记的来
+        st = engine.load_state()
+        k = ((st.get("new_mails") or {}).get(str(draft_id)) or {}).get("box") or \
+            (st["messages"].get((st.get("draft_index") or {}).get(str(draft_id)) or "") or {}).get("box")
+        b = next((x for x in accounts.each(cfg, off=True) if x["_box"] == k), None) if mail.backend(b).owns("", int(draft_id)) else b
+    return b["account"] if b else ""
 
 
 def _fingerprint(info):
@@ -390,7 +422,8 @@ def send_auto(msg_id, rule_id, drafts):
                 left.append((g, "收件人和你核对过的不一样"))
                 continue
             try:
-                mail.send_confirmed_draft(did)
+                with mail.for_draft(did):
+                    mail.send_confirmed_draft(did)
             except Exception as e:                                                   # 可能已经发出去了：不能说「没发」，后面的也先停下
                 engine.log(f"自动发送出错 {rule_id} {g}：{e}")
                 left.append((g, "发送时出错，不确定发出去没有，请先看「已发送」"))
@@ -416,7 +449,8 @@ def send_confirm(draft_id, token):
         info = mail.draft_info(draft_id)
         if _fingerprint(info) != t["seen"]:
             raise ValueError("草稿在确认之后被改过（收件人、抄送或主题变了），已停止发送，请重新点「发送」核对")
-        mail.send_confirmed_draft(draft_id)
+        with mail.for_draft(draft_id):
+            mail.send_confirmed_draft(draft_id)
         info["msg_id"] = engine.mark_draft_sent(draft_id)
     engine.log(f"【你确认后已发送】{info.get('subject')} -> {info.get('to')} 抄送 {info.get('cc')}")
     return info

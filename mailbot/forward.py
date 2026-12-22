@@ -4,7 +4,7 @@ import json
 import os
 import re
 
-from . import engine, llm, mail, osutil, memory, quote, splitrules, tables, writer
+from . import accounts, engine, llm, mail, osutil, memory, quote, splitrules, tables, writer
 from .analyzer import clean_subject, real_attachments, strip_quoted
 from .splitter import ALL_REGIONS, IGNORE, SPLIT_VERSION, SUMMARY_RE, Matcher, column_values, norm_prov, split_excel
 
@@ -711,7 +711,7 @@ def prepare(msg_id, groups=None, split_opts=None):
     # ---- 直接转发（不拆分）：原邮件正文 + 全部原附件，一封发给所选省区的所有人 ----
     allowed["__whole__"] = {os.path.basename(f): f for f in files}
     sender = engine.cn_name(rec.get("sender_name"))
-    whole_body = "\n".join(["各位好：", f"转发{sender}的邮件《{clean_subject(rec['subject'])}》，请查收。"] +
+    whole_body = "\n".join(["各位好：", f"转发{sender}的邮件《{clean_subject(rec['subject'])}》，请查收。", "{原文}"] +
                             ([f"请于{dl_txt}完成，有问题随时沟通。"] if dl_txt else []) + ["谢谢！"])
     whole = {
         "subject": f"转发：{clean_subject(rec['subject'])}",
@@ -924,7 +924,8 @@ def create(msg_id, items):
         prepare(msg_id, [it["group"] for it in items])
         prep = _PREPS[msg_id]
     prov_cfg = targets_of(cfg)
-    sig = mail.signature_html(cfg.get("signature_name"))
+    box = accounts.of_message(msg_id, cfg)                 # 哪个邮箱收到的，就从哪个邮箱转
+    sig = mail.signature_html(box.get("signature_name"), box)
     out = {"drafts": [], "skipped": [], "warnings": []}
     for it in items:
         if it.get("mode") == "whole":
@@ -934,13 +935,15 @@ def create(msg_id, items):
             if not to:
                 out["skipped"].append("直接转发：没有收件人")
                 continue
-            quoted, inline = "", []
-            if it.get("include_quote", True):
+            if it.get("include_quote"):
                 rec0 = engine.load_state()["messages"].get(msg_id, {})
                 quoted, inline = quote.build(msg_id, rec0, prep.get("original", ""))
-            body_html = engine.text_to_html(it.get("body", "")) + (sig or "") + quoted
+                body_html = engine.text_to_html(quote.plain(it.get("body", ""))) + (sig or "") + quoted
+            else:                                         # 转达：只有写的话和原文里的表格
+                text, inline = quote.relay(msg_id, it.get("body", ""), prep.get("original", ""))
+                body_html = text + (sig or "")
             try:
-                did = mail.create_draft(it.get("subject") or "", body_html, to, _emails(it.get("cc")), paths, account=cfg["account"], ref=(msg_id, "forward"), inline=inline)
+                did = mail.create_draft(it.get("subject") or "", body_html, to, _emails(it.get("cc")), paths, account=box["account"], ref=(msg_id, "forward"), inline=inline)
             except Exception as e:
                 out["error"] = f"直接转发生成失败：{e}"
                 break
@@ -963,7 +966,7 @@ def create(msg_id, items):
             out["warnings"].append(f"{p}：正文提到了 {'、'.join(leaks)}，请确认")
         body_html = engine.text_to_html(it.get("body", "")) + (sig or "")
         try:
-            did = mail.create_draft(it.get("subject") or "", body_html, to, _emails(it.get("cc")), paths, account=cfg["account"], ref=(msg_id, "forward"))
+            did = mail.create_draft(it.get("subject") or "", body_html, to, _emails(it.get("cc")), paths, account=box["account"], ref=(msg_id, "forward"))
         except Exception as e:
             out["error"] = f"{p} 生成失败：{e}"
             break
@@ -1053,7 +1056,7 @@ def _doubt(prep, items, out, ai):
     return ""
 
 
-def auto(msg_id, route=None):
+def auto(msg_id, route=None, tpl=""):
     """定时扫描时自动生成（使用默认正文和默认附件）。怎么拆由 AI 分析；AI 没开、失败或拆不出能发的，就按规则来。
     返回里的 doubt 是能不能直接发出的疑问，空的才可以（见 autorules）。"""
     def pick(prep):
@@ -1079,8 +1082,11 @@ def auto(msg_id, route=None):
     if route:                                             # 自动化里单独改过某几份发给谁
         from .autorules import apply_route
         items = apply_route(items, route)
+    if tpl:                                               # 自动化里设了邮件模板
+        from .autorules import fill_tpl
+        items = [dict(it, body=fill_tpl(tpl, msg_id, it["to"], prep["deadline"], it["group"])) for it in items]
     out = create(msg_id, items)
-    return dict(out, doubt=_doubt(prep, items, out, ai))
+    return dict(out, doubt=_doubt(prep, items, out, ai) or ("模板里还有【】要补充" if "【" in tpl else ""))
 
 
 # ---------------- 转达窗口里的智能助理 ----------------

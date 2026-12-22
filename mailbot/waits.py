@@ -48,7 +48,8 @@ def add(st, msg_id, action, cfg=None):
     if action.get("track") is not True:           # 只有你明确要求「追踪回复」的才追踪
         return
     rec = st["messages"].get(str(msg_id)) or {}
-    me = ((cfg or {}).get("account") or "").lower()
+    from . import accounts
+    me = accounts.mine(cfg or {})
     w = st.setdefault("waits", {}).get(str(msg_id))
     if not w or w.get("status") == "closed":
         td = st["todos"].get(rec.get("todo_id") or "") or {}
@@ -62,7 +63,7 @@ def add(st, msg_id, action, cfg=None):
     labels = action.get("groups") or []
     for e in action.get("to") or []:
         e = e.lower()
-        if not e or e == me:
+        if not e or e in me:
             continue
         p = w["people"].setdefault(e, {"name": names.get(e) or e.split("@")[0], "label": "", "replied_at": None,
                                        "reply_msg": None, "files": []})
@@ -332,7 +333,8 @@ def _link_new_mail(st, m, tos):
 
 def track_sent(st, sent_msgs, cfg):
     """扫描到的、我发出去的新邮件：需要对方回复的，自动加入「等待回复」（st 已加锁；sent_msgs 已带判断结果）。"""
-    me = (cfg.get("account") or "").lower()
+    from . import accounts
+    me = accounts.mine(cfg)
     seen = st.setdefault("sent_seen", [])
     seen_set = set(seen)
     names = {(x.get("email") or "").lower(): x.get("name") or "" for x in cfg.get("directory") or []}
@@ -349,7 +351,7 @@ def track_sent(st, sent_msgs, cfg):
         if m["id"] in seen_set:
             continue
         seen.append(m["id"])
-        to = [e for e in (m.get("to") or []) if e and e.lower() != me]
+        to = [e for e in (m.get("to") or []) if e and e.lower() not in me]
         if not to or not m.get("_track"):
             continue
         subj, tos = _norm(m["subject"]), frozenset(e.lower() for e in m.get("to") or [])

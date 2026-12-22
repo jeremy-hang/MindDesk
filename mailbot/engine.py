@@ -1,4 +1,5 @@
 """核心流程：扫描邮件 -> 分析 -> 待办/日历/分类 -> 转达草稿；待办状态管理。"""
+import contextlib
 import datetime as dt
 import html
 import json
@@ -12,7 +13,7 @@ import traceback
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 
-from . import mail, osutil
+from . import accounts, mail, osutil
 from .analyzer import CAT_LABEL, SELF_SUBJECTS, analyze, clean_subject, forward_title, is_self_mail, strip_quoted
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -113,6 +114,8 @@ def ai_conf(cfg):
 
 
 def save_config(cfg):
+    if cfg.get("_box"):                             # 某个邮箱视角的副本（见 accounts.py），存下来会把别的邮箱盖掉
+        raise ValueError("这是单个邮箱的设置，不能当成全部设置保存")
     osutil.write_json(CONFIG, cfg, indent=2)       # 含 API Key / 授权码：只有本人可读
 
 
@@ -403,7 +406,7 @@ def clear_labels():
                     for c in cats:
                         mail.set_category(i, c, on=False)
                     LABELS["done"] += 1
-            left = getattr(mail.backend(), "labels_left", lambda: 0)         # Windows 上排着队，等你不用 Outlook 时一封封改
+            left = mail.labels_left                                          # Windows 上排着队，等你不用 Outlook 时一封封改
             while LABELS["done"] == len(ids) and left():
                 LABELS["left"] = left()
                 time.sleep(1)
@@ -458,18 +461,22 @@ def sync_flags(days=7, extra_ids=(), out=None):
     cut = (now() - dt.timedelta(days=days)).isoformat()
     live = [t for t in st["todos"].values() if t["status"] in ("open", "suspected")]
     ids = sorted({m for t in live for m in t["msg_ids"]} | {mid for mid, r in st["messages"].items() if r["time"] >= cut} | set(extra_ids))
-    states = {}
-    try:
-        for i in range(0, len(ids), 80):
-            states.update(mail.message_states(ids[i:i + 80]))
-    except Exception as e:
-        log(f"读取 Outlook 旗标失败：{e}")
-        return 0
+    states, sure = {}, set()
+    for b, part in mail.split_ids(ids) if accounts.routed() else [(None, ids)]:
+        try:
+            got = {}
+            for i in range(0, len(part), 80):
+                got.update(mail.message_states(part[i:i + 80]))
+        except Exception as e:
+            log(f"读取 Outlook 旗标失败：{e}")
+            continue
+        states.update(got)
+        if len(got) >= len(part) * 0.6:            # 一大半都查不到时，多半是没开或出错，不当成删除
+            sure.update(part)
     if not states:
         return 0
     if out is not None:
         out.update(states)
-    trust_missing = len(states) >= len(ids) * 0.6      # Outlook 一大半都查不到时，多半是没开或出错，不当成删除
     to_done, reopen, changed = [], [], 0
     with _lock:
         st = load_state()
@@ -495,7 +502,7 @@ def sync_flags(days=7, extra_ids=(), out=None):
             elif t["status"] == "open" and xs and all(x and x["deleted"] for x in xs):
                 t["status"], t["suspect_reason"] = "suspected", mail.wording("原邮件已在 Outlook 里删除")
                 changed += 1
-            elif t["status"] == "open" and trust_missing and xs and all(x is None for x in xs):
+            elif t["status"] == "open" and xs and all(x is None for x in xs) and sure.issuperset(t["msg_ids"]):
                 t["status"], t["suspect_reason"] = "suspected", mail.wording("原邮件在 Outlook 里找不到了（可能已删除）")
                 changed += 1
         # 2) 插了旗的邮件 -> 待办
@@ -660,6 +667,13 @@ def clean_caches(days=30):
     return n
 
 
+def _sent_batches(cfg):
+    for one in accounts.loop(cfg, "读取写作风格样本"):
+        with one as b:
+            accounts.skip_closed(b)
+            yield from mail.iter_folder(mail.sent_expr(b), 30, 2000, with_body=True, batch=50)
+
+
 def refresh_style(force=False):
     """从你最近发出的邮件里取一些例子，让 AI 模仿你的写法（每天更新一次）。"""
     cfg = load_config()
@@ -668,7 +682,7 @@ def refresh_style(force=False):
         return st.get("style_samples") or []
     samples = []
     try:
-        for batch in mail.iter_folder(f"mail folder id {int(cfg['sent_folder_id'])}", 30, 2000, with_body=True, batch=50):
+        for batch in _sent_batches(cfg):
             for m in batch:
                 body = strip_quoted(m.get("body", ""))
                 body = re.sub(r"\n{2,}", "\n", body).strip()
@@ -784,12 +798,12 @@ _scan_lock = threading.Lock()
 SCAN_STATUS = {"running": False, "msg": "", "last_error": "", "pct": 0, "finished": None}
 
 
-def scan(full=False, progress=None, dry_run=False):
+def scan(full=False, progress=None, dry_run=False, auto=False):
     if not _scan_lock.acquire(blocking=False):
         return {"error": "已经有一个扫描在运行"}
     SCAN_STATUS.update(running=True, msg=mail.wording("正在读取 Outlook 邮件……"), last_error="", pct=1)
     try:
-        return _scan(full, progress, dry_run)
+        return _scan(full, progress, dry_run, auto)
     except Exception as e:
         SCAN_STATUS["last_error"] = str(e)
         log("扫描出错：" + traceback.format_exc())
@@ -797,7 +811,7 @@ def scan(full=False, progress=None, dry_run=False):
     finally:
         SCAN_STATUS["running"] = False
         _scan_lock.release()
-        getattr(mail.backend(), "labels_left", lambda: 0)()      # 上次没改完的分类标签接着改
+        mail.labels_left()                                       # 上次没改完的分类标签接着改
 
 
 WINDOW = 7                 # 平时回看几天
@@ -816,12 +830,22 @@ def sent_heads(cfg, days):
     return sorted(box.values(), key=lambda m: m["time"], reverse=True)
 
 
+def main_failed():
+    """默认邮箱最近一次没收成（只在有几个邮箱时记）。"""
+    return accounts.many() and account_key(load_config()) in accounts.ERR
+
+
 def has_new(cfg):
     """只比对编号，看有没有还没读过的邮件。不读正文，零点几秒。"""
     cut = (now() - dt.timedelta(days=WINDOW)).isoformat()
     known = load_state()["messages"]
     n = sum(1 for r in known.values() if r["time"] > cut)
-    miss = {i for i in mail.recent_ids(mail.inbox_expr(cfg["account"]), max(n, 20)) if i not in known} - _TRIED
+    miss = set()
+    for one in accounts.loop(cfg, "查看新邮件", need=True):
+        with one as b:
+            if not (accounts.many(cfg) and accounts.why_not(b, auto=True)):
+                miss |= {i for i in mail.recent_ids(mail.inbox_expr(b["account"]), max(n, 20)) if i not in known}
+    miss -= _TRIED
     _TRIED.update(miss)
     return len(miss)
 
@@ -857,7 +881,8 @@ def _retry_ai(cfg, created_ids, limit=40):
         if r.get("manual_done") or r.get("late") or str(r.get("reason", "")).startswith("你改为") or (td and td["status"] == "done"):
             todo.append((i, None))
             continue
-        me = cfg["account"].lower()
+        bc = accounts.seen_by(r, cfg)
+        me = bc["account"].lower()
         try:
             body = mail.read_body(i, 3000)
         except Exception as e:                             # 这一封读不了，不耽误后面的
@@ -866,7 +891,7 @@ def _retry_ai(cfg, created_ids, limit=40):
             log(f"补做 AI 分类时有一封读不了（编号 {i}）：{e}")
             continue
         m = dict(_msg_of(r), body=body, attachments=r.get("attachments") or [], to=[me] if r.get("to_me") else [], cc=[me] if r.get("cc_me") else [])
-        res = analyze(m, cfg)
+        res = analyze(m, bc)
         if res.get("ai_failed"):                           # 还是连不上：这次不再试了
             break
         todo.append((i, (m, res)))
@@ -927,25 +952,33 @@ def _till_broken(batches, broke):
         broke.append(e)
 
 
-def _scan(full, progress, dry_run=False):
+def _span(st, bc, cfg, scan_days, started, full):
+    """这个邮箱这次往回看多久：(是不是第一次, 上次时间, 天数, 比这还早的算以前漏掉的)。每个邮箱各记各的，新加的邮箱按第一次来。"""
+    if bc.get("account") == cfg.get("account"):
+        at, audit = st.get("last_scan"), st.get("audit_day")
+    else:
+        x = (st.get("box_scan") or {}).get(accounts.key(bc)) or {}
+        at, audit = x.get("last"), x.get("audit")
+    if not at:
+        return True, None, scan_days, ""
+    last = dt.datetime.fromisoformat(at)
+    # 每天第一次核对整个范围，平时看最近 7 天。按编号比对，已有的不再读，范围大也不慢
+    days = scan_days if full or audit != started.date().isoformat() else min(scan_days, max(WINDOW, (started - last).total_seconds() / 86400 + 0.25))
+    return False, last, days, (last - dt.timedelta(days=2)).isoformat()
+
+
+def _scan(full, progress, dry_run=False, auto=False):
     cfg = load_config()
     if not cfg.get("setup_done") or not cfg.get("account"):
         raise ValueError("还没有完成首次设置：请在网页上选择邮箱账号")
     if dry_run:  # 试运行：不写日历、不打分类、不建草稿
         cfg.update(calendar_sync=False, meeting_sync=False, outlook_categories=False, auto_create_forward_drafts=False)
     st = load_state()
-    first_run = not st.get("last_scan")
+    st0_ = st
     scan_days = float(cfg.get("scan_days", 30))
     started = now()
-    last = None if first_run else dt.datetime.fromisoformat(st["last_scan"])
     today = started.date().isoformat()
-    # 每天第一次核对整个范围，平时看最近 7 天。按编号比对，已有的不再读，范围大也不慢
-    if first_run or full or st.get("audit_day") != today:
-        days = scan_days
-    else:
-        days = min(scan_days, max(WINDOW, (started - last).total_seconds() / 86400 + 0.25))
-    late_cut = (last - dt.timedelta(days=2)).isoformat() if last else ""      # 比上次扫描还早两天的，是以前漏掉的
-    log(f"开始扫描：最近 {days:.0f} 天")
+    log(f"开始扫描：最近 {_span(st, accounts.each(cfg)[0], cfg, scan_days, started, full)[2]:.0f} 天")
     SCAN_STATUS.update(stage="read", pct=2, msg="正在读取最新邮件……")
 
     created_ids, auto_forward, follow, starred, unread_new = [], [], [], [], []
@@ -959,107 +992,132 @@ def _scan(full, progress, dry_run=False):
     all_new = []
     late_n = 0
     unread = {i for i, r in st["messages"].items() if r.get("unreadable")}       # 上次读不到正文的，这次再试
-    broke = []
-    for batch in _till_broken(mail.iter_new(mail.inbox_expr(cfg["account"]), {i: r["time"] for i, r in st["messages"].items() if i not in unread}, days), broke):
-        fetched += len(batch)
-        if unread and not dry_run:
-            _fill_unread(cfg, [m for m in batch if m["id"] in unread and not m.get("unreadable")], created_ids)
-        known = set(load_state()["messages"])
-        new_msgs = [m for m in batch if m["id"] not in known]
-        new_count += len(new_msgs)
-        ordered = sorted(new_msgs, key=lambda x: x["time"])
-        all_new += ordered
-        if ai_on and ordered:
-            SCAN_STATUS["msg"] = f"AI 正在分类 {len(ordered)} 封邮件……"
-        with ThreadPoolExecutor(max_workers=6 if ai_on else 1) as pool:
-            results = list(pool.map(lambda x: analyze(dict(x, body="") if x.get("unreadable") else x, cfg), ordered))
-        # 每封新邮件写一张资料库卡片（长期保存，不随邮件记录清理）
-        if not dry_run:
-            try:
-                from . import library
-                library.add([library.card_from(m, r) for m, r in zip(ordered, results) if not is_self_mail(m, cfg)])
-            except Exception as e:
-                log(f"写资料库失败：{e}")
-        # 规则 + AI：关键词没对上、但发件人是某条自动化管的人，让 AI 看是不是同一类；认出来就按那条自动化的分类处理
-        ai_hits = {}
-        if ai_on and ordered and not first_run and not dry_run:
-            try:
-                from . import autorules, learn
-                ai_hits = autorules.ai_match(cfg, ordered)
-                for m, res in zip(ordered, results):
-                    if m["id"] in ai_hits:
-                        r, why = ai_hits[m["id"]]
-                        learn.apply(res, {"category": autorules.ACTIONS[r.get("action", "split")][1], "example": r.get("kw")}, m, cfg)
-                        ev = f"AI 认出是「{r.get('kw')}」这一类" + (f"：{why}" if why else "")
-                        res["evidence"], res["reason"] = [ev] + (res.get("evidence") or [])[1:3], ev
-            except Exception as e:
-                log(f"AI 判断自动化失败，只按关键词：{e}")
-                ai_hits = {}
-        with _lock:
-            st = load_state()
-            for m, res in zip(ordered, results):
-                if m["id"] in st["messages"]:
-                    continue
-                rec = {k: m[k] for k in ("id", "time", "subject", "sender_name", "sender", "attachments", "conversation")}
-                rec.update(to_me=cfg["account"].lower() in m["to"], cc_me=cfg["account"].lower() in m["cc"],
-                           snippet=strip_quoted(m["body"])[:400], category=res["category"], tag=res.get("tag") or "", priority=res["priority"],
-                           summary=res["summary"], reason=res["reason"], engine=res["engine"], forward=res.get("forward"),
-                           evidence=res.get("evidence", []), ol_replied=m.get("replied"), ol_forwarded=m.get("forwarded"),
-                           todo_id=None)
-                if res.get("ai_failed"):
-                    rec["ai_failed"] = True                 # 连不上 AI 时先用规则分的，下次扫描再补
-                if m.get("unreadable"):                     # 正文读不到：照样收下，写明原因，提醒你去看
-                    rec["unreadable"] = str(m["unreadable"])[:200]
-                    rec["snippet"] = m["body"][:400]
-                    if not first_run and not dry_run:
-                        unread_new.append((m["id"], m["subject"]))
-                st["messages"][m["id"]] = rec
-                if m.get("sender", "").lower() != cfg["account"].lower():
+    broke, errs, done = [], [], []
+    boxes = accounts.each(cfg)
+    multi = len(boxes) > 1
+    for bc in boxes:
+        first_run, last, days, late_cut = _span(st0_, bc, cfg, scan_days, started, full)
+        why = accounts.why_not(bc, auto) if multi else ""
+        if why:                                              # Outlook 没开时不去叫醒它，别的邮箱照常收
+            errs.append((bc, RuntimeError(why)))
+            continue
+        broke = []
+        if multi:
+            SCAN_STATUS.update(msg=f"正在读取 {accounts.name(bc)} 的邮件……")
+        with accounts.using(bc) if multi else contextlib.nullcontext():
+            for batch in _till_broken(mail.iter_new(mail.inbox_expr(bc["account"]), {i: r["time"] for i, r in st["messages"].items() if i not in unread}, days), broke):
+                fetched += len(batch)
+                if unread and not dry_run:
+                    _fill_unread(bc, [m for m in batch if m["id"] in unread and not m.get("unreadable")], created_ids)
+                known = set(load_state()["messages"])
+                new_msgs = [m for m in batch if m["id"] not in known]
+                new_count += len(new_msgs)
+                ordered = sorted(new_msgs, key=lambda x: x["time"])
+                all_new += ordered
+                if ai_on and ordered:
+                    SCAN_STATUS["msg"] = f"AI 正在分类 {len(ordered)} 封邮件……"
+                with ThreadPoolExecutor(max_workers=6 if ai_on else 1) as pool:
+                    results = list(pool.map(lambda x: analyze(dict(x, body="") if x.get("unreadable") else x, bc), ordered))
+                # 每封新邮件写一张资料库卡片（长期保存，不随邮件记录清理）
+                if not dry_run:
                     try:
-                        from . import waits
-                        if waits.match_replies(st, [m]):
-                            # 你在等的回信：在「等待回复」里打勾就够了，不再单独生成待办
-                            ws = st["waits"].get(rec.get("reply_to_wait") or "") or {}
-                            rec["category"] = "fyi"
-                            rec["reason"] = f"对《{ws.get('subject', '')}》的回复，已在「跟进」里打勾"
-                            rec["evidence"] = [rec["reason"]]
-                            res = dict(res, todo=None, category="fyi")
+                        from . import library
+                        library.add([library.card_from(m, r) for m, r in zip(ordered, results) if not is_self_mail(m, cfg)])
                     except Exception as e:
-                        log(f"匹配回复失败：{e}")
-                if res.get("todo") and m["time"] < late_cut:
-                    # 以前漏掉的旧邮件：先放进「补收」，加不加待办由你定，不会一下子冒出一堆旧事
-                    rec["was_late"] = True
-                    rec["late"] = {k: res.get(k) for k in ("category", "priority", "todo", "forward")}
-                    late_n += 1
-                elif res.get("todo"):
-                    td, is_new = upsert_todo(st, m, res)
-                    rec["todo_id"] = td["id"]
-                    if td.get("event_id") and td.get("deadline") and not is_new:
-                        follow.append(td["id"])
-                    if is_new:
-                        created_ids.append(td["id"])
-                        if first_run and m["time"] < old_cut:
-                            td["status"] = "suspected"
-                            td["suspect_reason"] = "首次导入的历史邮件（超过 7 天），请确认是否已经处理"
-                    from . import autorules
-                    rule = None if first_run else (autorules.match(cfg, m) or (ai_hits.get(m["id"]) or (None,))[0])
-                    if rule and m["id"] in ai_hits:
-                        rec["ai_rule"] = rule["id"]
-                    if rule and rule.get("action") == "star" and is_new:
-                        td["star"] = True                       # 你设的自动化：这类邮件一来就标重点
-                        starred.append((rule["id"], td["id"], td["title"], m["id"]))
-                    if res["category"] == "forward":
-                        td["forward_msg"] = m["id"]
-                        td["forward_groups"] = res["forward"]["groups"]
-                        frule = rule if rule and rule.get("action", "split") in ("split", "forward_to") else None
-                        if ((cfg.get("auto_create_forward_drafts") or frule) and not first_run and m["time"] >= recent_cut
-                                and not m.get("forwarded") and not m.get("unreadable")):
-                            auto_forward.append((m["id"], frule, m["subject"]))
-            save_state(st)
-        oldest = dt.datetime.fromisoformat(min(m["time"] for m in batch))
-        covered = (now() - oldest).total_seconds() / 86400
-        SCAN_STATUS.update(pct=min(85, int(5 + 80 * covered / max(days, 0.01))),
-                           msg=f"新邮件 {new_count} 封（到 {oldest.month}月{oldest.day}日）")
+                        log(f"写资料库失败：{e}")
+                # 规则 + AI：关键词没对上、但发件人是某条自动化管的人，让 AI 看是不是同一类；认出来就按那条自动化的分类处理
+                ai_hits = {}
+                if ai_on and ordered and not first_run and not dry_run:
+                    try:
+                        from . import autorules, learn
+                        ai_hits = autorules.ai_match(cfg, ordered)
+                        for m, res in zip(ordered, results):
+                            if m["id"] in ai_hits:
+                                r, why = ai_hits[m["id"]]
+                                learn.apply(res, {"category": autorules.ACTIONS[r.get("action", "split")][1], "example": r.get("kw")}, m, cfg)
+                                ev = f"AI 认出是「{r.get('kw')}」这一类" + (f"：{why}" if why else "")
+                                res["evidence"], res["reason"] = [ev] + (res.get("evidence") or [])[1:3], ev
+                    except Exception as e:
+                        log(f"AI 判断自动化失败，只按关键词：{e}")
+                        ai_hits = {}
+                with _lock:
+                    st = load_state()
+                    for m, res in zip(ordered, results):
+                        if m["id"] in st["messages"]:
+                            continue
+                        rec = {k: m[k] for k in ("id", "time", "subject", "sender_name", "sender", "attachments", "conversation")}
+                        rec.update(to_me=bc["account"].lower() in m["to"], cc_me=bc["account"].lower() in m["cc"],
+                                   snippet=strip_quoted(m["body"])[:400], category=res["category"], tag=res.get("tag") or "", priority=res["priority"],
+                                   summary=res["summary"], reason=res["reason"], engine=res["engine"], forward=res.get("forward"),
+                                   evidence=res.get("evidence", []), ol_replied=m.get("replied"), ol_forwarded=m.get("forwarded"),
+                                   todo_id=None)
+                        if res.get("ai_failed"):
+                            rec["ai_failed"] = True                 # 连不上 AI 时先用规则分的，下次扫描再补
+                        if m.get("unreadable"):                     # 正文读不到：照样收下，写明原因，提醒你去看
+                            rec["unreadable"] = str(m["unreadable"])[:200]
+                            rec["snippet"] = m["body"][:400]
+                            if not first_run and not dry_run:
+                                unread_new.append((m["id"], m["subject"]))
+                        if accounts.routed(cfg):
+                            rec["box"] = accounts.key(bc)
+                        st["messages"][m["id"]] = rec
+                        if m.get("sender", "").lower() not in accounts.mine(cfg):
+                            try:
+                                from . import waits
+                                if waits.match_replies(st, [m]):
+                                    # 你在等的回信：在「等待回复」里打勾就够了，不再单独生成待办
+                                    ws = st["waits"].get(rec.get("reply_to_wait") or "") or {}
+                                    rec["category"] = "fyi"
+                                    rec["reason"] = f"对《{ws.get('subject', '')}》的回复，已在「跟进」里打勾"
+                                    rec["evidence"] = [rec["reason"]]
+                                    res = dict(res, todo=None, category="fyi")
+                            except Exception as e:
+                                log(f"匹配回复失败：{e}")
+                        if res.get("todo") and m["time"] < late_cut:
+                            # 以前漏掉的旧邮件：先放进「补收」，加不加待办由你定，不会一下子冒出一堆旧事
+                            rec["was_late"] = True
+                            rec["late"] = {k: res.get(k) for k in ("category", "priority", "todo", "forward")}
+                            late_n += 1
+                        elif res.get("todo"):
+                            td, is_new = upsert_todo(st, m, res)
+                            rec["todo_id"] = td["id"]
+                            if td.get("event_id") and td.get("deadline") and not is_new:
+                                follow.append(td["id"])
+                            if is_new:
+                                created_ids.append(td["id"])
+                                if first_run and m["time"] < old_cut:
+                                    td["status"] = "suspected"
+                                    td["suspect_reason"] = "首次导入的历史邮件（超过 7 天），请确认是否已经处理"
+                            from . import autorules
+                            rule = None if first_run else (autorules.match(cfg, m) or (ai_hits.get(m["id"]) or (None,))[0])
+                            if rule and m["id"] in ai_hits:
+                                rec["ai_rule"] = rule["id"]
+                            if rule and rule.get("action") == "star" and is_new:
+                                td["star"] = True                       # 你设的自动化：这类邮件一来就标重点
+                                starred.append((rule["id"], td["id"], td["title"], m["id"]))
+                            if res["category"] == "forward":
+                                td["forward_msg"] = m["id"]
+                                td["forward_groups"] = res["forward"]["groups"]
+                                frule = rule if rule and rule.get("action", "split") in ("split", "forward_to") else None
+                                if ((cfg.get("auto_create_forward_drafts") or frule) and not first_run and m["time"] >= recent_cut
+                                        and not m.get("forwarded") and not m.get("unreadable")):
+                                    auto_forward.append((m["id"], frule, m["subject"]))
+                    save_state(st)
+                oldest = dt.datetime.fromisoformat(min(m["time"] for m in batch))
+                covered = (now() - oldest).total_seconds() / 86400
+                SCAN_STATUS.update(pct=min(85, int(5 + 80 * covered / max(days, 0.01))),
+                                   msg=f"新邮件 {new_count} 封（到 {oldest.month}月{oldest.day}日）")
+        if broke:
+            errs.append((bc, broke[0]))
+        else:
+            done.append((bc, days))
+            accounts.fine(bc)
+    broke = [e for _, e in errs]
+    for bc, e in errs if multi else ():
+        accounts.failed(bc, e)
+        log(f"{accounts.name(bc)} 没有收完：{e}")
+    if multi and done:
+        broke = []                                           # 有邮箱收好了：照常往下走，没收成的在页面上单独写明
     if broke and not new_count:                              # 一封新的都没读到：没有要善后的，直接报错
         raise broke[0]
     for mid, subj in unread_new:
@@ -1083,7 +1141,12 @@ def _scan(full, progress, dry_run=False):
     SCAN_STATUS.update(pct=88, msg="正在核对已发送邮件……")
     sent_at = {}
     try:
-        sent = sent_heads(cfg, 37)
+        sent = []
+        for one in accounts.loop(cfg, "读取已发送邮件"):
+            with one as b:
+                accounts.skip_closed(b)
+                sent += sent_heads(b, 37)
+        sent.sort(key=lambda m: m["time"], reverse=True)
         sent_at = {m["id"]: m["time"] for m in sent}
     except Exception as e:
         log(f"读取已发送邮件失败：{e}")
@@ -1094,7 +1157,11 @@ def _scan(full, progress, dry_run=False):
             SCAN_STATUS.update(msg="正在检查你发出的邮件是否需要等回复……")
             st_ = load_state()
             seen = set(st_.get("sent_seen") or [])
-            fresh = [m for b in mail.iter_new(mail.sent_expr(cfg), {i: t for i, t in sent_at.items() if i in seen}, 3) for m in b if m["id"] not in seen]
+            fresh = []
+            for one in accounts.loop(cfg, "检查发出的邮件"):
+                with one as b:
+                    accounts.skip_closed(b)
+                    fresh += [m for x in mail.iter_new(mail.sent_expr(b), {i: t for i, t in sent_at.items() if i in seen}, 3) for m in x if m["id"] not in seen]
             if fresh:
                 from . import waits
 
@@ -1186,10 +1253,16 @@ def _scan(full, progress, dry_run=False):
         for tid, eid in event_ids.items():
             if tid in st["todos"]:
                 st["todos"][tid]["event_id"] = eid
-        if not broke:                                        # 没读完就不算扫过，下次从头核对
-            st["last_scan"] = started.isoformat()
-            if days >= scan_days:
-                st["audit_day"] = today
+        for bc, days in done:                                # 没读完就不算扫过，下次从头核对
+            if bc["account"] == cfg["account"]:
+                st["last_scan"] = started.isoformat()
+                if days >= scan_days:
+                    st["audit_day"] = today
+            else:
+                x = st.setdefault("box_scan", {}).setdefault(accounts.key(bc), {})
+                x["last"] = started.isoformat()
+                if days >= scan_days:
+                    x["audit"] = today
         _prune(st, cfg)
         save_state(st)
 
@@ -1210,7 +1283,7 @@ def _scan(full, progress, dry_run=False):
         why = "按你设的自动化" if rid else "按「要转发的邮件自动写好草稿」"
         try:
             SCAN_STATUS.update(msg="正在生成转发草稿……", writing=True)      # 写草稿时退出会留下重复的草稿，退出前等它写完这一件
-            r = autorules.forward_to(mid, rule) if rule and rule.get("action") == "forward_to" else make_forward_drafts(mid, (rule or {}).get("route"))
+            r = autorules.forward_to(mid, rule) if rule and rule.get("action") == "forward_to" else make_forward_drafts(mid, (rule or {}).get("route"), (rule or {}).get("tpl") or "")
             n = len({d.get("draft_id") for d in r.get("drafts", [])})
             drafts += len(r.get("drafts", []))
             if rid:
@@ -1264,6 +1337,8 @@ def _scan(full, progress, dry_run=False):
     log("扫描完成：" + json.dumps(summary, ensure_ascii=False))
     SCAN_STATUS["pct"] = 100
     SCAN_STATUS["finished"] = now().isoformat()
+    if errs:
+        SCAN_STATUS["last_error"] = "；".join(f"{accounts.name(b)} 没收到：{e}" for b, e in errs) + "。其他邮箱已收好"
     SCAN_STATUS["msg"] = (f"完成：新邮件 {new_count} 封，新待办 {len(created_ids)} 条，"
                           f"写入日历 {events} 条，生成草稿 {drafts} 封")
     return summary
@@ -1296,27 +1371,28 @@ def text_to_html(text):
             + "".join(out) + "</div>")
 
 
-def make_forward_drafts(msg_id, route=None):
-    """定时扫描自动生成：默认正文 + 默认附件（只存草稿箱）。route：自动化里单独改过的收件人。"""
+def make_forward_drafts(msg_id, route=None, tpl=""):
+    """定时扫描自动生成：默认正文 + 默认附件（只存草稿箱）。route：自动化里单独改过的收件人；tpl：自动化里设的邮件模板。"""
     from . import forward
-    return forward.auto(msg_id, route)
+    return forward.auto(msg_id, route, tpl)
 
 
 def backfill_evidence():
     """为旧记录补上"识别依据"（只补依据，不改变分类）。看板服务启动时调用。"""
     from .analyzer import analyze_rules
     cfg = load_config()
-    me = cfg["account"].lower()
     with _lock:
         st = load_state()
         n = 0
         for rec in st["messages"].values():
             if rec.get("evidence") is not None:
                 continue
+            bc = accounts.seen_by(rec, cfg)
+            me = bc["account"].lower()
             m = {"subject": rec["subject"], "body": rec.get("snippet", ""), "time": rec["time"],
                  "to": [me] if rec.get("to_me") else [], "cc": [me] if rec.get("cc_me") else [],
                  "attachments": rec.get("attachments", []), "sender": rec.get("sender", "")}
-            r = analyze_rules(m, cfg)
+            r = analyze_rules(m, bc)
             ev = r.get("evidence", [])
             if r["category"] != rec["category"]:
                 ev = [f"识别结果：{rec.get('reason', '')}"] + [e for e in ev if e.startswith(("你在", "原文", "附件", "截止", "有 Excel"))]
@@ -1388,17 +1464,20 @@ def reclassify(days=7, since=None):
         span = max(days, (now() - dt.datetime.fromisoformat(oldest_open)).total_seconds() / 86400 + 0.5)
         cut = (now() - dt.timedelta(days=days)).isoformat()
         targets = []
-        for batch in mail.iter_folder(mail.inbox_expr(cfg["account"]), span):
-            if since:
-                targets += [m for m in batch if m["id"] in open_ids]
-            else:
-                targets += [m for m in batch if m["time"] >= cut or m["id"] in open_ids]
-            SCAN_STATUS["msg"] = f"AI 重新分类：已读取 {len(targets)} 封……"
+        home = {}
+        for one in accounts.loop(cfg, "重新分类时读邮件", need=True):
+            with one as b:
+                accounts.skip_closed(b)
+                for batch in mail.iter_folder(mail.inbox_expr(b["account"]), span):
+                    got = [m for m in batch if m["id"] in open_ids or not since and m["time"] >= cut]
+                    targets += got
+                    home.update((m["id"], b) for m in got)
+                    SCAN_STATUS["msg"] = f"AI 重新分类：已读取 {len(targets)} 封……"
         total = len(targets)
         done = [0]
 
         def work(m):
-            r = analyze(m, cfg)
+            r = analyze(m, home[m["id"]])
             done[0] += 1
             SCAN_STATUS.update(pct=5 + int(85 * done[0] / max(total, 1)), msg=f"AI 正在分类 {done[0]}/{total}")
             return r
@@ -1700,7 +1779,11 @@ def sync_status(sent_msgs=None, days=7, out_flags=None):
             log(f"检查草稿状态失败：{e}")
     if sent_msgs is None:
         try:
-            sent_msgs = mail.fetch_sent(cfg["sent_folder_id"], days + 1)
+            sent_msgs = []
+            for one in accounts.loop(cfg, "读取已发送邮件"):
+                with one as b:
+                    accounts.skip_closed(b)
+                    sent_msgs += mail.fetch_sent(b["sent_folder_id"], days + 1)
         except Exception:
             sent_msgs = []
     changed = 0

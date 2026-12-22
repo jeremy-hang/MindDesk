@@ -53,6 +53,12 @@ Labels are added one at a time while you are not using Outlook. Mail you are rea
 
 Outlook doesn't let other programs open some emails, such as signed mail that asks for a read receipt. On Windows, MindDesk then reads the original message directly, which works for most of them. For encrypted mail, or if that fails too, it still saves the subject, sender and time, shows the reason and reminds you, so nothing is missed. Open it in Outlook to see the text and attachments. If it becomes readable, it is filled in here.
 
+### Can I use several mailboxes at once?
+Yes. Choose Add mailbox in Settings → Mailboxes. You can add several Outlook accounts, NetEase, QQ and Gmail. Mail and tasks appear together, or you can show one mailbox only.
+- Replies and forwards go out from the mailbox that received the email. New mail uses the default mailbox, and you can switch
+- If one cannot connect, only that one shows a warning. The others keep working
+- Pausing or removing a mailbox does not touch the mail in it
+
 ### Sign-in says the password is wrong
 QQ, NetEase, Gmail, iCloud and others need an app password, not your normal password. Turn on IMAP in webmail first, then create one. Outlook.com and Microsoft 365 cannot connect this way; choose to read Outlook on your computer.
 
@@ -63,6 +69,15 @@ You also need to turn on AI mode in Settings → Models. Use Test next to the mo
 
 ### Can I use it without AI?
 Yes. With AI mode off, local rules find tasks and deadlines, and mail never leaves your computer. Drafting, summaries and the assistant are limited.
+
+## Forwarding
+
+### How do I forward without the original email?
+That is the default: they see only what you write, the attachments and the tables from the original. To include the full original, choose With original under How to forward. Write {原文} in the text to place the original content there.
+Each automation has its own setting.
+
+### Can automatic forwards use my own template?
+Yes. Open an automation and expand Email template. You can use {称呼} (recipient's name), {主题} (subject), {发件人} (sender), {截止时间} (deadline), {原文} (original content) and {表格} (tables), or pick a saved template. Splits cannot include the original or its tables, because they may hold other people's data.
 
 ## Data and safety
 
@@ -88,8 +103,8 @@ Not by default. Drafts wait in your drafts folder, and you confirm each one befo
 Mail is forwarded, or split and sent, without confirmation only if you turn on Allow automatic sending in Settings → Safety and then turn on direct sending for a specific automation.
 
 ### What are the risks of automatic sending?
-- Sent mail cannot be recalled. When a whole email is forwarded, its attachments and thread go with it
+- Sent mail cannot be recalled. When a whole email is forwarded, its content and attachments go with it. With original also includes the thread
 - Splitting is done by software and cannot be guaranteed to be right every time
 - A sender can be impersonated, and a matching subject will still be sent
 - Some companies forbid automatic sending, especially to outside addresses. Check the rules first
-MindDesk only handles mail that matches your keywords, never AI guesses, sends at most 100 emails a day, and only to recipients you have checked. Changing the recipients or the condition means turning it on again. If a split contains unrecognised values, other people's data, mismatched row counts, a file that goes to everyone in full, or a new layout chosen by AI, the whole batch stays in drafts for you to check.
+MindDesk only handles mail that matches your keywords, never AI guesses, sends at most 100 emails a day, and only to recipients you have checked. Changing the recipients, the condition or the email content means turning it on again. If a split contains unrecognised values, other people's data, mismatched row counts, a file that goes to everyone in full, or a new layout chosen by AI, the whole batch stays in drafts for you to check.

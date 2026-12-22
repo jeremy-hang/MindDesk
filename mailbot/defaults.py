@@ -5,7 +5,7 @@ import copy
 # 保存设置时一律用服务器上最新的值，免得页面上开着的旧数据把它们盖回去。
 # 新加一个由程序写入的配置项，要放进这里；设置页自己编辑的放进 SETTINGS_KEYS。检查会核对两边都没漏。
 SERVER_KEYS = ("directory", "groups", "all_regions", "group_merge", "relay_cc_default", "split_memory",
-               "setup_done", "allow_send_after_confirm", "allow_auto_send", "learned_rules", "boards", "home", "sent_folder_id", "calendar_id", "account",
+               "boxes", "boxes_gone", "box_first", "box_name", "setup_done", "allow_send_after_confirm", "allow_auto_send", "learned_rules", "boards", "home", "sent_folder_id", "calendar_id", "account",
                "mail", "switch_from", "update", "scene", "tpl_by_scene", "lang", "signature_name", "signature_text",
                "auto_rules", "auto_ignored", "scene_ai", "autostart", "labels_asked")
 SETTINGS_KEYS = ("ai", "my_role", "reply_templates", "low_priority_subjects", "summary_mail", "meeting_sync")

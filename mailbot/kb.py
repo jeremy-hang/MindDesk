@@ -12,7 +12,7 @@ import json
 import os
 import re
 
-from . import engine, llm, osutil
+from . import accounts, engine, llm, osutil
 from .analyzer import clean_subject, is_self_name, real_attachments
 
 KB_DIR = os.path.join(engine.DATA, "kb")
@@ -45,7 +45,11 @@ def capture(msgs):
     if not todo:
         return 0
     from . import mail
-    todo = mail.fill(todo)
+    parts = [(b, [m for m in todo if m["id"] in ids]) for b, ids in mail.split_ids([m["id"] for m in todo])] if accounts.routed() else [(accounts.current(), todo)]
+    todo = []
+    for b, part in parts:
+        with accounts.using(b):
+            todo += mail.fill(part)
     got = {m["id"]: {"subject": m.get("subject", ""), "sender_name": m.get("sender_name", ""), "sender": m.get("sender", ""),
                      "time": m["time"], "attachments": list(m.get("attachments") or []), "text": _read_text(m)} for m in todo}
     with engine._lock:
@@ -65,12 +69,18 @@ def backfill(days=BACKFILL_DAYS):
     cfg = engine.load_config()
     n = 0
     with mail.low():
-        for batch in mail.iter_folder(mail.inbox_expr(cfg["account"]), days, with_body=False, batch=100):
-            n += capture(batch)
-    with engine._lock:
-        st = engine.load_state()
-        st["kb_backfill"] = engine.now().isoformat(timespec="seconds")
-        engine.save_state(st)
+        for one in accounts.loop(cfg, "补收会议纪要"):
+            with one as b:
+                k = "kb_backfill" + accounts.tag(b, cfg)
+                if engine.load_state().get(k):
+                    continue
+                accounts.skip_closed(b)
+                for batch in mail.iter_folder(mail.inbox_expr(b["account"]), days, with_body=False, batch=100):
+                    n += capture(batch)
+                with engine._lock:
+                    st = engine.load_state()
+                    st[k] = engine.now().isoformat(timespec="seconds")
+                    engine.save_state(st)
     engine.log(f"资料：补收会议纪要完成，共 {n} 封")
     return n
 

@@ -5,6 +5,7 @@ import json
 import os
 import re
 import threading
+import zlib
 
 from . import osutil
 from .outlook import SafetyViolation
@@ -13,9 +14,24 @@ _lock = threading.RLock()
 ME = "me@demo.test"
 
 
+def _me():
+    from . import accounts
+    c = accounts.conf()
+    return (c.get("account") if (c.get("mail") or {}).get("kind") == "demo" else ME).strip().lower()
+
+
+def base(acc):
+    """和真的邮箱一样，每个账号的编号错开。"""
+    return 1000 if acc.strip().lower() == ME else 10 ** 6 + zlib.crc32(acc.strip().lower().encode()) % 1000 * 10 ** 5
+
+
+def owns(acc, i):
+    return base(acc) <= i < (10 ** 6 if base(acc) == 1000 else base(acc) + 10 ** 5)
+
+
 def _path():
     from .engine import DATA
-    return os.path.join(DATA, "demo.json")
+    return os.path.join(DATA, "demo.json" if _me() == ME else f"demo-{base(_me())}.json")
 
 
 def _load():
@@ -23,7 +39,7 @@ def _load():
         with open(_path(), encoding="utf-8") as f:
             return json.load(f)
     except (OSError, ValueError):
-        return {"mails": {}, "drafts": {}, "sent": {}, "events": {}, "n": 1000}
+        return {"mails": {}, "drafts": {}, "sent": {}, "events": {}, "n": base(_me())}
 
 
 class _Box:
@@ -54,7 +70,7 @@ def fill(demo, now=None):
     who = {p["name"]: p for p in demo["people"]}
     day = lambda n: (lambda d: f"{d.month}月{d.day}日")(now + dt.timedelta(days=int(n)))
     with _Box() as d:
-        d.update(mails={}, drafts={}, sent={}, events={}, n=1000)
+        d.update(mails={}, drafts={}, sent={}, events={}, n=base(_me()))
         for m in demo["mails"]:
             t = now - dt.timedelta(days=m.get("day", 0))
             if m.get("at"):
@@ -64,7 +80,7 @@ def fill(demo, now=None):
             sub = lambda s: re.sub(r"\{\+(\d+)\}", lambda x: day(x[1]), s)
             subj = sub(m["subject"])
             d["mails"][i] = {"id": i, "time": t.isoformat(), "subject": subj, "sender": p["email"], "sender_name": p["name"],
-                             "conversation": re.sub(r"^(回复|转发)[:：]\s*", "", subj), "to": [ME] + m.get("to", []), "cc": [], "body": sub(m["body"]),
+                             "conversation": re.sub(r"^(回复|转发)[:：]\s*", "", subj), "to": [_me()] + m.get("to", []), "cc": [], "body": sub(m["body"]),
                              "attachments": [a["name"] for a in m.get("files", [])], "files": m.get("files", []), "replied": False, "forwarded": False,
                              "flag": "not flagged", "late": bool(m.get("late"))}
 
@@ -197,7 +213,7 @@ def create_draft(subject, html, to, cc=None, attachments=None, account=None, ref
     with _Box() as d:
         i = _new(d)
         d["drafts"][i] = {"id": i, "time": dt.datetime.now().isoformat(timespec="seconds"), "subject": subject, "html": html, "to": [x.lower() for x in to or []],
-                          "cc": [x.lower() for x in cc or []], "body": re.sub(r"<[^>]+>", "", re.sub(r"<br ?/?>|</(p|div|tr)>", "\n", html)), "sender": ME, "sender_name": "我",
+                          "cc": [x.lower() for x in cc or []], "body": re.sub(r"<[^>]+>", "", re.sub(r"<br ?/?>|</(p|div|tr)>", "\n", html)), "sender": _me(), "sender_name": "我",
                           "conversation": re.sub(r"^((回复|答复|转发|Re|Fw)[:：]\s*)+", "", subject, flags=re.I), "attachments": [os.path.basename(f) for f in attachments or []],
                           "ref": [str(ref[0]), ref[1]] if ref else None}
         return i
@@ -239,7 +255,7 @@ def send_confirmed_draft(draft_id):
 
 
 def send_to_self(account, subject, html_body):
-    return {"to": ME, "via": "演示（没有真的发出）"}
+    return {"to": _me(), "via": "演示（没有真的发出）"}
 
 
 # ---------------- 账号、日历 ----------------
@@ -248,7 +264,7 @@ def outlook_running():
 
 
 def list_accounts():
-    return [{"name": ME, "email": ME, "kind": "demo", "supported": True}]
+    return [{"name": _me(), "email": _me(), "kind": "demo", "supported": True}]
 
 
 def detect_ids(account):

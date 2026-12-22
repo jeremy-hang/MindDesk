@@ -13,7 +13,7 @@ import re
 import sqlite3
 import threading
 
-from . import engine
+from . import accounts, engine
 
 DB = os.path.join(engine.DATA, "library.db")
 BACKFILL_DAYS = 180          # 第一次补收往前多少天
@@ -117,7 +117,8 @@ def sent_card(msg, cfg, source="scan"):
     """你发出的一封邮件 -> 卡片。发给自己的（系统总结、测试）不收。"""
     from .analyzer import SELF_SYS, real_attachments
     me = (cfg.get("account") or "").lower()
-    to = [e for e in (msg.get("to") or []) + (msg.get("cc") or []) if e and e.lower() != me]
+    mine = accounts.mine(cfg)
+    to = [e for e in (msg.get("to") or []) + (msg.get("cc") or []) if e and e.lower() not in mine]
     if not to or SELF_SYS.match(msg.get("subject") or ""):
         return None
     body = _clean_body(msg.get("body"), "sent")
@@ -134,7 +135,14 @@ def capture_sent(days, source="scan", heads=()):
     """把已发送文件夹最近 days 天、资料库里还没有的邮件做成卡片（带正文读取，只读 Outlook）。
     heads：已经读到的邮件头，用来跳过收录过的，不再重复读正文。"""
     from . import mail
-    cfg = engine.load_config()
+    cfg = accounts.conf()
+    if accounts.current() is None and accounts.many(cfg):
+        n = 0
+        for one in accounts.loop(cfg, "资料库收录已发送邮件"):
+            with one as b:
+                accounts.skip_closed(b)
+                n += capture_sent(days, source, heads)
+        return n
     if not cfg.get("sent_folder_id"):
         return 0
     n = 0
@@ -319,11 +327,11 @@ def stats():
 
 
 # ---------------- 补收历史 + 后台整理 ----------------
-def backfill(days=BACKFILL_DAYS):
+def backfill(days=BACKFILL_DAYS, tag=""):
     """第一次：把 Outlook 收件箱过去半年的邮件做成卡片（先按规则分类，概要留给后台 AI 整理）。只读 Outlook。"""
     from . import mail
     from .analyzer import analyze_rules, is_self_mail
-    cfg = engine.load_config()
+    cfg = accounts.conf()                                      # 有几个邮箱时，由 _background 指明在补哪一个
     st = engine.load_state()
     n = 0
     STATUS.update(running=True, msg="正在从 Outlook 补收过去半年的邮件……")
@@ -346,7 +354,7 @@ def backfill(days=BACKFILL_DAYS):
         c = _conn()
         try:
             with c:
-                _meta(c, "backfill", engine.now().isoformat(timespec="seconds"))
+                _meta(c, "backfill" + tag, engine.now().isoformat(timespec="seconds"))
         finally:
             c.close()
         engine.log(f"资料库：补收历史邮件完成，共 {n} 封")
@@ -452,37 +460,41 @@ def background():
         _background()
 
 
+def _fill_box(tag):
+    from . import mail
+    c = _conn()
+    try:
+        done, sent_done = _meta(c, "backfill" + tag), _meta(c, "backfill_sent" + tag)
+    finally:
+        c.close()
+    if not done and mail.outlook_running():
+        backfill(tag=tag)
+    if not sent_done and mail.outlook_running():     # 你发出的邮件：同样补收半年
+        STATUS.update(running=True, msg="正在补收你发出的邮件……")
+        try:
+            n = capture_sent(BACKFILL_DAYS, "backfill")
+            c = _conn()
+            try:
+                with c:
+                    _meta(c, "backfill_sent" + tag, engine.now().isoformat(timespec="seconds"))
+            finally:
+                c.close()
+            engine.log(f"资料库：补收你发出的邮件完成，共 {n} 封")
+        finally:
+            STATUS.update(running=False, msg="")
+
+
 def _background():
     """看板后台调用：先补收历史（只做一次），再分批整理。Outlook 没开时不补收。"""
     from . import mail
     if not engine.load_config().get("setup_done") or not _job.acquire(blocking=False):
         return                                   # 已经有一个在跑
     try:
-        c = _conn()
-        try:
-            done = _meta(c, "backfill")
-        finally:
-            c.close()
-        if not done and mail.outlook_running():
-            backfill()
-        c = _conn()
-        try:
-            sent_done = _meta(c, "backfill_sent")
-        finally:
-            c.close()
-        if not sent_done and mail.outlook_running():     # 你发出的邮件：同样补收半年
-            STATUS.update(running=True, msg="正在补收你发出的邮件……")
-            try:
-                n = capture_sent(BACKFILL_DAYS, "backfill")
-                c = _conn()
-                try:
-                    with c:
-                        _meta(c, "backfill_sent", engine.now().isoformat(timespec="seconds"))
-                finally:
-                    c.close()
-                engine.log(f"资料库：补收你发出的邮件完成，共 {n} 封")
-            finally:
-                STATUS.update(running=False, msg="")
+        cfg = engine.load_config()
+        for one in accounts.loop(cfg, "资料库补收"):              # 每个邮箱各补一次，后来加的邮箱也会补
+            with one as b:
+                accounts.skip_closed(b)
+                _fill_box(accounts.tag(b, cfg))
         enrich()
     except Exception as e:
         STATUS.update(running=False, msg="")

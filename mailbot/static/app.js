@@ -218,7 +218,7 @@ async function openSetup(q){const keep=SU&&!SU.loading&&q!==undefined?SU:null;SU
 /* 邮箱连接方式：直接连邮箱（IMAP，Mac 和 Windows 都行），或者读本机 Outlook 里的账号（Mac 是旧版，Windows 是经典版） */
 const olName=p=>p+((SU||D||{}).win||(D||{}).win?(p?' ':'')+'Outlook 经典版':'旧版 Outlook');
 const SU_DOM={'qq.com':'qq','vip.qq.com':'qq','foxmail.com':'qq','163.com':'163','126.com':'126','gmail.com':'gmail','icloud.com':'icloud','me.com':'icloud'};
-function suKind(k){if(SU.kind===k)return;if(k==='outlook')return openSetup('?outlook=1');SU.kind=k;SU.error='';renderSetup()}
+function suKind(k){if(SU.kind===k)return;if(k==='outlook'){if(!SU.add)return openSetup('?outlook=1');const s=SU;SU={loading:true};renderSetup();getJ('/api/setup?outlook=1').then(r=>{if(!SU)return;SU={...s,kind:'outlook',accounts:(r&&r.accounts)||[],error:r?r.error:OFFLINE,used:(r&&r.used)||s.used};renderSetup()});return}SU.kind=k;SU.error='';renderSetup()}
 function suPreset(k){SU.mail.preset=k;SU.manual=true;renderSetup()}
 function suUser(v){SU.mail.user=v.trim();const p=SU_DOM[v.trim().toLowerCase().split('@')[1]||''];if(p&&p!==SU.mail.preset&&!SU.manual){SU.mail.preset=p;renderSetup();const i=$('#su_user');i.focus();i.setSelectionRange(v.length,v.length)}}
 function suMailHtml(){const m=SU.mail,p=(SU.presets||[]).find(x=>x.id===m.preset)||{},same=SU.has_password&&m.user===(D.my_email||'');
@@ -229,16 +229,16 @@ function suMailHtml(){const m=SU.mail,p=(SU.presets||[]).find(x=>x.id===m.preset
       <input aria-label="发信服务器" placeholder="发信服务器（SMTP），比如 smtp.example.com" value="${esc(m.smtp_host||'')}" oninput="SU.mail.smtp_host=this.value"><input aria-label="发信端口" type="number" placeholder="端口" value="${esc(m.smtp_port||465)}" oninput="SU.mail.smtp_port=this.value">
       <input aria-label="登录名" placeholder="登录名（和邮箱地址不同时才填）" value="${esc(m.login&&m.login!==m.user?m.login:'')}" oninput="SU.mail.login=this.value">`:''}</div>
     <div class="su-d" style="margin-top:6px">${esc(p.tip||'')}。授权码只保存在这台电脑上。微软邮箱（Outlook.com、Microsoft 365）请选「${olName('读取')}」。</div>`}
-function renderSetup(){const m=$('#suModal');
+function renderSetup(){const m=$('#suModal'),add=SU.add,used=add?SU.used||[]:[];
   if(SU.loading){m.innerHTML=`<div class="wbwait"><div class="spinner"></div>正在读取邮箱账号……</div>`;return}
   const accs=SU.accounts||[];
-  m.innerHTML=`<div class="mh"><div><h3>${SU.done?'更换邮箱':'欢迎使用 MindDesk'}</h3><div style="font-size:12px;color:var(--sub);margin-top:3px">${SU.done?'换一个邮箱，或者换一种连接方式。姓名、岗位、签名在「设置 → 基本」里改':'填好就能用；以后都可以在「设置」和「联系人」里修改。想在工作台看业务数据，可以之后到「设置 → 数据与应用」添加'}</div></div>${SU.done?'<button class="x" onclick="closeSetup()">×</button>':''}</div>
+  m.innerHTML=`<div class="mh"><div><h3>${add?(SU.edit?'更新授权码':'添加邮箱'):SU.done?'更换邮箱':'欢迎使用 MindDesk'}</h3><div style="font-size:12px;color:var(--sub);margin-top:3px">${add?'和现在的邮箱一起用，互不影响':SU.done?'换一个邮箱，或者换一种连接方式。姓名、岗位、签名在「设置 → 基本」里改':'填好就能用；以后都可以在「设置」和「联系人」里修改。想在工作台看业务数据，可以之后到「设置 → 数据与应用」添加'}</div></div>${SU.done?'<button class="x" onclick="closeSetup()">×</button>':''}</div>
    <div class="mmain" style="overflow:auto">
-    ${SU.error?`<div class="warn" style="margin:0 0 14px">${esc(SU.error)} <a class="lnk" onclick="openSetup(SU.kind==='outlook'?'?outlook=1':'')">重新读取</a></div>`:''}
-    <div class="su-step">${SU.done?'':'<b>1</b>'}<div style="flex:1"><div class="su-t">${SU.done?'用哪个邮箱':'连接你的邮箱'}</div>
-      <div class="su-d">只读取这个账号的收件箱、已发送和草稿箱；邮件存在这台电脑上，打开 AI 模式后相关内容才会发给你选的大模型。${SU.done?'换成别的账号时，现在这个账号的待办和记录会单独保存，换回来还在。':''}</div>
-      ${SU.can_outlook?`<div style="display:flex;gap:6px;margin-top:10px">${[['imap','直接连邮箱'],['outlook',olName('读取')]].map(([k,l])=>`<button type="button" class="btn sm ${SU.kind===k?'pri':''}" aria-pressed="${SU.kind===k}" onclick="suKind('${k}')">${l}</button>`).join('')}</div>`:''}
-      ${SU.kind==='imap'?suMailHtml():`<div style="display:flex;flex-direction:column;gap:6px;margin-top:8px">${accs.map(a=>`<label class="file" style="${a.supported?'':'opacity:.55'}"><input type="radio" name="su_acc" value="${esc(a.name)}" ${SU.acc===a.name?'checked':''} ${a.supported?'':'disabled'} onchange="SU.acc=this.value">${ic('mail')}<span>${esc(a.email||a.name)}</span><span class="how">${a.supported?(a.kind==='exchange'?'Exchange 账号':'可以使用'):'暂不支持 '+esc(a.kind.toUpperCase())+' 账号'}</span></label>`).join('')||'<div class="su-d">没有读到账号</div>'}</div>`}</div></div>
+    ${SU.error?`<div class="warn" style="margin:0 0 14px">${esc(SU.error)} <a class="lnk" onclick="${add?"SU.kind='';suKind('outlook')":"openSetup(SU.kind==='outlook'?'?outlook=1':'')"}">重新读取</a></div>`:''}
+    <div class="su-step">${SU.done?'':'<b>1</b>'}<div style="flex:1"><div class="su-t">${add?(SU.edit?'重新填授权码':'添加哪个邮箱'):SU.done?'用哪个邮箱':'连接你的邮箱'}</div>
+      <div class="su-d">只读取这个账号的收件箱、已发送和草稿箱；邮件存在这台电脑上，打开 AI 模式后相关内容才会发给你选的大模型。${SU.done&&!add?'换成别的账号时，现在这个账号的待办和记录会单独保存，换回来还在。':''}</div>
+      ${SU.can_outlook&&!SU.edit?`<div style="display:flex;gap:6px;margin-top:10px">${[['imap','直接连邮箱'],['outlook',olName('读取')]].map(([k,l])=>`<button type="button" class="btn sm ${SU.kind===k?'pri':''}" aria-pressed="${SU.kind===k}" onclick="suKind('${k}')">${l}</button>`).join('')}</div>`:''}
+      ${SU.kind==='imap'?suMailHtml():`<div style="display:flex;flex-direction:column;gap:6px;margin-top:8px">${accs.map(a=>[a,used.includes(a.name.toLowerCase())]).map(([a,has])=>`<label class="file" style="${a.supported&&!has?'':'opacity:.55'}"><input type="radio" name="su_acc" value="${esc(a.name)}" ${SU.acc===a.name?'checked':''} ${a.supported&&!has?'':'disabled'} onchange="SU.acc=this.value">${ic('mail')}<span>${esc(a.email||a.name)}</span><span class="how">${has?'已经在用':a.supported?(a.kind==='exchange'?'Exchange 账号':'可以使用'):'暂不支持 '+esc(a.kind.toUpperCase())+' 账号'}</span></label>`).join('')||'<div class="su-d">没有读到账号</div>'}</div>`}</div></div>
     ${SU.done?'':`<div class="su-step"><b>2</b><div style="flex:1"><div class="su-t">你是谁</div>
       <div class="su-d">AI 写回复、做总结时会用到，让它知道站在谁的角度说话。</div>
       <div style="display:flex;gap:10px;margin-top:8px;flex-wrap:wrap"><input id="su_name" placeholder="姓名（必填）" value="${esc(SU.name)}" oninput="SU.name=this.value" style="width:180px">
@@ -248,7 +248,7 @@ function renderSetup(){const m=$('#suModal');
       <input id="su_custom" placeholder="比如：财务部、项目一组、大客户（用顿号或逗号分开）" value="${esc(SU.custom)}" oninput="SU.custom=this.value" style="width:100%;margin-top:8px"></div></div>`}
    </div>
    <div class="mf">${ic('shield')}<span style="font-size:12px;color:var(--sub)">默认只写草稿；发给别人必须你本人确认，AI 不会自动发送</span><span class="sp"></span>
-     ${SU.done?'<button class="btn" onclick="closeSetup()">取消</button>':''}<button class="btn pri" id="su_go" onclick="finishSetup()">${ic('check')}${SU.done?'保存':'完成设置'}</button></div>`}
+     ${SU.done?'<button class="btn" onclick="closeSetup()">取消</button>':''}<button class="btn pri" id="su_go" onclick="${add?'finishAdd()':'finishSetup()'}">${ic('check')}${add&&!SU.edit?'添加':SU.done?'保存':'完成设置'}</button></div>`}
 /* 邮件签名：用 Outlook 里现成的，或者自己写；加在 MindDesk 写的每封草稿末尾 */
 function sigHtml(v,text,list,id,set){if(v.startsWith('o:')&&!list.some(x=>'o:'+x.name===v))list=[...list,{name:v.slice(2),text:''}];const cur=list.find(x=>'o:'+x.name===v);
   return `<select class="sel" id="${id}" aria-label="邮件签名" style="width:100%" onchange="${set}('sig',this.value)"><option value="">不加签名</option>${list.map(x=>`<option value="${esc('o:'+x.name)}" ${'o:'+x.name===v?'selected':''}>Outlook 里的签名：${esc(x.name)}</option>`).join('')}<option value="text" ${v==='text'?'selected':''}>自己写</option></select>
@@ -260,7 +260,38 @@ function suSigSet(k,v){if(k==='text')SU.sigText=v;else{SU.sig=v;renderSetup()}}
 /* 设置页「基本」里的签名。Outlook 里有哪些签名要现读，读过一次就记住 */
 let SIGN={sig:'',text:'',list:null};
 const sgImap=()=>(CFG.mail||{}).kind==='imap';
-function sgInit(){const c=CFG,old=sgImap()?(c.mail||{}).signature||'':'';SIGN.text=c.signature_text||old;SIGN.sig=SIGN.text?'text':c.signature_name&&!sgImap()?'o:'+c.signature_name:'';sgDraw();
+/* 设置页「我的邮箱」：几个邮箱一起收，从哪收就从哪回 */
+const bxKind=k=>k==='imap'?'直接连邮箱（IMAP）':k==='demo'?'演示用的虚构邮箱':olName('读取本机');
+const bxAll=()=>(CFG.boxes||[]).length?CFG.boxes:[{account:CFG.account,name:'',kind:(CFG.mail||{}).kind||'outlook',main:true,on:true}];
+function bxDraw(){const el=$('#bxList');if(!el)return;const l=bxAll(),many=l.length>1;
+  el.innerHTML=l.map((b,n)=>`<div class="bxl"><span class="bxl-i">${ic('mail')}</span><div class="bxl-b"><div><b data-raw>${esc(b.account)}</b>${many&&b.main?'<span class="tg b">默认</span>':''}${b.on?'':'<span class="tg">已停用</span>'}</div>
+      <div class="tipline">${many?`<span>标记显示为</span> <span data-raw>${esc(b.name)}</span> · `:''}${bxKind(b.kind)}</div>${b.error?`<div class="tipline" style="color:var(--redInk)">上次没收到：${esc(b.error)}</div>`:''}</div>
+      ${many?`<button type="button" class="btn sm" aria-haspopup="menu" onclick="bxMenu(this,${n})">管理 ▾</button>`:`<button type="button" class="btn sm" onclick="openSetup()">更换邮箱或连接方式</button>`}</div>`).join('')
+    +`<div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:8px"><button type="button" class="btn sm" onclick="openAddBox()">${ic('plus')}添加邮箱</button><span class="tipline">${many?'邮件和待办放在一起看；回信从收到它的邮箱发出。写新邮件、日历和每日总结用默认邮箱':'可以同时收几个邮箱，邮件和待办放在一起看，回信从收到它的邮箱发出'}</span></div>`}
+function bxMenu(btn,n){const b=bxAll()[n],p=popNew('pop gmenu2'),o=(l,f)=>`<div class="o" onclick="closePop();${f}">${l}</div>`;
+  p.innerHTML=(b.main?'':o('设为默认邮箱',`bxMain(${n})`))+o('改标记名字…',`bxName(${n})`)+(b.main?'':o('这个邮箱的签名…',`bxSign(${n})`))+(b.kind==='imap'&&!b.main?o('更新授权码…',`openAddBox(${n})`):'')
+    +(b.main&&b.kind==='imap'?o('更新授权码…','openSetup()'):'')+(b.main?'':`<div class="sepl"></div>`+o(b.on?'停用':'启用',`bxDo({op:'set',key:bxAll()[${n}].key,on:${!b.on}},'${b.on?'已停用，不再读取它的新邮件':'已启用，下次同步开始读取'}')`)+o('移除…',`bxDel(${n})`));
+  popShow(p,btn)}
+async function bxDo(body,ok){const r=await post('/api/boxes',body);if(!r.ok){toast(r.error||OFFLINE,7000);return false}CFG=await getJ('/api/config')||CFG;SIGN.list=null;BOX={};settingsView();sgInit();load();if(ok)toast(ok,4000);return true}
+async function bxMain(n){const b=bxAll()[n];if(await uiConfirm(`把 ${b.account} 设为默认邮箱？\n以后写新邮件、写日历、发每日总结都用它。已有的待办和邮件不变，签名跟着各自的邮箱走。`,{ok:'设为默认'}))bxDo({op:'main',key:b.key},'已换成默认邮箱')}
+async function bxName(n){const b=bxAll()[n],v=await uiDialog({title:'标记名字',msg:'邮件和待办上用它标明来自哪个邮箱，比如「工作」「个人」。留空就用邮箱的域名。',input:true,def:b.named,ph:b.name});if(v!=null)bxDo({op:'set',key:b.key,name:v},'已改好')}
+function bxSign(n){const b=bxAll()[n],m=document.createElement('div');m.className='mask on uidlg';m.style.zIndex='var(--z-dialog)';
+  m.innerHTML=`<div class="modal" style="width:min(460px,100%)"><div class="dlg-b"><h3>${esc(b.account)} 的签名</h3><div class="dlg-m">加在从这个邮箱写的草稿末尾。留空就不加，不会用到别的邮箱的签名。</div><textarea aria-label="签名内容" style="width:100%;min-height:96px;margin-top:10px">${esc(b.signature||'')}</textarea></div>
+    <div class="dlg-f"><span class="sp"></span><button class="btn">取消</button><button class="btn pri">保存</button></div></div>`;
+  const [no,yes]=m.querySelectorAll('.dlg-f .btn'),t=m.querySelector('textarea');no.onclick=()=>m.remove();yes.onclick=async()=>{yes.disabled=true;if(await bxDo({op:'set',key:b.key,signature:t.value},'签名已保存'))m.remove();else yes.disabled=false};
+  m.addEventListener('keydown',e=>{if(e.key==='Escape'){e.stopPropagation();m.remove()}});document.body.appendChild(m);t.focus()}
+async function bxDel(n){const b=bxAll()[n];if(await uiConfirm(`移除 ${b.account}？\nMindDesk 不再读取它，保存在这台电脑上的授权码一起删掉。邮箱里的邮件不受影响；已经生成的待办和资料会留着，但不能再从这里回复它收到的邮件。`,{ok:'移除',danger:true}))bxDo({op:'remove',key:b.key},'已移除')}
+/* 添加邮箱：和首次设置用同一套填写界面 */
+async function openAddBox(n){const old=n==null?null:bxAll()[n];SU={loading:true};$('#suMask').classList.add('on');renderSetup();
+  const r=await getJ('/api/setup');if(!r){SU={error:OFFLINE,accounts:[],done:true};return renderSetup()}
+  SU={...r,add:true,edit:!!old,acc:'',kind:r.kind==='outlook'&&!old&&r.accounts.some(a=>a.supported&&!r.used.includes(a.name.toLowerCase()))?'outlook':'imap',error:'',name:'',role:'',custom:'',sig:'',sigText:'',has_password:false};
+  SU.mail=old?{...old.mail,password:''}:{preset:'qq',user:'',password:''};renderSetup()}
+async function finishAdd(){const b=$('#su_go');if(SU.kind==='outlook'&&!SU.acc)return toast('请选择要添加的账号');
+  b.disabled=true;b.textContent=SU.kind==='imap'?'正在登录邮箱……':'正在检测邮箱文件夹……';
+  const r=await post('/api/boxes',{op:'add',kind:SU.kind,mail:SU.mail,account:SU.acc});
+  if(!SU)return;if(!r.ok){b.disabled=false;b.innerHTML=ic('check')+(SU.edit?'保存':'添加');return toast(r.error,9000)}
+  const e=SU.edit;closeSetup();toast(e?'已更新，正在重新读取……':'已添加，开始读取它最近的邮件……',6000);BOX={};MAILS=null;CFG=await getJ('/api/config')||CFG;await load();if(view==='settings')settingsView()}
+function sgInit(){bxDraw();const c=CFG,old=sgImap()?(c.mail||{}).signature||'':'';SIGN.text=c.signature_text||old;SIGN.sig=SIGN.text?'text':c.signature_name&&!sgImap()?'o:'+c.signature_name:'';sgDraw();
   if(!sgImap()&&!SIGN.list)getJ('/api/signatures').then(r=>{if(r&&r.ok){SIGN.list=r.result;sgDraw()}})}
 function sgDraw(){const el=$('#sigBox');if(!el||document.activeElement===$('#s_sigt'))return;el.innerHTML=sigHtml(SIGN.sig,SIGN.text,sgImap()?[]:SIGN.list||[],'s_sig','sgSet')}
 function sgSet(k,v){if(k==='text')SIGN.text=v;else{SIGN.sig=v;sgDraw()}}
@@ -379,13 +410,20 @@ const soonLabel=()=>`${warnDays()} 天内到期`;
 const warnDays=()=>(D&&D.warn_days)||7;
 let NAV=[];
 function goBack(){const v=NAV.pop();if(v){go(v,true)}}
-window.addEventListener('popstate',e=>{const v=(e.state||{}).v;if(v&&v!==view){if(view==='work'){wbSave();WB.mid=null;CP=null;FP=null}NAV.pop();go(v,true,true)}});
+window.addEventListener('popstate',e=>{const h=location.hash.slice(1),v=(e.state||{}).v||(TOPV.includes(h)||isBoard(h)?h:'');if(v&&v!==view){if(view==='work'){wbSave();WB.mid=null;CP=null;FP=null}NAV.pop();go(v,true,true)}});
 const OLD_VIEW={alerts:'alert',forwards:'forward',mine:'todo',approves:'approve',suspected:'suspected',done:'done',waits:'waits'};
 function go(v,isBack,fromPop){if(OLD_VIEW[v]){TF=OLD_VIEW[v];v='todos'}if(!isBack&&v!==view&&view!=='work'&&v!=='work'){NAV.push(view);if(NAV.length>20)NAV.shift();try{history.pushState({v},'',vurl(v))}catch(e){}}
   else if(!isBack&&view==='work'&&v!=='work'){try{history.pushState({v},'',vurl(v))}catch(e){}}
   if(isBack&&!fromPop){try{history.back()}catch(e){}}
   if(fromPop){try{history.replaceState({v},'',vurl(v))}catch(e){}}   // 侧栏切页 / 浏览器前进后退：当前这条历史记录就是这一页
   if(view==='work'&&v!=='work'&&WB.mid){wbSave();WB.mid=null;CP=null;FP=null}if(SEL.on){SEL.on=false;SEL.ids.clear();renderSelBar()}if(v==='assistant'){openAssistant();return}if(v==='contacts'){const vc=$('#v-contacts');if(vc)vc.dataset.loaded=''}if(v==='summary'){SUMDATE='';const vs=$('#v-summary');if(vs)vs.dataset.loaded=''}if(v==='kb')KB.items=null;view=v;try{if(v!=='work')localStorage.setItem('view',v)}catch(e){}render();if(v==='settings')SETV=settingsView();toTop()}
+/* ---------- 几个邮箱一起用：标记和筛选（只有一个邮箱时都不出现） ---------- */
+let BXF=(()=>{try{return localStorage.getItem('boxFilter')||''}catch(e){return ''}})();
+const boxes=()=>(D&&D.boxes)||[],boxBy=k=>boxes().find(b=>b.key===k),boxOn=()=>boxBy(BXF)?BXF:'';
+const boxOk=x=>!boxOn()||x.box===BXF;
+const boxTag=k=>{const b=!boxOn()&&boxBy(k);return b?`<span class="tg bxt" title="${esc(b.account)}" data-raw>${esc(b.name)}</span>`:''};
+function boxSel(){return boxes().length?`<select class="sel bxsel" aria-label="看哪个邮箱" title="只看某一个邮箱" onchange="boxPick(this.value)"><option value="">全部邮箱</option>${boxes().map(b=>`<option value="${b.key}" data-raw ${b.key===BXF?'selected':''}>${esc(b.name)}</option>`).join('')}</select>`:''}
+function boxPick(k){BXF=k;try{localStorage.setItem('boxFilter',k)}catch(e){}if(view==='todos'){TD.sel=null;return render()}if(MBOX!=='inbox'){BOXSEL=null;renderWorkList();boxRead();return boxActRender()}mlRefresh()}
 function match(t){if(!q)return true;const s=(t.title+t.sender+(t.subject||'')+(t.snippet||'')+(t.tags||[]).join(' ')+(t.people||[]).join(' ')+(t.note||'')).toLowerCase();return s.includes(q.toLowerCase())}
 
 /* 邮件正文 + 可展开的历史邮件 */
@@ -661,7 +699,7 @@ async function settingsView(){
    <div class="row"><label for="s_name">姓名</label><input type="text" id="s_name" maxlength="30" autocomplete="off" value="${esc(c.my_name||'')}"></div>
    <div class="row"><label for="s_role">岗位</label><input type="text" id="s_role" maxlength="60" autocomplete="off" value="${esc(c.my_role||'')}" placeholder="比如：项目经理、班主任、HRBP" title="AI 写回复、做总结、给建议时，会按你的身份来写、判断轻重"></div>
    <div class="row"><label for="s_lang">语言</label><div><select class="sel" id="s_lang" data-raw onchange="event.stopPropagation();setLang(this.value)">${Object.entries(LANGS).map(([k,v])=>`<option value="${k}" ${k===curLang()?'selected':''}>${v}</option>`).join('')}</select></div></div>
-   <div class="row"><label>邮箱账号</label><div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap"><b>${esc(c.account)}</b><span style="color:var(--sub);font-size:12px">${(c.mail||{}).kind==='imap'?'直接连邮箱（IMAP）':(c.mail||{}).kind==='demo'?'演示用的虚构邮箱':olName('读取本机')}</span><button type="button" class="btn sm" onclick="openSetup()">更换邮箱或连接方式</button></div></div>
+   <div class="row wide" style="align-items:start"><label style="padding-top:9px">我的邮箱</label><div id="bxList" style="min-width:0"></div></div>
    <div class="row wide" style="align-items:start"><label style="padding-top:9px">邮件签名</label><div id="sigBox" style="min-width:0"></div></div>
   </div></div>
   <div class="panel form"><div class="ph"><h2>收信与提醒</h2></div><div class="pb">
@@ -674,7 +712,7 @@ async function settingsView(){
    <div class="row wide"><label>会议通知自动写入日历</label><div>${sw('s_mcal',c.meeting_sync)} <span class="tipline">邮件正文里写明时间的会议、培训。Outlook 里的会议邀请不受影响</span></div></div>
    <div class="row"><label>日历提前几分钟提醒</label><input type="number" id="s_rem" min="0" value="${c.reminder_minutes}"></div>
    <div class="row wide"><label>紧急事项弹系统通知</label><div>${sw('s_ntf',c.notify!==false)} <span class="tipline">今天到期、已逾期或高优先级的新事项</span></div></div></div>
-   <div style="${(c.mail||{}).kind==='imap'?'display:none':''}">
+   <div style="${D.has_outlook||(c.mail||{}).kind==='demo'?'':'display:none'}">
    <div class="sc-h sec-h"><b>Outlook 分类标签</b><span class="tipline">Outlook 邮件列表里的彩色小方块</span></div>
    <div class="row"><label>给邮件打分类标签</label><div>${sw('s_cat',c.outlook_categories)} <span class="tipline">在 Outlook 里标上「${esc(c.category_todo)}」「${esc(c.category_forward)}」，完成后自动去掉。默认关闭</span></div></div>
    <div class="row" id="catOff" ${c.outlook_categories?'hidden':''}><label>以前打上的标签</label><div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap"><button type="button" class="btn sm" onclick="labClear(this)">全部清掉</button><span class="tipline" id="labTip">只去掉 MindDesk 打的这两种，你自己的其他标签不动</span></div></div></div>
@@ -1058,7 +1096,7 @@ function fwdSnapshot(){const items={};FP.items.forEach(x=>items[x.group]={on:x.o
 function applyFwdEdit(d,time){if(!d)return;FP.mode=d.mode||FP.mode;
   FP.items.forEach(x=>{const o=(d.items||{})[x.group];if(!o)return;Object.assign(x,{on:o.on&&!x.skip,to:o.to,cc:o.cc,subject:o.subject,body:o.body,edited:!!o.edited});
     x.files.forEach(f=>{if(o.fileOn&&f.name in o.fileOn)x.fileOn[f.name]=o.fileOn[f.name]})});
-  if(d.whole){const W=FP.whole,o=d.whole;Object.assign(W,{provs:o.provs||W.provs,to:o.to||W.to,cc:o.cc||W.cc,subject:o.subject||W.subject,body:o.body||W.body,quote:o.quote!==false,toEdited:!!o.toEdited});
+  if(d.whole){const W=FP.whole,o=d.whole;Object.assign(W,{provs:o.provs||W.provs,to:o.to||W.to,cc:o.cc||W.cc,subject:o.subject||W.subject,body:o.body||W.body,quote:!!o.quote,toEdited:!!o.toEdited});
     W.files.forEach(f=>{if(o.fileOn&&f.name in o.fileOn)W.fileOn[f.name]=o.fileOn[f.name]})}
   if(typeof d.fi==='number'&&FP.items[d.fi])FI=d.fi;FP.chat=histFix(d.chat);if(typeof d.leaderOn==='boolean')FP.leaderOn=d.leaderOn;FP.restored=time}
 let fwdSaveH=null;
@@ -1077,7 +1115,7 @@ function syncForm(){if(!FP||FP_BG)return;
 function leaksIn(it){const others=[];FP.items.forEach(o=>{if(o.group!==it.group&&(it.body+it.subject).includes(o.group))others.push(o.group)});return others}
 /* 刚拿到拆分结果：默认勾哪些份、带哪些附件 */
 function fpInit(){FP.items.forEach(it=>{it.on=!it.skip&&it.selected;it.fileOn={};it.files.forEach(f=>it.fileOn[f.name]=!f.warn)});
-  const W=FP.whole;W.provs={};FP.items.forEach(it=>W.provs[it.group]=it.selected);W.fileOn={};W.files.forEach(f=>W.fileOn[f.name]=true);W.quote=true;W.toEdited=false;wholeRecalc()}
+  const W=FP.whole;W.provs={};FP.items.forEach(it=>W.provs[it.group]=it.selected);W.fileOn={};W.files.forEach(f=>W.fileOn[f.name]=true);W.quote=false;W.toEdited=false;wholeRecalc()}
 function renderForward(){if(WB.tab==='split')renderWork()}   // 正在写回复时，不去动它
 function fwdTargetsHtml(){
   return `<div class="tgts">${FP.items.map((x,i)=>{const rows=x.files.reduce((n,f)=>n+(f.rows||0),0);
@@ -1169,7 +1207,7 @@ async function sendOne(id){const fp=FP;await loadDir();if(await sendDrafts([id])
 async function sendAllDone(){const fp=FP;await loadDir();const ids=fp.done.filter(x=>!x.sent).map(x=>x.id);const ok=await sendDrafts(ids);if(ok){(ok.sentIds||[]).forEach(i=>{const x=fp.done.find(d=>d.id===i);if(x)x.sent=true});if(FP===fp)renderForwardDone()}}
 
 /* ---------- 发送草稿（统一入口：先确认开关，再列出收件人确认） ---------- */
-const myDom=()=>((D.my_email||'').split('@')[1]||'').toLowerCase(),isExt=e=>!!myDom()&&!String(e).toLowerCase().endsWith('@'+myDom());
+const myDom=from=>((from||D.my_email||'').split('@')[1]||'').toLowerCase(),isExt=(e,from)=>!!myDom(from)&&!String(e).toLowerCase().endsWith('@'+myDom(from));
 async function _sendDrafts(ids){
   if(!D.allow_send){   // 发送开关只在「设置」里开，不在发送流程里顺手打开
     if(await uiConfirm('这封邮件已经在草稿箱里，可以到邮箱里检查后发送。\n想在这里直接发送，先到「设置 → 安全」打开「允许发送邮件」。',{ok:'去设置',title:'现在只存草稿'}))goSet('安全');
@@ -1177,10 +1215,10 @@ async function _sendDrafts(ids){
   const p=await post('/api/send/prepare_batch',{draft_ids:ids});
   if(!p.ok){toast(p.error,6000);return false}
   // 防误发：不是自己公司域名的收件人标出「外部」
-  const dom=myDom();
-  const lab=l=>l.map(e=>(nameOf(e)?nameOf(e)+' ':'')+e+(isExt(e)?'【外部】':'')).join('、')||'无';
-  const nExt=new Set(p.result.flatMap(x=>[...x.to,...x.cc]).filter(isExt)).size;
-  const text=p.result.map((x,i)=>`${i+1}. ${x.subject}\n   收件人：${lab(x.to)}\n   抄送：${lab(x.cc)}`).join('\n\n');
+  const dom=[...new Set(p.result.map(x=>myDom(x.from)))].join('、@');
+  const lab=(l,from)=>l.map(e=>(nameOf(e)?nameOf(e)+' ':'')+e+(isExt(e,from)?'【外部】':'')).join('、')||'无';
+  const nExt=new Set(p.result.flatMap(x=>[...x.to,...x.cc].filter(e=>isExt(e,x.from)))).size;
+  const text=p.result.map((x,i)=>`${i+1}. ${x.subject}${x.from?`\n   发件邮箱：${x.from}`:''}\n   收件人：${lab(x.to,x.from)}\n   抄送：${lab(x.cc,x.from)}`).join('\n\n');
   if(!await uiConfirm(`${nExt?`⚠ 其中有 ${nExt} 个外部地址（不是 @${dom}），请再核对一遍。`:''}\n\n${text}`,{title:`确认发送 ${p.result.length} 封邮件？发出后无法撤回`,danger:true,ok:'确认发送'})){toast('已取消，草稿仍在 Outlook 草稿箱');return false}
   const r=await post('/api/send/confirm_batch',{items:p.result.map(x=>({draft_id:x.draft_id,token:x.token}))});
   if(!r.ok){toast('发送失败：'+r.error,6000);return false}
@@ -1302,8 +1340,8 @@ async function loadDir(){if(!DIR){const r=await getJ('/api/directory');if(r)DIR=
 function nameOf(e){const x=(DIR||[]).find(c=>c.email===e)||(CP&&CP.info.participants.find(p=>p.email===e));return x&&x.name?x.name:''}
 async function openReply(id,body='',opts=null){return openWork(id,(opts&&opts.action)||'',{body,opts})}
 function applyForwardPreset(opts){const d=CP.draft,i=CP.info;CP.pristine=true;CP.notice=opts.notice||'';d.action=opts.action||'forward';d.to=opts.to||[];d.cc=opts.cc||[];
-  d.subject='转发：'+(i.subject||'').replace(/^((回复|答复|转发|RE|FW|Fwd)\s*[:：]\s*)+/i,'');d.attach_original=i.attachments.length>0;
-  const names=d.to.map(e=>(personOf(e)||{}).name).filter(Boolean);d.body=(names.length?names.join('、')+'，你好：':'各位好：')+'\n转发'+shortName(i.sender)+'的邮件《'+d.subject.replace(/^转发：/,'')+'》，请查收。\n谢谢！';CP.saved=null}
+  d.subject='转发：'+(i.subject||'').replace(/^((回复|答复|转发|RE|FW|Fwd)\s*[:：]\s*)+/i,'');d.attach_original=i.attachments.length>0;d.quote=false;
+  const names=d.to.map(e=>(personOf(e)||{}).name).filter(Boolean);d.body=(names.length?names.join('、')+'，你好：':'各位好：')+'\n转发'+shortName(i.sender)+'的邮件《'+d.subject.replace(/^转发：/,'')+'》，请查收。\n{原文}\n谢谢！';CP.saved=null}
 const CPS=new Map();   // AI 正在写、或写好你还没打开的回复：直接接着用，不重新读
 /* 恢复的旧草稿，主题和这封邮件完全对不上：只用来判断没记归属的旧草稿（以前切换太快时可能存错过） */
 function cpStray(cp){const n=s=>String(s||'').replace(/^((回复|答复|转发|RE|FW|Fwd)\s*[:：]\s*)+/i,'').replace(/[\s\W_]+/gu,m=>/[\p{L}\p{N}]/u.test(m)?m.replace(/[^\p{L}\p{N}]/gu,''):'').toLowerCase();
@@ -1338,8 +1376,17 @@ function cpSaveNow(){if(CP&&CP.info){syncCompose();clearTimeout(cpSaveH);cpPut()
 function syncCompose(){if(!CP||($('#cp_body')||{dataset:{}}).dataset.mid!==String(CP.id))return;   // 输入框还是上一封的，不能当成这一封的
   const d=CP.draft;
   CP.badNames=[];d.subject=$('#cp_subj').value;d.body=$('#cp_body').value;
-  const a=$('#cp_att');if(a)d.attach_original=a.checked;const q=$('#cp_quote');if(q)d.quote=q.checked;}
-function setAction(a){syncCompose();CP.notice='';const d=CP.draft,i=CP.info;d.action=a;
+  const a=$('#cp_att');if(a)d.attach_original=a.checked;const q=$('#cp_quote');if(q)d.quote=q.checked;const t=$('#cp_tabs');if(t)d.tables=t.checked}
+/* 转发分两种：不带原邮件（默认）和带原邮件。{原文} 发出时换成原邮件写的内容，格式不变 */
+const FW_BODY='各位好：\n下面这件事请查看：\n{原文}';
+function cpKind(q){syncCompose();CP.draft.quote=q;CP.pristine=false;CP.saved=null;renderCompose()}
+function cpSlot(){syncCompose();const d=CP.draft;d.body=(d.body.trimEnd()+'\n{原文}').trimStart();CP.pristine=false;CP.saved=null;renderCompose()}
+const tabFrame=h=>`<iframe class="fwtab" sandbox="" title="原文里的表格" srcdoc="${esc('<body style="margin:8px;font:14px sans-serif;background:#fff">'+h+'</body>')}"></iframe>`;
+function cpKindHtml(){const i=CP.info,d=CP.draft,n=(i.tables||[]).length,has=d.body.includes('{原文}');
+  return `<div class="f fwk"><label>转发方式</label><div class="seg" role="group" aria-label="转发方式"><button type="button" class="${d.quote?'':'on'}" aria-pressed="${!d.quote}" onclick="cpKind(false)">不带原邮件</button><button type="button" class="${d.quote?'on':''}" aria-pressed="${!!d.quote}" onclick="cpKind(true)">带原邮件</button></div>
+    <div class="tipline">${d.quote?'你写的话下面，附上完整的原邮件，包括发件人、收件人和以前的往来':has?'对方看不到原邮件是谁发的、发给了谁。正文里的 {原文} 发出时换成原邮件写的内容，格式不变':`对方只看到你写的话${n&&d.tables!==false?'和下面的表格':''}。<a class="lnk" onclick="cpSlot()">把原文放进来</a>`}</div>
+    ${!d.quote&&!has&&n?`<label class="ck"><input type="checkbox" id="cp_tabs" ${d.tables!==false?'checked':''} onchange="syncCompose();CP.saved=null;CP.pristine=false;renderCompose()">带上原文里的 ${n} 张表格，样式不变</label>${d.tables!==false?`<details class="fwtabs"><summary>看看表格的样子</summary>${i.tables.map(tabFrame).join('')}</details>`:''}`:''}</div>`}
+function setAction(a){syncCompose();CP.notice='';const d=CP.draft,i=CP.info,f=a==='forward';if(f!==(d.action==='forward')){d.quote=!f;if(f&&!d.body.trim())d.body=FW_BODY;else if(!f&&d.body===FW_BODY)d.body=''}d.action=a;
   const base=(i.subject||'').replace(/^((回复|答复|转发|RE|FW|Fwd)\s*[:：]\s*)+/i,'');
   d.subject=(a==='forward'?'转发：':'回复：')+base;
   if(a==='reply')d.to=i.sender_email?[i.sender_email]:[];
@@ -1359,15 +1406,16 @@ function cpFormHtml(){const i=CP.info,d=CP.draft;
     !(d.action==='forward'&&i.restrict)&&(CP.warn||[]).includes('SPLIT_HINT')?`<div class="warn" style="color:var(--orangeInk);background:var(--orangeSoft)">收件人是分组对接人，原附件里可能有其他人的数据。建议改用 <a class="lnk" onclick="wbTab('split')">拆分分发</a>（每人只收到自己那部分）。</div>`:'',
     (CP.badNames||[]).length?`<div class="warn">这些名字在联系人里找不到或有重名：${CP.badNames.map(esc).join('、')}。请写邮箱，或先加到联系人</div>`:'',
     (CP.unres||[]).length?`<div class="note">没找到：${CP.unres.map(esc).join('、')}。${CP.cand.length?'可能是：':''}${CP.cand.map((c,k)=>`<button class="btn sm" style="margin:4px 4px 0 0" onclick="useCand(${k})">${c.as==='cc'?'抄送':'收件'}：${esc(c.name)} &lt;${esc(c.email)}&gt;（往来 ${c.count} 封）</button>`).join('')}${CP.unres.filter(u=>!CP.cand.some(c=>c.for===u)).map(u=>`<div class="unr"><input type="email" aria-label="${esc(u)} 的邮箱" placeholder="以前的邮件里也没有，填上 ${esc(u)} 的邮箱，下次自动认识" onkeydown="if(event.key==='Enter'){event.preventDefault();addUnres(${jsArg(u)},this)}"><button class="btn sm" onclick="addUnres(${jsArg(u)},this.previousElementSibling)">填入并记住</button></div>`).join('')}</div>`:''].join('');
-  return `
+  return `${i.from_box?(i.from_box.cannot?`<div class="warn">${esc(i.from_box.cannot)}</div>`:`<div class="bxfrom">从 <b data-raw>${esc(i.from_box.account)}</b> 发出，这封邮件就是它收到的</div>`):''}
      <div class="f"><label>收件人</label>${rcpHtml('cp_to')}</div>
      <div class="f"><label>抄送</label>${rcpHtml('cp_cc')}<span id="cp_ldr">${leaderBtnHtml(leadersFor(d.to,[...d.to,...d.cc]),'cpAddLeaders()')}</span></div>
      <div class="f"><label>主题</label><input id="cp_subj" value="${esc(d.subject)}"></div>
      <div class="f"><label style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">正文<span class="sp"></span>
        ${tplPick('useTpl')}</label><textarea id="cp_body" data-mid="${esc(String(CP.id))}" style="min-height:220px">${esc(d.body)}</textarea></div>
+     ${d.action==='forward'?cpKindHtml():''}
      <div class="f" style="display:flex;gap:18px;flex-wrap:wrap">
        ${d.action==='forward'&&i.attachments.length?`<label style="display:flex;gap:6px;align-items:center;color:var(--ink2);margin:0"><input type="checkbox" id="cp_att" ${d.attach_original?'checked':''} onchange="CP.draft.attach_original=this.checked;renderCompose()">带上原附件</label>`:''}
-       <label style="display:flex;gap:6px;align-items:center;color:var(--ink2);margin:0"><input type="checkbox" id="cp_quote" ${d.quote!==false?'checked':''}>正文下方附上原邮件</label>${i.signature?`<span style="color:var(--sub)" title="在 设置 → 基本 → 邮件签名 里修改">末尾自动加签名：${esc(i.signature)}</span>`:''}
+       ${d.action==='forward'?'':`<label style="display:flex;gap:6px;align-items:center;color:var(--ink2);margin:0"><input type="checkbox" id="cp_quote" ${d.quote!==false?'checked':''}>正文下方附上原邮件</label>`}${i.signature?`<span style="color:var(--sub)" title="在 设置 → 基本 → 邮件签名 里修改">末尾自动加签名：${esc(i.signature)}</span>`:''}
        <label style="display:flex;gap:6px;align-items:center;color:var(--ink2);margin:0" title="对方回信后自动打勾；可以在「跟进」里一键催办"><input type="checkbox" id="cp_track" ${(d.track??autoTrack(d.body))?'checked':''} onchange="CP.draft.track=this.checked">追踪对方回复${d.track===undefined&&autoTrack(d.body)?'<span style="color:var(--sub);font-size:12px">（正文要求对方回复，已自动勾上）</span>':''}</label></div>
      ${CP.prev&&!CP.busy?`<div style="margin:-6px 0 10px;font-size:12px;color:var(--sub)">AI 刚改写了草稿 · <a class="lnk" onclick="cpUndo()">撤销 AI 修改</a></div>`:''}
      ${warnHtml}
@@ -1458,7 +1506,7 @@ function wbSave(){cpSaveNow();fwdSaveNow()}
 function wbClose(){wbSave();const b=WB.back&&WB.back!=='work'?WB.back:'home';WB.mid=null;CP=null;FP=null;go(b)}
 /* ---------- 邮件页：列表 | 阅读 | 回复 三栏合一 ---------- */
 let LAST_MAIL='';
-function mailBase(){const now=new Date();return (MAILS||[]).filter(m=>(now-new Date(m.time))<=mailDays*86400000)}
+function mailBase(){const now=new Date();return (MAILS||[]).filter(m=>boxOk(m)&&(now-new Date(m.time))<=mailDays*86400000)}
 const mIsH=m=>(m.handled||[]).length>0,mNeed=m=>(m.category==='todo'||m.category==='forward')&&!mIsH(m);
 function mailGroups(){const qq=(WB.q||q||'').toLowerCase();
   const base=mailBase().filter(m=>!qq||(m.subject+m.sender+(m.summary||'')).toLowerCase().includes(qq));
@@ -1480,13 +1528,13 @@ function mailListHtml(){if(MBOX!=='inbox')return boxListHtml();const {base,st,gs
   return `${boxTabs()}<div class="mlh"><div class="seg">${[['unhandled','待处理'],['all','全部'],['handled','已处理']].map(([k,n])=>`<span class="${mailStat===k?'on':''}" onclick="mailStat='${k}';mlRefresh()">${n}<em>${sc[k]}</em></span>`).join('')}</div>
     <select class="sel" onchange="mailDays=+this.value;try{localStorage.setItem('mailDays',mailDays)}catch(e){};loadMails().then(()=>{mlRefresh();renderNav()})">${[[1,'今天'],[3,'3 天'],[7,'7 天'],[30,'30 天'],[90,'90 天']].map(([v,n])=>`<option value="${v}" ${mailDays==v?'selected':''}>${n}</option>`).join('')}</select></div>
     <div class="mlc">${cats.map(([k,n])=>`<span class="fchip ${mailFilter===k?'on':''} ${k!=='all'&&!cc[k]?'zero':''}" onclick="mailFilter=${jsArg(k)};mlRefresh()">${n}${k==='all'?'':` ${cc[k]||0}`}</span>`).join('')}</div>
-    <div class="mls">${searchBox('wb_q',WB.q,'搜索邮件','WB.q=this.value;renderWorkList();keepFocus(\'wb_q\')')}
+    <div class="mls">${searchBox('wb_q',WB.q,'搜索邮件','WB.q=this.value;renderWorkList();keepFocus(\'wb_q\')')}${boxSel()}
       <label class="mmg" title="同一主题的往来邮件合成一行"><input type="checkbox" ${mailMerge?'checked':''} onchange="mailMerge=this.checked;try{localStorage.setItem('mailMerge',mailMerge?'1':'0')}catch(e){};renderWorkList()">同主题合并</label></div>
     <div class="wbl-c">${gs.length?gs.map(a=>{const m=a[0];const isF=m.category==='forward';const names=[...new Set(a.map(x=>shortName(x.sender)))];const hd=a.filter(mIsH).length;
       return `<div class="wbi mi ${String(m.id)===WB.mid?'on':''} ${mIsH(m)&&a.length===1?'done':''}" onclick="LAST_MAIL=${jsArg(String(m.id))};openWork(${jsArg(String(m.id))},'${isF?'split':'reply'}')">${av(m.sender)}<div class="wbi-b">
         <div class="mi1"><b>${esc(names.slice(0,2).join('、'))}${names.length>2?'等':''}</b>${a.length>1?`<span class="cnt">${a.length}</span>`:''}${(m.attachments||[]).length?ic('clip','i ac'):''}<span class="sp"></span><span class="tm">${fmtTime(m.time)}</span></div>
         <div class="wbi-t">${esc(m.subject)}</div>${m.summary?`<div class="wbi-m">${esc(m.summary)}</div>`:''}
-        <div class="wbi-g">${aiTag(aiMailSt(String(m.id)))}<span class="chip c-${m.category}">${esc(m.cat_label)}</span>${m.unreadable?`<span class="chip c-noread" title="${esc(m.unreadable)}">读不到正文</span>`:''}${m.tag?`<span class="tg b">${esc(m.tag)}</span>`:''}${m.todo_id&&!mIsH(m)?'<span class="tg a">已变成待办</span>':''}${a.length>1&&hd?`<span class="tg g">${hd} 封已处理</span>`:hsBadges(m.handled,true)}</div></div></div>`}).join('')
+        <div class="wbi-g">${boxTag(m.box)}${aiTag(aiMailSt(String(m.id)))}<span class="chip c-${m.category}">${esc(m.cat_label)}</span>${m.unreadable?`<span class="chip c-noread" title="${esc(m.unreadable)}">读不到正文</span>`:''}${m.tag?`<span class="tg b">${esc(m.tag)}</span>`:''}${m.todo_id&&!mIsH(m)?'<span class="tg a">已变成待办</span>':''}${a.length>1&&hd?`<span class="tg g">${hd} 封已处理</span>`:hsBadges(m.handled,true)}</div></div></div>`}).join('')
       :`<div class="empty" style="padding:30px 10px">${mailStat==='unhandled'?'没有待处理的邮件':'没有邮件'}</div>`}</div>
     ${mailStat==='unhandled'&&pend.length?`<div class="mlf"><button class="btn sm ghost" onclick="markAllHandled(${jsArg(pend.map(m=>m.id).join(','))})">${ic('check')}全部标为不需要回复（${pend.length} 封）…</button></div>`:''}`}
 function mlRefresh(){const l=mailItems();if(!l.some(x=>x.mid===WB.mid)&&l[0]){LAST_MAIL=l[0].mid;openWork(l[0].mid,l[0].kind==='forward'?'split':'reply')}else if(!l.length&&view==='work'){view='mail';_render()}else renderWorkList()}
@@ -1499,7 +1547,7 @@ async function mbox(k,force){if(k==='inbox'){MBOX='inbox';BOXSEL=null;view='mail
   if(MBOX!==k&&!(k==='drafts'&&BXD[BOXSEL]))BOXSEL=null;MBOX=k;showBox();
   if(!BOX[k]||force||BOX[k].error){BOX[k]=null;renderWorkList();
     const r=await getJ(`/api/box?box=${k}&days=${Math.max(mailDays,7)}&force=1`);
-    BOX[k]=r&&r.ok?r.result:{error:(r&&r.error)||OFFLINE};if(MBOX!==k)return;renderWorkList()}
+    BOX[k+'!']=r&&r.warn||'';BOX[k]=r&&r.ok?r.result:{error:(r&&r.error)||OFFLINE};if(MBOX!==k)return;renderWorkList()}
   const l=BOX[k];if(Array.isArray(l)&&l.length&&!BOXSEL)boxOpen(l[0].id)}
 function showBox(){view='work';WB.list='mail';document.body.classList.add('work');document.body.classList.add('nofab');applySide();renderNav();header();renderScan();
   document.querySelectorAll('.view').forEach(v=>v.classList.remove('on'));const w=$('#v-work');w.classList.add('on');
@@ -1507,15 +1555,16 @@ function showBox(){view='work';WB.list='mail';document.body.classList.add('work'
   renderWorkList();if(BOXSEL)boxRead();boxActRender()}
 const boxTo=m=>[...m.to,...m.cc].map(e=>shortName(nameOf(e)||e.split('@')[0]));
 function boxListHtml(){const l=BOX[MBOX],qq=(WB.q||'').toLowerCase();
-  const arr=Array.isArray(l)?l.filter(m=>!qq||(m.subject+' '+boxTo(m).join(' ')+' '+m.to.join(' ')).toLowerCase().includes(qq)):[];
+  const arr=Array.isArray(l)?l.filter(m=>boxOk(m)&&(!qq||(m.subject+' '+boxTo(m).join(' ')+' '+m.to.join(' ')).toLowerCase().includes(qq))):[];
   const nm=MBOX==='sent'?'已发送':'草稿箱';
   return `${boxTabs()}<div class="mlh"><span class="bxh">${MBOX==='sent'?`近 ${Math.max(mailDays,7)} 天`:'Outlook 草稿箱'}${Array.isArray(l)?` · ${l.length} 封`:''}</span><span class="sp"></span><a class="lnk" onclick="mbox('${MBOX}',true)" title="重新从 Outlook 读取">刷新</a></div>
-    <div class="mls">${searchBox('wb_q',WB.q,'搜索主题或收件人','WB.q=this.value;renderWorkList();keepFocus(\'wb_q\')')}</div>
+    <div class="mls">${searchBox('wb_q',WB.q,'搜索主题或收件人','WB.q=this.value;renderWorkList();keepFocus(\'wb_q\')')}${boxSel()}</div>
+    ${BOX[MBOX+'!']?`<div class="warn" style="margin:0 12px 8px">${esc(BOX[MBOX+'!'])}。下面是其他邮箱的</div>`:''}
     <div class="wbl-c">${!l?`<div class="wbwait"><div class="spinner"></div>正在从 Outlook 读取${nm}……</div>`
       :l.error?`<div class="empty" style="padding:30px 10px;color:var(--redInk)">${esc(l.error)}</div>`
       :arr.length?arr.map(m=>{const ns=boxTo(m);return `<div class="wbi mi ${m.id===BOXSEL?'on':''}" onclick="boxOpen(${jsArg(m.id)})">${av(ns[0]||'?')}<div class="wbi-b">
         <div class="mi1"><b>${ns.length?'发给 '+esc(ns.slice(0,2).join('、'))+(ns.length>2?` 等 ${ns.length} 人`:''):'<span style="color:var(--sub)">还没填收件人</span>'}</b>${m.attachments.length?ic('clip','i ac'):''}<span class="sp"></span><span class="tm">${fmtTime(m.time)}</span></div>
-        <div class="wbi-t">${esc(m.subject||'（无主题）')}</div>${m.by_app||(m.wait&&m.wait.status==='open')?`<div class="wbi-g">${m.by_app?'<span class="tg a">MindDesk 生成</span>':''}${m.wait&&m.wait.status==='open'?`<span class="tg ${m.wait.replied>=m.wait.total?'g':'a'}">${m.wait.replied>=m.wait.total?'都回复了':`追踪中 · 已回复 ${m.wait.replied}/${m.wait.total}`}</span>`:''}</div>`:''}</div></div>`}).join('')
+        <div class="wbi-t">${esc(m.subject||'（无主题）')}</div>${m.by_app||boxTag(m.box)||(m.wait&&m.wait.status==='open')?`<div class="wbi-g">${boxTag(m.box)}${m.by_app?'<span class="tg a">MindDesk 生成</span>':''}${m.wait&&m.wait.status==='open'?`<span class="tg ${m.wait.replied>=m.wait.total?'g':'a'}">${m.wait.replied>=m.wait.total?'都回复了':`追踪中 · 已回复 ${m.wait.replied}/${m.wait.total}`}</span>`:''}</div>`:''}</div></div>`}).join('')
       :`<div class="empty" style="padding:30px 10px">${qq?'没有匹配的邮件':MBOX==='sent'?'这段时间没有发出的邮件':'草稿箱是空的'}</div>`}</div>`}
 let BOXH={};
 function boxOpen(id){BOXSEL=id;aiSeen('bx:'+id);renderWorkList();boxRead();boxActRender()}
@@ -1542,7 +1591,7 @@ function boxActRender(){const el=$('#boxAct');if(!el)return;const m=boxCur();
   const a=el.querySelector('.bxa');if(a)a.scrollTop=st;const c=$('#bx_chat');if(c)c.scrollTop=c.scrollHeight}
 /* 草稿箱：和 AI 对话改草稿，改好写回 Outlook 里的同一封 */
 function bxD(m){let d=BXD[m.id];if(!d){d=BXD[m.id]={subject:m.subject,body:null,osubj:m.subject,obody:null,hist:[],busy:false};
-    post('/api/box/draft_text',{id:m.id}).then(r=>{d.body=d.obody=r.ok?r.result.body:'';d.ctx=r.ok?r.result.context:'';if(!r.ok)d.err=r.error;if(BOXSEL===m.id)boxActRender()})}return d}
+    post('/api/box/draft_text',{id:m.id}).then(r=>{d.body=d.obody=r.ok?r.result.body:'';d.ctx=r.ok?r.result.context:'';d.keep=r.ok?r.result.keep:0;if(!r.ok)d.err=r.error;if(BOXSEL===m.id)boxActRender()})}return d}
 function bxDraftHtml(m){const d=bxD(m);
   const chat=d.hist.map(h=>`<div class="bub ${h.role==='user'?'me':'ai'}">${esc(h.content)}</div>`).join('')+(d.busy?'<div class="bub ai typing"><i></i><i></i><i></i></div>':'');
   const quick=d.body===''&&d.ctx?['根据历史邮件起草一封回复','简短回复：收到，按时反馈']:['语气更正式一点','精简一些，突出重点','检查错别字和不通顺的地方','补上明确的截止时间','语气更客气一点'];
@@ -1556,7 +1605,7 @@ function bxDraftHtml(m){const d=bxD(m);
      ${d.body==null?'<div class="wbwait"><div class="spinner"></div>正在读取草稿正文……</div>':`
      <div class="f"><label>主题</label><input id="bx_subj" value="${esc(d.subject)}" oninput="bxEdit()"></div>
      <div class="f"><label>正文<span style="color:var(--sub);font-weight:400">（下面引用的历史邮件会保留）</span></label><textarea id="bx_body" style="min-height:260px" oninput="bxEdit()">${esc(d.body)}</textarea></div>
-     <div class="bxnote">收件人、抄送、附件请在 Outlook 里改；这里只改主题和正文，不会发送。</div>
+     ${d.keep?`<div class="tipline">正文里的 {保留内容1} 是带的原文或表格，格式不变，更新时原样放回去；删掉这几个字就不带了</div>`:''}<div class="bxnote">收件人、抄送、附件请在 Outlook 里改；这里只改主题和正文，不会发送。</div>
      <div class="wf"><a class="lnk" style="${dirty?'':'visibility:hidden'}" onclick="bxUndo()">还原</a><span class="sp"></span>
        <button class="btn" onclick="boxOutlook(${jsArg(m.id)})">${ic('mail')}在 Outlook 里打开</button>
        <button class="btn pri" id="bx_upd" onclick="bxUpdate()" ${dirty?'':'disabled'}>${ic('check')}更新到草稿箱</button></div>`}
@@ -1757,7 +1806,7 @@ const nowIso=()=>{const n=new Date();return `${n.getFullYear()}-${pad(n.getMonth
 const isSnz=t=>t.snooze_until&&t.snooze_until>nowIso();
 const md=d=>`${d.getMonth()+1}/${d.getDate()} 周${WD[d.getDay()]}`;
 function tdPools(){const all=todosAll();const seen=new Set(all.map(t=>t.id));(D.snoozed||[]).forEach(t=>{if(!seen.has(t.id))all.push(t)});
-  return {open:all.filter(t=>!isSnz(t)),snoozed:all.filter(isSnz),done:DONE||[]}}
+  return {open:all.filter(t=>!isSnz(t)&&boxOk(t)),snoozed:all.filter(t=>isSnz(t)&&boxOk(t)),done:DONE||[]}}
 function tdDayDiff(iso){const d=new Date(iso),n=new Date();return Math.round((new Date(d.toDateString())-new Date(n.toDateString()))/86400000)}
 function tdDueBucket(t){if(!t.deadline)return 'none';if(t.deadline<nowIso())return 'over';const k=tdDayDiff(t.deadline);return k<=0?'today':k===1?'tomorrow':k<=warnDays()?'week':'later'}
 /* 卡片上的到期文案：逾期直接说逾期，其它是「明天 到期」「周三 12/10 到期」（和待办页同一套说法） */
@@ -1791,9 +1840,9 @@ function todosView(){tdSync();const P=tdPools();
   if(!TD.sel&&arr.length&&TD.status!=='done'&&!FU)TD.sel=(tdGroups(arr)[0]||{items:[arr[0]]}).items[0].id;
   const gname=(TD_GROUPS.find(g=>g[0]===TD.group)||TD_GROUPS[0])[1];
   const sus=D.suspected.filter(match);
-  const banner=sus.length&&(TD.status==='open'||FU)?`<div class="abar"><span class="ic" style="background:var(--greenSoft);color:var(--greenInk)">${ic('check')}</span><div class="t">AI 看了邮件，觉得这 ${sus.length} 件你可能已经办完了<br><small>${sus.map(t=>esc(t.title)).join(' · ')}</small></div>
+  const banner=sus.length&&(TD.status==='open'||FU)?`<div class="abar"><span class="ic" style="background:var(--greenSoft);color:var(--greenInk)">${ic('check')}</span><div class="t">这 ${sus.length} 件你可能已经办完了<br><small>${sus.slice(0,3).map(t=>esc(t.title)).join(' · ')}${sus.length>3?' …':''}</small></div>
     <button class="btn sm" onclick="TD.susp=!TD.susp;render()">${TD.susp?'收起':'逐个看'}</button><button class="btn sm pri" onclick="confirmAll()">都标为完成</button></div>
-    ${TD.susp?`<div class="panel" style="margin-bottom:10px">${sus.map(t=>`<div class="tr"><div class="bd"><div class="l1"><span class="tt">${esc(t.title)}</span></div><div class="l2">${esc(t.suspect_reason||'')}</div></div><div class="ra" style="opacity:1"><button class="btn sm pri" onclick="setS(this,${jsArg(t.id)},'done')">确认完成</button><button class="btn sm" onclick="setS(this,${jsArg(t.id)},'open')">还没完成</button></div></div>`).join('')}</div>`:''}`:'';
+    ${TD.susp?`<div class="panel" style="margin-bottom:10px">${sus.slice(0,50).map(t=>`<div class="tr"><div class="bd"><div class="l1"><span class="tt">${esc(t.title)}</span></div><div class="l2">${esc(t.suspect_reason||'')}</div></div><div class="ra" style="opacity:1"><button class="btn sm pri" onclick="setS(this,${jsArg(t.id)},'done')">确认完成</button><button class="btn sm" onclick="setS(this,${jsArg(t.id)},'open')">还没完成</button></div></div>`).join('')}${sus.length>50?`<div class="l2" style="padding:10px 14px">先显示 50 件，确认后会接着显示后面的</div>`:''}</div>`:''}`:'';
   let tip=true;try{tip=!localStorage.getItem('tdBulkTip')}catch(e){}
   const many=tip&&TD.status==='open'&&!SEL.on&&P.open.length>=20?`<div class="abar"><span class="ic amber">${ic('list')}</span><div class="t">有 ${P.open.length} 件待办，以前的可能早就办完了<br><small>可以一次标为完成，邮件不会删除，也能撤销</small></div>
     <button class="btn sm pri" onclick="tdBulkMenu(this)">批量完成 ▾</button><button class="btn sm ghost" onclick="try{localStorage.setItem('tdBulkTip','1')}catch(e){};render()">不用了</button></div>`:'';
@@ -1805,7 +1854,7 @@ function todosView(){tdSync();const P=tdPools();
   else if(!arr.length)body=emptyBox(q?'没有匹配的结果':TD.status==='snoozed'?'没有推迟中的待办':'这一类没有待办');
   else body=tdGroups(arr).map(g=>`${g.label?`<div class="g2 ${g.red?'r':''}">${esc(g.label)}<em>${g.sub?esc(g.sub)+' · ':''}${g.items.length}</em>${g.k==='none'&&D.ai_enabled&&TD.group==='due'?'':''}</div>`:''}${g.items.map(tdRow).join('')}`).join('');
   return `<div class="tdbox ${TD.status==='done'||FU?'nodtl':''}"><div style="min-width:0">${TD.status==='open'?qaddBar():''}${many}${banner}
-    <div class="panel tdl"><div class="ttool"><div class="seg">${seg}</div><span class="sp"></span>
+    <div class="panel tdl"><div class="ttool"><div class="seg">${seg}</div><span class="sp"></span>${TD.status==='done'||FU?'':boxSel()}
       ${TD.status==='open'?rvBtn():''}${TD.status==='done'||FU?'':`<button class="btn sm ghost" onclick="tdGroupMenu(this)">${esc(gname)} ▾</button>`}
       ${arr.length&&TD.status!=='done'?`${SEL.on?`<button class="btn sm pri" onclick="selMode(false)">${ic('list')}退出多选</button>`:`<button class="btn sm ghost" onclick="tdBulkMenu(this)">${ic('check')}批量完成 ▾</button>`}`:''}</div>
       ${TD.status==='done'||FU?'':`<div class="ttool" style="padding:0 16px 10px;gap:18px">${types}</div>`}
@@ -1846,7 +1895,7 @@ function tdRow(t){const done=t.status==='done';const due=tdDueText(t);const b=td
   const dueChip=due?`<span class="due ${b==='over'||b==='today'?'r':b==='tomorrow'?'':'g'}">${due}</span>`:'';
   return `<div class="tr ${TD.sel===t.id?'on':''} ${done?'dn':''}" data-id="${esc(t.id)}" onclick="tdPick(this.dataset.id)">${check}<div class="bd">
     <div class="l1">${tdKindTag(t)}${(t.msgs||[]).length?`<span class="tt lk" title="打开这封邮件" onclick="tdOpenMail(event,this)">${esc(t.title)}</span>`:`<span class="tt">${esc(t.title)}</span>`}${dp?'<span class="tg a">可能重复</span>':''}${isSnz(t)?`<span class="tg">${ic('alarm')}推迟到 ${fmtTime(t.snooze_until)}</span>`:''}${done&&due?dueChip:''}</div>
-    <div class="l2">${tdSrc(t)}${tdTeams(t)}</div>
+    <div class="l2">${tdSrc(t)}${boxTag(t.box)}${tdTeams(t)}</div>
     ${hint&&!done?`<div class="ai">${ic('spark')}<span>${hint}</span></div>`:''}
   </div>${done?'':`<div class="ra">${starBtn(t)}<span class="rd">${dueChip}</span></div><div class="rh"><span class="rb">${pri}</span><span class="rs">${t.status==='open'?`<button class="btn sm ghost" title="推迟" onclick="event.stopPropagation();snoozeMenu(this,${jsArg(t.id)})">${ic('alarm')}</button>`:''}</span></div>`}</div>`}
 /* 点标题直接去邮件页处理这一封（要转发的打开拆分分发）；点这一行的其它地方是在右边看详情。多选时不跳 */
@@ -2014,6 +2063,7 @@ function drawNewMail(){const box=$('#v-compose');const each=NM.mode==='each';
    <div class="wbcol nm-ed"><div class="wtabs"><span class="wtab ${!each?'on':''}" onclick="nmMode('one')" title="一封邮件发给所有收件人">群发</span><span class="wtab ${each?'on':''}" onclick="nmMode('each')" title="每个对象单独一封，表格按对象拆开，只带自己那份">${ic('send','i" style="width:14px;height:14px')}拆分分发</span><span class="sp"></span>
        ${NM.restored?`<span class="wrs">已恢复 ${fmtTime(NM.restored)} 的草稿 · </span>`:''}<a class="lnk wrs" onclick="nmReset()">清空重写</a></div>
      <div class="wbody">
+      ${boxes().length?`<div class="f"><label for="nm_box">发件邮箱</label><select class="sel" id="nm_box" onchange="NM.box=this.value;NM.saved=null;nmSaveSoon()">${boxes().filter(b=>b.on).map(b=>`<option value="${b.key}" data-raw ${b.key===NM.box||!boxBy(NM.box)&&b.main?'selected':''}>${esc(b.account)}</option>`).join('')}</select></div>`:''}
       ${each?nmEachHtml():`<div class="f"><label>收件人</label>${rcpHtml('nm_to')}
           ${groups.length?`<div class="tchs" style="margin-top:6px"><span class="tch-h">按分组添加</span>${groups.map(t=>`<span class="tch" onclick="nmAddGroup(${jsArg(t.name)})" title="${esc((t.names||[]).join('、'))}">+ ${esc(t.name)}</span>`).join('')}</div>`:''}</div>
         <div class="f"><label>抄送</label>${rcpHtml('nm_cc')}<span id="nm_ldr">${leaderBtnHtml(leadersFor(NM.to,[...NM.to,...NM.cc]),'nmAddLeadersOne()')}</span></div>`}
@@ -2195,7 +2245,7 @@ async function _nmSave(){nmSync();if(NM.aiBusy||NM.busy){toast('AI 还在写，�
     const g=nmGeneric();if(g.length){if(await uiDialog({title:`有 ${g.length} 份还没按自己的数据写`,msg:`${g.map(p=>p.name).join('、')} 的正文还是通用底稿，先不生成草稿。\n如果就是想每封都写一样的，点正文旁边的「套用到全部」。`,ok:'让 AI 现在写好',cancel:'取消'}))await nmAIBodies('',g);return false}
     const nb=on.filter(p=>!nmPB(p).trim());if(nb.length)return toast(`这些份的正文是空的：${nb.map(p=>p.name).join('、')}`,5000)}
   if((NM.mode==='each'?NM.pieces.filter(p=>p.on!==false).map(nmPB):[NM.body]).some(b=>/【[^】]*】/.test(b))&&!await uiConfirm('正文里还有【】需要补充的地方，确定继续？'))return false;
-  const {hist,busy,saved,restored,split,remind_of,...draft}=NM;draft.track=nmTrack();
+  const {hist,busy,saved,restored,split,remind_of,...draft}=NM;draft.track=nmTrack();draft.box=(boxBy(NM.box)||{}).on?NM.box:'';
   if(NM.mode==='each'){draft.pieces=NM.pieces.map(p=>({name:p.name,values:p.values,to:p.to,cc:p.cc||[],names:p.names,body:nmPB(p),subject:p.subject!=null?p.subject:NM.subject,on:p.on!==false}));
     draft.split=NM.split?{sheet:NM.split.sheet,col:NM.split.col}:null}
   const nm=NM,r=await post('/api/newmail/save',{draft});if(!r.ok){toast('失败：'+r.error,6000);return false}
@@ -2349,7 +2399,7 @@ function renderContacts(){if(CT.team)return renderTeam();const box=$('#v-contact
         <td class="ct-op">${!inG(c)?`<button class="btn sm pri" onclick="joinGroup(${i})">${ic('plus')}加入分组</button> `:''}<button class="btn sm ghost" onclick="delContact(${i})">删除</button></td></tr>`).join('')}
     </table></div>`:`<div class="ct-empty">${emptyBox(q?'联系人里没有匹配的联系人，可以在下面「从邮件里发现的常联系人」里找，或点「新增联系人」':CT.gf?'这个分组还没有人：在右上角搜索框里输入姓名，就能把联系人里的人加进来':'联系人还是空的：点「新增联系人」，或从下面的常联系人里加入')}</div>`}</div>
     <div class="panel"><div class="ph ct-sg">${ic('inbox')}<h2>从邮件里发现的常联系人</h2><span class="n">${CT.sugg.length} 人，还不在联系人里</span><span class="sp"></span>
-      <button class="btn sm" style="${D.mail_kind==='imap'?'display:none':''}" onclick="importOutlook(this)">${ic('book')}从 Outlook 联系人导入</button>
+      <button class="btn sm" style="${D.has_outlook||D.mail_kind==='demo'?'':'display:none'}" onclick="importOutlook(this)">${ic('book')}从 Outlook 联系人导入</button>
       ${CT.sugg.some(x=>x.count>=3)?`<button class="btn sm" onclick="addSuggAll(3)">全部加入（往来 3 封以上，${CT.sugg.filter(x=>x.count>=3).length} 人）</button>`:''}
       ${searchBox('sg_q',CT.sq,'搜索所有往来过的人',"CT.sq=this.value;renderContacts();keepFocus('sg_q');sgSearch()")}</div><div class="pb">
       ${sugg.length?sugg.map(({x,k})=>`<div class="mini" style="cursor:default;align-items:center">${av(x.name)}<div style="flex:1;min-width:0"><div class="s">${esc(x.name)} <span style="color:var(--sub);font-weight:400">&lt;${esc(x.email)}&gt;</span></div><div class="m">往来 ${x.count} 封 · 最近 ${fmtTime(x.last)}${x.groups.length?' · 可能负责 '+x.groups.join('、'):''}</div></div>
@@ -3725,7 +3775,7 @@ function ruFlow(x,h,pend){const p=h.plan||{groups:[]},nm=a=>a.length?esc(a.join(
     table=p.groups.length?`<div class="augt"><div class="augh"><span>拆给</span><span>收件人</span><span>抄送</span><span>附件</span><span></span></div>${p.groups.map(row).join('')}</div>
       <div class="tipline">拆法按上一封「${esc(p.from.subject.trim().slice(0,30))}」。收件人和抄送默认用<a class="lnk" onclick="go('contacts')">联系人</a>里的分组；点「改」只改这条自动化</div>`
       :'<div class="tipline">这一类还没拆过。下一封到了，会按<a class="lnk" onclick="go(\'contacts\')">联系人</a>里的分组拆好，拆完这里能看到每份发给了谁</div>'}
-  else if(x.action==='forward_to'){const g=p.groups[0]||{to:[],cc:[]};steps.push(step(2,'整封转发','带上原邮件的附件'));
+  else if(x.action==='forward_to'){const g=p.groups[0]||{to:[],cc:[]};steps.push(step(2,x.quote?'带原邮件转发':'不带原邮件转发',x.quote?'附上完整原邮件和附件':'只发正文和附件'));
     table=`<div class="augt"><div class="augh"><span>转发</span><span>收件人</span><span>抄送</span><span></span><span></span></div>${RU.rt===0?ruRouteForm(x,{name:'整封',to:x.to||[],cc:x.cc||[]},0,true):`<div class="augr"><b>整封</b><span>${g.to.length?nm(g.to):'<em class="bad">还没设</em>'}</span><span>${nm(g.cc)}</span><span></span>${x.sg?'<span></span>':`<a class="lnk" onclick="ruRoute(0)">改</a>`}</div>`}</div>`}
   else steps.push(step(2,esc(x.label)));
   if(x.send)steps.push(step(3,'直接发出',x.action==='split'?'拆得有疑问的留在草稿箱':'发完在「消息」里告诉你','hot'));
@@ -3733,8 +3783,25 @@ function ruFlow(x,h,pend){const p=h.plan||{groups:[]},nm=a=>a.length?esc(a.join(
     steps.push(step(4,'你确认后发送',pend.length?`${pend.length} 封等你发送`:'不会自动发出去',pend.length?'hot':''))}
   if(draftAct&&!x.sg){const why=!x.sender?'要指定发件人才能用':!ruTo(x).length?'先拆过一次、有了收件人才能用':'';
     table+=`<label class="ausend ${x.send?'on':''}"><span class="sw"><input type="checkbox" ${x.send?'checked':''} ${why&&!x.send?'disabled':''} aria-label="自动发送" onchange="ruSendOn(this)"><i></i></span><span><b>自动发送</b><small>${x.send?'已打开，不用你确认，直接发出':why||'现在先存草稿，等你确认。打开后直接发出'}</small></span></label>`}
+  if(draftAct&&!x.sg)table+=ruMail(x);
   const tail=draftAct&&!pend.length&&!D.allow_send?`<div class="tipline">草稿也可以在邮箱的草稿箱里发。想在这里一键发送，先<a class="lnk" onclick="goSet('安全')">开启发送</a></div>`:'';
   return `<div class="auflow"><div class="aupipe">${steps.join('<span class="aua">›</span>')}</div>${table}${tail}</div>`}
+/* 这条自动化写的邮件：带不带原邮件、用什么模板 */
+const ruSlots=act=>Object.entries((RU.slots||{})).filter(([k])=>act==='split'?!['原文','表格'].includes(k):k!=='分组');
+const ruTplForm=(id,act,tpl)=>`<div class="rutpl"><div class="rutplh">${ruSlots(act).map(([k,t])=>`<button type="button" class="btn sm ghost" title="${esc(t)}" onclick="ruSlot('${id}',${jsArg(k)})">{${esc(k)}}</button>`).join('')}<span class="sp"></span>
+    ${(D.templates||[]).length?`<select class="sel" aria-label="用现有的草稿模板" onchange="if(this.value!==''){const t=$('#${id}');t.value=D.templates[+this.value].text;t.dispatchEvent(new Event('input'));this.value=''}"><option value="">用现有的草稿模板…</option>${D.templates.map((t,i)=>`<option value="${i}">${esc(t.name)}</option>`).join('')}</select>`:''}</div>
+    <textarea id="${id}" rows="6" maxlength="3000" placeholder="${act==='split'?'不填就由 MindDesk 按每一份的内容写':'不填就用默认写法'}" oninput="const b=$('#${id}_b');if(b)b.disabled=false">${esc(tpl||'')}</textarea></div>`;
+function ruSlot(id,k){const t=$('#'+id),s=t.selectionStart,v='{'+k+'}';t.value=t.value.slice(0,s)+v+t.value.slice(t.selectionEnd);t.focus();t.selectionStart=t.selectionEnd=s+v.length;t.dispatchEvent(new Event('input'))}
+const ruKindHtml=(q,fn)=>`<div class="seg" role="group" aria-label="转发方式"><button type="button" class="${q?'':'on'}" aria-pressed="${!q}" onclick="${fn}(false)">不带原邮件</button><button type="button" class="${q?'on':''}" aria-pressed="${!!q}" onclick="${fn}(true)">带原邮件</button></div>`;
+function ruMail(x){const fw=x.action==='forward_to';
+  return `<div class="rumail">${fw?`<div class="rumr"><b>原邮件</b>${ruKindHtml(x.quote,'ruQuote')}<small>${x.quote?'对方能看到原邮件是谁发的、发给了谁，和以前的往来':'对方只看到正文，原文里的表格格式不变'}</small></div>`:''}
+    <details ${RU.tplOpen===x.id?'open':''} ontoggle="RU.tplOpen=this.open?${jsArg(x.id)}:null"><summary><b>邮件模板</b><small>${x.tpl?'已设置，每次都按它写':fw?'没设，用默认写法':'没设，按每一份的内容写'}</small></summary>${ruTplForm('ru_tpl',x.action,x.tpl)}
+    <div class="aubtn"><button class="btn sm pri" id="ru_tpl_b" disabled onclick="ruTplSave()">保存模板</button>${x.tpl?`<a class="lnk" onclick="ruTplSave('')">不用模板</a>`:''}<span class="tipline">${fw?'':'主题和附件不变，每一份都用这个模板'}</span></div></details></div>`}
+async function ruMailSave(b){const x=ruCur();if(!x)return;const was=x.send;
+  if(was&&!await uiConfirm('邮件内容变了，「自动发送」会先关掉。看过新的草稿，再重新打开。',{title:'保存修改？',ok:'保存'}))return;
+  const r=await ruOp({op:'mail',id:x.id,...b});if(r)toast(r.result.send_off?'已保存，自动发送已关掉，核对后再打开':'已保存')}
+const ruQuote=q=>{const x=ruCur();if(x&&!!x.quote!==q)ruMailSave({quote:q})};
+const ruTplSave=v=>ruMailSave({tpl:v===undefined?$('#ru_tpl').value:v});
 /* 在流程表里直接改某一份发给谁：收件人、抄送可以写姓名或邮箱；拆分的只对这条自动化生效，不动联系人里的分组 */
 function ruRouteForm(x,g,i,whole){const v=a=>esc((a||[]).join('、'));
   return `<div class="augr auedr"><b>${esc(g.name)}</b>
@@ -3827,7 +3894,7 @@ const ruSame=(x,g)=>{const k=(x.send_to||{})[g.name],n=a=>[...new Set((a||[]).ma
 async function ruSendOn(el){const x=ruCur();if(!x)return;const on=el.checked;
   if(!on){if(!await ruOp({op:'send',id:x.id,on:false},'已关闭，以后先放进草稿箱'))el.checked=true;return}
   const gs=ruTo(x),lab=a=>(a||[]).map(e=>(nameOf(e)?nameOf(e)+' ':'')+e+(isExt(e)?'【外部】':'')).join('、'),ext=gs.some(g=>[...g.to_e,...(g.cc_e||[])].some(isExt)),sp=x.action==='split';
-  const ok=await uiConfirm(`${x.who||x.sender} 发来、主题里有「${x.kw||x.example}」的邮件，以后${sp?'拆好就直接发出':'会直接转发'}：\n\n${gs.map(g=>`${g.name?g.name+'：':'收件人：'}${lab(g.to_e)}${(g.cc_e||[]).length?`，抄送 ${lab(g.cc_e)}`:''}`).join('\n')}\n\n${ext?'⚠ 有外部地址，公司邮件会自动发到外面，请确认允许这样做。\n\n':''}· 发出后收不回来\n· 发件人可以被冒充，主题对得上也会发出\n${sp?'· 拆得有疑问的不发，留在草稿箱等你看':'· 原邮件的附件和往来记录会一起发出'}\n· 以后改了收件人或条件，要重新打开${D.auto_send?'':'\n\n「设置 → 安全」里的「允许发送邮件」和「允许自动发送」会一起打开。'}`,{title:'以后不用确认，直接发出？',ok:'我知道风险，直接发出',danger:true});
+  const ok=await uiConfirm(`${x.who||x.sender} 发来、主题里有「${x.kw||x.example}」的邮件，以后${sp?'拆好就直接发出':'会直接转发'}：\n\n${gs.map(g=>`${g.name?g.name+'：':'收件人：'}${lab(g.to_e)}${(g.cc_e||[]).length?`，抄送 ${lab(g.cc_e)}`:''}`).join('\n')}\n\n${ext?'⚠ 有外部地址，公司邮件会自动发到外面，请确认允许这样做。\n\n':''}· 发出后收不回来\n· 发件人可以被冒充，主题对得上也会发出\n${sp?'· 拆得有疑问的不发，留在草稿箱等你看':(x.quote?'· 原邮件的附件和往来记录会一起发出':'· 原邮件的内容和附件会一起发出')}\n· 以后改了收件人或条件，要重新打开${D.auto_send?'':'\n\n「设置 → 安全」里的「允许发送邮件」和「允许自动发送」会一起打开。'}`,{title:'以后不用确认，直接发出？',ok:'我知道风险，直接发出',danger:true});
   if(!ok){el.checked=false;return}
   for(const [need,p,b] of [[!D.allow_send,'/api/safety',{on:false}],[!D.auto_send,'/api/auto_send',{on:true}]])if(need){const r=await post(p,b);if(!r.ok){el.checked=false;return toast(r.error==='not found'?'MindDesk 有更新，重启后才能用':'没有打开：'+r.error,5000)}}
   CFG=null;const seen={};gs.forEach(g=>seen[g.name]={to:g.to_e,cc:g.cc_e||[]});const r=await ruOp({op:'send',id:x.id,on:true,seen},'已打开，下一封开始直接发出');await load();if(!r&&view==='rules')rulesDraw()}
@@ -3846,13 +3913,17 @@ async function ruNew(){if(!MAILS)await loadMails();await loadDir();const ms=(MAI
     <div class="f"><label>邮件主题里有</label><input id="ru_k" placeholder="比如：周报数据（日期、编号不用写）"></div>
     <div class="f"><label>怎么处理</label><select id="ru_a" onchange="ruAct()">${RU_ACTS.map(([k,l])=>`<option value="${k}">${l}</option>`).join('')}</select><div class="tipline" id="ru_tip">${RU_TIP}</div></div>
     <div id="ru_tow" style="display:none"><div class="f"><label>转发给</label><input id="ru_to" list="ru_tl" placeholder="邮箱，多个用逗号隔开"></div>
-      <div class="f"><label>抄送</label><input id="ru_cc" list="ru_tl" placeholder="可空"></div>${ruDl()}</div>
+      <div class="f"><label>抄送</label><input id="ru_cc" list="ru_tl" placeholder="可空"></div>${ruDl()}
+      <div class="f"><label>原邮件</label><div id="ru_kind">${ruKindHtml(false,'ruNewKind')}</div><div class="tipline">不带：对方只看到正文和附件，表格格式不变。带：下面附上完整原邮件</div></div></div>
+    <details id="ru_tplw" hidden><summary>邮件模板（可以不设）</summary><div id="ru_tplf"></div></details>
     ${ms.length?`<details class="aupick"><summary>从最近的邮件里选一封，自动填好</summary><div>${ms.slice(0,12).map((x,i)=>`<div class="aupi" onclick="ruPick(${i})"><b>${esc(shortName(x.sender||x.from))}</b><span>${esc(x.subject)}</span></div>`).join('')}</div></details>`:''}
    </div><div class="dlg-f"><span class="tipline">先存草稿，保存后可以打开自动发送</span><span class="sp"></span><button class="btn" onclick="$('#ruNew').remove()">取消</button><button class="btn pri" onclick="ruSave(this)">保存</button></div></div>`;
-  m.onclick=e=>{if(e.target===m)m.remove()};document.body.appendChild(m);RU_MS=ms;($('#ru_ai')||$('#ru_s')).focus()}
+  m.onclick=e=>{if(e.target===m)m.remove()};document.body.appendChild(m);RU_MS=ms;RU_Q=false;ruAct();($('#ru_ai')||$('#ru_s')).focus()}
 let RU_MS=[];
-function ruAct(){const v=$('#ru_a').value;$('#ru_tow').style.display=v==='forward_to'?'':'none';$('#ru_tip').hidden=v!=='split'}
-function ruFill(x){$('#ru_s').value=x.sender||'';$('#ru_k').value=x.keyword||'';if(x.action){$('#ru_a').value=x.action;ruAct()}
+let RU_Q=false;function ruNewKind(q){RU_Q=q;$('#ru_kind').innerHTML=ruKindHtml(q,'ruNewKind')}
+function ruAct(){const v=$('#ru_a').value,w=$('#ru_tplw'),old=($('#ru_ntpl')||{}).value||'';w.hidden=!['split','forward_to'].includes(v);$('#ru_tplf').innerHTML=w.hidden?'':ruTplForm('ru_ntpl',v,old);
+  $('#ru_tow').style.display=v==='forward_to'?'':'none';$('#ru_tip').hidden=v!=='split'}
+function ruFill(x){$('#ru_s').value=x.sender||'';$('#ru_k').value=x.keyword||'';if(x.action){$('#ru_a').value=x.action;ruAct()}if(typeof x.quote==='boolean')ruNewKind(x.quote);
   if(x.to)$('#ru_to').value=x.to.join(', ');if(x.cc)$('#ru_cc').value=x.cc.join(', ')}
 async function ruPick(i){const x=RU_MS[i];if(!x)return;$('.aupick').open=false;
   const r=await post('/api/rules',{op:'pattern',msg_id:x.id});if(!r.ok)return toast(r.error,4000);ruFill(r.result);$('#ru_k').focus()}
@@ -3864,7 +3935,7 @@ async function ruAi(){const t=($('#ru_ai').value||'').trim();if(!t)return $('#ru
     <div class="${x.n?'':'bad'}">${x.n?`最近有 ${x.n} 封符合，最近一封「${esc(x.example.slice(0,36))}」`:'最近没有符合的邮件，看看下面的发件人和主题对不对'}</div>
     ${x.unsure?`<div class="bad">${esc(x.unsure)}</div>`:''}<div class="mut">已填到下面，看过再保存</div></div>`}
 async function ruSave(b){const action=$('#ru_a').value;b.disabled=true;
-  const r=await post('/api/rules',{op:'add',action,sender:$('#ru_s').value.trim(),keyword:$('#ru_k').value.trim(),to:ruList('#ru_to'),cc:ruList('#ru_cc')});b.disabled=false;if(!r.ok)return toast(r.error,5000);
+  const r=await post('/api/rules',{op:'add',action,sender:$('#ru_s').value.trim(),keyword:$('#ru_k').value.trim(),to:ruList('#ru_to'),cc:ruList('#ru_cc'),quote:RU_Q,tpl:($('#ru_ntpl')||{}).value||''});b.disabled=false;if(!r.ok)return toast(r.error,5000);
   $('#ruNew').remove();toast('已保存，以后新邮件到了就自动处理');RU.sel=r.result.id;rulesDraw(r.rules)}
 
 /* ---------- 消息：替你做了什么、要提醒你什么，都留一条 ---------- */

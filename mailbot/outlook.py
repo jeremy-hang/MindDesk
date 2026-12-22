@@ -332,6 +332,11 @@ def iter_new(folder_expr: str, known: dict, days: float, max_body: int = 3000, w
         pos += step
 
 
+def owns(account, i):
+    """Mac 的 Outlook 里所有账号共用一套编号，都比较小（其他邮箱的从 100 亿开始）。"""
+    return i < 10 ** 10
+
+
 def inbox_expr(account: str) -> str:
     return f"inbox of (exchange account {_q(account)})"
 
@@ -670,8 +675,8 @@ def send_to_self(account: str, subject: str, html_body: str):
 
     收件人只能是 config 里你自己的邮箱：先建好邮件，读回实际收件人核对，确认只有你自己、没有抄送，才发送。
     """
-    from .engine import load_config
-    me = (load_config().get("account") or "").strip().lower()
+    from . import accounts
+    me = (accounts.conf().get("account") or "").strip().lower()
     if not me or account.strip().lower() != me:
         raise SafetyViolation("安全红线拦截：本机发送只能发给你自己")
     script = f'''

@@ -26,7 +26,7 @@ import time
 import urllib.parse
 import zlib
 
-from . import osutil
+from . import accounts, osutil
 from .osutil import notify  # noqa: F401  统一接口的一部分（见 mail.py）
 from .outlook import SafetyViolation, _ctl
 
@@ -284,7 +284,8 @@ def _do(job):
         return
     t0 = time.monotonic()
     try:
-        job["result"] = job["f"](_ns(), *job["a"], **job["k"])
+        with accounts.using(job["box"]):                     # 交代这件事的人在操作哪个邮箱，这里就对着哪个
+            job["result"] = job["f"](_ns(), *job["a"], **job["k"])
     except SafetyViolation as e:
         job["error"] = e
     except Exception as e:
@@ -363,9 +364,10 @@ def _why(e):
     return str((info[2] if info and len(info) > 2 and info[2] else None) or getattr(e, "strerror", None) or e)[:300]
 
 
-def _com(wait=300, bulk=False):
+def _com(wait=300, bulk=False, give=False):
     """放到 Outlook 专用线程里执行；第一个参数 ns 由这里给。
-    bulk：成批读取、后台会自己调用的。弹过安全提示后，这些要等本人点同步才做；单独打开一封、写草稿不受影响。"""
+    bulk：成批读取、后台会自己调用的。弹过安全提示后，这些要等本人点同步才做；单独打开一封、写草稿不受影响。
+    give：你点的，但要读很多条：中间会让出来，别的操作不用干等。"""
     def deco(f):
         import functools
 
@@ -379,10 +381,10 @@ def _com(wait=300, bulk=False):
                 if not (_state["thread"] and _state["thread"].is_alive()):
                     _state["thread"] = threading.Thread(target=_loop, daemon=True, name="outlook")
                     _state["thread"].start()
-            job = {"f": f, "a": a, "k": k, "done": threading.Event(), "lock": threading.Lock()}
+            job = {"f": f, "a": a, "k": k, "box": accounts.current(), "done": threading.Event(), "lock": threading.Lock()}
             with _start:
                 _state["n"] += 1
-                _jobs.put((2 if bulk and getattr(_mine, "low", False) else int(bulk), _state["n"], job))
+                _jobs.put((2 if bulk and getattr(_mine, "low", False) else int(bulk or give), _state["n"], job))
             late = _await(job, wait)
             if late:
                 began = not job["lock"].acquire(blocking=False)
@@ -404,8 +406,16 @@ _ready = set()
 
 
 def _account():
-    from .engine import load_config
-    return (load_config().get("account") or "").strip().lower()
+    return (accounts.conf().get("account") or "").strip().lower()
+
+
+def base(acc):
+    """这个账号的邮件编号从哪儿开始。每个账号错开，附件文件夹不会和别的账号混在一起。"""
+    return 2 * 10 ** 13 + zlib.crc32(("outlook:" + acc.strip().lower()).encode()) % 100000 * 10 ** 8
+
+
+def owns(acc, i):
+    return base(acc) <= i < base(acc) + 10 ** 8
 
 
 class _DB:
@@ -423,8 +433,7 @@ class _DB:
             CREATE TABLE IF NOT EXISTS heads(id INTEGER PRIMARY KEY, time TEXT, j TEXT);
             """)
             if not self.c.execute("SELECT 1 FROM sqlite_sequence WHERE name='items'").fetchone():
-                # 每个账号的编号错开，附件文件夹不会和别的账号混在一起
-                self.c.execute("INSERT INTO sqlite_sequence(name, seq) VALUES('items', ?)", (2 * 10 ** 13 + zlib.crc32(acc.encode()) % 100000 * 10 ** 8,))
+                self.c.execute("INSERT INTO sqlite_sequence(name, seq) VALUES('items', ?)", (base(_account()),))
             self.c.commit()
             _ready.add(p)
 
@@ -1206,9 +1215,17 @@ def _lab_step():
         return False
     with _lab_lock:
         d = _lab_load()
-    with _DB() as c:
-        entry = lambda i: (c.execute("SELECT entry FROM items WHERE id=?", (int(i),)).fetchone() or [""])[0]
-        i = next((i for i in d if entry(i) not in sel), None)          # 正选中的那封先跳过
+    home, i = {}, None
+    for x in d:
+        try:
+            home[x] = accounts.owner(x) if accounts.routed() else None
+        except accounts.Gone:                                          # 邮箱移除了：不用再改
+            home[x] = "gone"
+        with accounts.using(home[x] if home[x] != "gone" else None), _DB() as c:
+            e = c.execute("SELECT entry FROM items WHERE id=?", (int(x),)).fetchone()
+        if (e[0] if e else "") not in sel:                             # 正选中的那封先跳过
+            i = x
+            break
     if i is None:
         return False
     bad = False
@@ -1217,8 +1234,11 @@ def _lab_step():
     for cat, on in d[i].items():
         if on and not can:                                     # 排队的时候你把开关关了：不再打新的
             continue
+        if home[i] == "gone":
+            break
         try:
-            _set_category(i, cat, on)
+            with accounts.using(home[i]):
+                _set_category(i, cat, on)
         except (SafetyViolation, Blocked):
             raise
         except Exception:                                      # 邮件被移走、删掉了，或者 Outlook 不让改：不再试
@@ -1279,6 +1299,26 @@ def open_message(ns, msg_id):
 
 
 # ---------------- 草稿 ----------------
+_known = {}                                 # {(邮箱, 编号, 修改时间, …): 上次读到的内容}
+
+
+def _once(key, read):
+    """没改过的日程、草稿不用重新读：日历每几分钟就要看一遍，几百场会议的参会人和正文一项项问，Outlook 会跟着卡。
+    最多用一小时：万一有一次没读全，也会自己补上。"""
+    key, now = (_account(), *key), time.time()
+    if key not in _known or now - _known[key][0] > 3600:
+        v = read()
+        while len(_known) >= 4000:
+            _known.pop(next(iter(_known)))
+        _known[key] = now, v
+    return dict(_known[key][1])
+
+
+def _typed(o, t):
+    """同一类对象的属性编号一样，记住就少问一半。"""
+    return _Safe(o._o, t) if isinstance(o, _Safe) else o
+
+
 def _put_pics(m, html, inline=None):
     """正文和签名里的图片放进邮件，已经有的不重复放。返回可以写进邮件的正文。"""
     html, sign = _sign_pics(html or " ")
@@ -1314,20 +1354,26 @@ def create_draft(ns, subject, html, to, cc=None, attachments=None, account=None,
     return _ids([m.EntryID], st.StoreID)[0]
 
 
-@_com()
+@_com(give=True)
 def list_drafts(ns, account, limit=200):
     st = _store(ns, account)
-    items, out = st.GetDefaultFolder(F_DRAFTS).Items, []
+    items, out, sid = st.GetDefaultFolder(F_DRAFTS).Items, [], st.StoreID
     items.Sort("[LastModificationTime]", True)
     for k in range(1, min(items.Count, limit) + 1):
+        _let()
         try:
-            it = items.Item(k)
-            if not str(it.MessageClass).startswith("IPM.Note"):
-                continue
-            ps = _people(it)
-            out.append({"id": _ids([it.EntryID], st.StoreID)[0], "time": _time(it.LastModificationTime).isoformat(timespec="seconds"),
-                        "subject": _ctl(_try(lambda: it.Subject, "")), "to": [a for t, _, a in ps if t == 1], "cc": [a for t, _, a in ps if t == 2],
-                        "attachments": [n for _, n, cid in _atts(it) if not cid]})
+            it = _typed(items.Item(k), "mail")
+            e, at = it.EntryID, _time(it.LastModificationTime).isoformat(timespec="seconds")
+
+            def read():
+                if not str(it.MessageClass).startswith("IPM.Note"):
+                    return {}
+                ps = _people(it)
+                return {"id": _ids([e], sid)[0], "time": at, "subject": _ctl(_try(lambda: it.Subject, "")), "to": [a for t, _, a in ps if t == 1],
+                        "cc": [a for t, _, a in ps if t == 2], "attachments": [n for _, n, cid in _atts(it) if not cid]}
+            got = _once(("draft", e, at), read)
+            if got:
+                out.append(got)
         except Exception as e:
             _stop(e)
             continue
@@ -1439,6 +1485,7 @@ def list_accounts(ns):
         mail = (_try(lambda: a.SmtpAddress, "") or "").lower()
         if mail and mail not in [x["email"] for x in out]:
             out.append({"name": mail, "email": mail, "kind": {0: "exchange", 1: "imap", 2: "pop"}.get(_try(lambda: a.AccountType, 5), "outlook"),
+                        "store": hashlib.md5(str(_try(lambda: a.DeliveryStore.StoreID, "") or mail).encode()).hexdigest()[:12],      # 两个账号共用一个收件箱时认得出来
                         "supported": _try(lambda: a.DeliveryStore.GetDefaultFolder(F_INBOX)) is not None})
     return out
 
@@ -1522,11 +1569,13 @@ def signatures():
     return out
 
 
-@_com()
+@_com(give=True)
 def list_contacts(ns):
     items, out = _store(ns).GetDefaultFolder(F_CONTACTS).Items, []
     for i in range(1, min(items.Count, 5000) + 1):
-        c = _try(lambda: items.Item(i))
+        if i % 20 == 0:
+            _let()
+        c = _typed(_try(lambda: items.Item(i)), "contact")
         if c is None or _try(lambda: c.Class, 0) != 40:    # 40 = 联系人（通讯组等跳过）
             continue
         e = _try(lambda: c.Email1Address, "") or ""
@@ -1576,17 +1625,22 @@ def fetch_calendar(ns, calendar_id, start, end):
     got = items.Restrict(f"[Start] <= '{end:%Y-%m-%d %H:%M}' AND [End] >= '{start:%Y-%m-%d %H:%M}'")
     out, ev, ids, st = [], got.GetFirst(), {}, _store(ns).StoreID
     while ev is not None and len(out) < 2000:
+        _let()
+        ev = _typed(ev, "event")
         span = _try(lambda: (_time(ev.Start), _time(ev.End), ev.EntryID))       # 个别日程读不了，只跳过这一个
         if span and span[0] <= end and span[1] >= start:
             s, e, k = span
             if k not in ids:
                 ids[k] = _ids([k], st)[0]
-            ps = _try(lambda: _people(ev), []) if _try(lambda: ev.MeetingStatus, 0) else []
-            org = _try(lambda: ev.GetOrganizer())
-            out.append({"id": ids[k], "subject": _ctl(_try(lambda: ev.Subject, "")), "start": s.isoformat(timespec="seconds"),
-                        "end": e.isoformat(timespec="seconds"), "location": _ctl(_try(lambda: ev.Location, "")),
-                        "all_day": bool(_try(lambda: ev.AllDayEvent, False)), "recurring": bool(_try(lambda: ev.IsRecurring, False)),
-                        "organizer": _org(org), "ical": _ical(ps), "content": _text(ev)[:2500]})
+
+            def read():
+                ps = _try(lambda: _people(ev), []) if _try(lambda: ev.MeetingStatus, 0) else []
+                return {"location": _ctl(_try(lambda: ev.Location, "")), "all_day": bool(_try(lambda: ev.AllDayEvent, False)),
+                        "recurring": bool(_try(lambda: ev.IsRecurring, False)), "organizer": _org(_try(lambda: ev.GetOrganizer())),
+                        "ical": _ical(ps), "content": _text(ev)[:2500]}
+            at = _try(lambda: str(ev.LastModificationTime))
+            out.append(dict(_once(("event", k, str(s), str(e), at), read) if at else read(), id=ids[k], subject=_ctl(_try(lambda: ev.Subject, "")),
+                            start=s.isoformat(timespec="seconds"), end=e.isoformat(timespec="seconds")))
         ev = got.GetNext()
     return out
 

@@ -10,7 +10,7 @@ import threading
 import time
 import traceback
 
-from . import __version__, engine, mail, osutil
+from . import __version__, accounts, engine, mail, osutil
 
 START = time.time()
 _crash = {"f": None}
@@ -118,6 +118,12 @@ def text():
            f"邮箱方式 {(cfg.get('mail') or {}).get('kind') or 'outlook'}；邮件 {len(st['messages'])} 封，待办 {len(st['todos'])} 条（未完成 {sum(t['status'] == 'open' for t in st['todos'].values())}）；数据 {engine.folder_size(engine.DATA) / 1e6:.0f} MB",
            f"同步间隔 {cfg.get('sync_minutes')} 分钟，读最近 {cfg.get('scan_days')} 天；上次同步 {st.get('last_scan') or '没有'}；现在{'正在同步：' + str(s.get('msg')) if s['running'] else '没在同步'}",
            f"分类标签 {yes('outlook_categories')}；待办写日历 {yes('calendar_sync')}；会议写日历 {yes('meeting_sync')}；提前写草稿 {yes('auto_prepare')}；转发草稿 {yes('auto_create_forward_drafts', False)}；AI {'开' if (cfg.get('ai') or {}).get('enabled') else '关'}"]
+    if accounts.many(cfg):                                 # 几个邮箱各是什么情况；账号不写出来，用编号
+        for n, b in enumerate(accounts.each(cfg, off=True), 1):
+            k = accounts.key(b)
+            got = sum(1 for m in st["messages"].values() if (m.get("box") or accounts.key(cfg)) == k)
+            err = (accounts.ERR.get(k) or ["", ""])
+            out.append(f"邮箱 {n}{'（默认）' if k == accounts.key(cfg) else ''}：{(b.get('mail') or {}).get('kind') or 'outlook'}；{'启用' if b.get('on', True) else '停用'}；邮件 {got} 封；上次读取 {((st.get('box_scan') or {}).get(k) or {}).get('last') or st.get('last_scan') or '没有'}；{'没读到：' + str(err) if any(err) else '正常'}")
     if mail.kind(cfg) == "outlook" and osutil.WIN:
         tips, more = _outlook(cfg)
         out += ["", "【初步判断】只是线索，要结合当时的情况看"] + [f"- {x}" for x in tips] + ["", "【Outlook】"] + more

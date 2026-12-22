@@ -5,6 +5,7 @@
   不会自己发出；who="me" 的是要你自己到别的系统里做的（审批、填表），只提醒，不假装做了。
 """
 import datetime as dt
+import functools
 import hashlib
 import json
 import re
@@ -379,26 +380,36 @@ def hint_for(t, st, cfg):
 # ---------------- 重复待办 ----------------
 def dupes(st):
     """没做完的待办里，标题几乎一样或带同一个单号的，两两配对。返回 {todo_id: (另一条 id, 依据)}。"""
-    act = [t for t in st["todos"].values() if t["status"] in ("open", "suspected") and not t.get("not_dupe")]
-    out = {}
-    for i, a in enumerate(act):
-        for b in act[i + 1:]:
-            if a["kind"] == "forward" or b["kind"] == "forward":
-                if a["kind"] != b["kind"]:
-                    continue
-            ignore = set(a.get("not_dupe_of") or []) | set(b.get("not_dupe_of") or [])
-            if a["id"] in ignore or b["id"] in ignore:
+    return dict(_dupes(tuple((t["id"], t["title"], t["kind"] == "forward", tuple(t.get("not_dupe_of") or ()))
+                             for t in st["todos"].values() if t["status"] in ("open", "suspected") and not t.get("not_dupe"))))
+
+
+@functools.lru_cache(maxsize=4)                    # 页面每分钟都要用，待办没变就不重算
+def _dupes(act):
+    """不能两两都比：几百条就要好几秒。标题要八成一样，最少见的那两成多一点的字里必然有一个相同，只比有相同的。"""
+    grams, codes, by, by_code = [_grams(t[1]) for t in act], [_codes(t[1]) for t in act], {}, {}
+    for i in range(len(act)):
+        for g in grams[i]:
+            by.setdefault(g, []).append(i)
+        for c in codes[i]:
+            by_code.setdefault(c, []).append(i)
+    best = {}                                      # 每条只留排在最前的那个
+    for i, (tid, _, fwd, no) in enumerate(act):
+        near = {j for c in codes[i] for j in by_code[c]}
+        for g in sorted(grams[i], key=lambda g: (len(by[g]), g))[:len(grams[i]) // 5 + 1]:
+            near.update(by[g])
+        for j in near:
+            o = act[j]
+            if j == i or fwd != o[2] or o[0] in no or tid in o[3] or tid == o[0]:
                 continue
-            same = _codes(a["title"]) & _codes(b["title"])
-            if same:
-                why = f"单号相同：{sorted(same)[0]}"
-            elif similar(a["title"], b["title"]) >= 0.8:
-                why = "标题几乎一样"
-            else:
+            same = codes[i] & codes[j]
+            if not same and (codes[i] and codes[j] or 5 * len(grams[i] & grams[j]) < 4 * min(len(grams[i]), len(grams[j])) or not grams[i] or not grams[j]):
                 continue
-            out.setdefault(a["id"], (b["id"], why))
-            out.setdefault(b["id"], (a["id"], why))
-    return out
+            why = f"单号相同：{sorted(same)[0]}" if same else "标题几乎一样"
+            for a, b in ((i, j), (j, i)):
+                if a not in best or b < best[a][0]:
+                    best[a] = (b, why)
+    return {act[a][0]: (act[b][0], why) for a, (b, why) in best.items()}
 
 
 def merge(keep, drop):

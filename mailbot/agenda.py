@@ -135,11 +135,17 @@ class NoCalendar(ValueError):
 
 def _fetch(d0, d1):
     cfg = engine.load_config()
-    cal = cfg.get("calendar_id")
-    if not cal:
+    from . import accounts
+    if not any(b.get("calendar_id") for b in accounts.each(cfg)):
         raise NoCalendar(NO_CAL)
-    raw = mail.fetch_calendar(cal, d0, d1)
-    me = (cfg.get("account") or "").lower()
+    raw, same = [], set()
+    for one in accounts.loop(cfg, "读日历", need=True):
+        with one as b:
+            accounts.skip_closed(b)
+            got = mail.fetch_calendar(b["calendar_id"], d0, d1) if b.get("calendar_id") else []
+            raw += [e for e in got if (e["subject"], e["start"], e["end"]) not in same]      # 同一场会议邀请了我的两个邮箱：只留一条
+            same |= {(e["subject"], e["start"], e["end"]) for e in got}
+    me = accounts.mine(cfg)
     seen_names = {}                                  # 通讯录里没有的人：用收过的邮件里的发件人名字
     for x in engine.load_state()["messages"].values():
         if x.get("sender") and x.get("sender_name"):
@@ -156,7 +162,7 @@ def _fetch(d0, d1):
             e = dt.datetime.fromisoformat(ev["end"]) if ev["end"] else s + dt.timedelta(hours=1)
             occ = [(s, e)] if d0 <= s <= d1 or (s < d0 < e) else []
         desc = info["description"] or ev["content"]
-        others = [a for a in info["attendees"] if a["email"] != me]
+        others = [a for a in info["attendees"] if a["email"] not in me]
         org = ev["organizer"]
         org_name = next((c.get("name") for c in cfg.get("directory") or [] if (c.get("email") or "").lower() == org and c.get("name")), "") \
             or seen_names.get(org) or next((engine.cn_name(a["name"]) for a in info["attendees"] if a["email"] == org), "") \
@@ -171,7 +177,7 @@ def _fetch(d0, d1):
                 "planned": bool(PLANNED.match(ev["subject"])),
                 "start": s.isoformat(), "end": e.isoformat(), "all_day": ev["all_day"],
                 "location": _clean_loc(ev["location"]), "join_url": _join_url(ev, desc),
-                "organizer": org, "organizer_name": org_name, "mine": bool(me and org == me),
+                "organizer": org, "organizer_name": org_name, "mine": org in me,
                 "attendees": others, "recurring": bool(ev["recurring"] and info["rrule"]),
                 "canceled": bool(CANCELED.search(ev["subject"])),
                 "content": _clean_body(desc)[:1500],
@@ -352,7 +358,8 @@ def related(m, st=None, cfg=None):
     st = st or engine.load_state()
     cfg = cfg or engine.load_config()
     people = {a["email"] for a in m["attendees"]} | ({m["organizer"]} if m["organizer"] and not m["mine"] else set())
-    people.discard((cfg.get("account") or "").lower())
+    from . import accounts
+    people -= accounts.mine(cfg)
     names = {engine.cn_name(a["name"]) for a in m["attendees"]} - {""}
     for c in cfg.get("directory") or []:                       # 通讯录里的中文名（参会人列表常常只有英文名）
         if (c.get("email") or "").lower() in people and c.get("name"):

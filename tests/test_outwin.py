@@ -159,6 +159,7 @@ class 经典版Outlook(unittest.TestCase):
         outwin._ready.clear()
         outwin._ex.clear()
         outwin._meta.clear()
+        outwin._known.clear()
         outwin._seen.update(at=0, key=None)
         self.ps = [mock.patch.object(engine, "DATA", self.tmp.name), mock.patch.object(engine, "load_config", lambda: {"account": "me@x.com"}),
                    mock.patch.object(outwin, "_connect", lambda: self.box.app)]
@@ -578,6 +579,35 @@ class 经典版Outlook(unittest.TestCase):
         items = O(Sort=lambda *a: None, IncludeRecurrences=False, Restrict=lambda f: O(GetFirst=lambda: next(it, None), GetNext=lambda: next(it, None)))
         self.box.f[outwin.F_CALENDAR].Items = items
         self.assertEqual([x["subject"] for x in outwin.fetch_calendar(1, s, s + dt.timedelta(hours=2))], ["周会"])
+
+    def test_日程和草稿没改过就不重读_改过马上看得到(self):
+        """页面开着时日历每几分钟读一次。几百场会议每次都全问一遍，Outlook 会一直卡。"""
+        asked, s = [], NOW + dt.timedelta(hours=1)
+
+        class Ev(O):
+            def __getattribute__(self, n):
+                if n in ("Recipients", "Body", "Location", "Attachments"):
+                    asked.append(n)
+                return super().__getattribute__(n)
+        evs = [Ev(EntryID=f"C{i}", Start=s, End=s + dt.timedelta(hours=1), Subject=f"会{i}", Location="3 楼", MeetingStatus=1, Body="议程", LastModificationTime=NOW,
+                  Recipients=List([person("a@x.com")])) for i in range(30)]
+        self.box.f[outwin.F_CALENDAR].Items.xs = evs
+        read = lambda: outwin.fetch_calendar(1, NOW, NOW + dt.timedelta(days=1))
+        first = read()
+        self.assertEqual((len(first), first[0]["content"], len(asked)), (30, "议程", 90))
+        asked.clear()
+        self.assertEqual((read(), asked), (first, []))
+        evs[3].__dict__.update(Location="5 楼", LastModificationTime=NOW + dt.timedelta(minutes=1))
+        self.assertEqual(([x["location"] for x in read()].count("5 楼"), len(asked)), (1, 3))
+        asked.clear()
+        with mock.patch.object(outwin.time, "time", lambda t=outwin.time.time: t() + 4000):             # 隔了一小时：重新核对一遍
+            read()
+        self.assertEqual(len(asked), 90)
+        d = outwin.create_draft("报价", "<p>x</p>", ["a@x.com"], account="me@x.com")
+        m = self.box.items["NEW1"]
+        self.assertEqual([(x["id"], x["to"]) for x in outwin.list_drafts("me@x.com")], [(d, ["a@x.com"])])
+        m.Subject, m.LastModificationTime = "报价二", NOW + dt.timedelta(minutes=2)
+        self.assertEqual([x["subject"] for x in outwin.list_drafts("me@x.com")], ["报价二"])
 
     def test_日历(self):
         s = NOW + dt.timedelta(hours=1)
