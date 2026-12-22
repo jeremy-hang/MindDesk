@@ -165,8 +165,9 @@ class 经典版Outlook(unittest.TestCase):
         outwin._seen.update(at=0, key=None)
         outwin._lists.clear()
         self.here = False                                      # 模拟的人在不在用电脑
-        self.ps = [mock.patch.object(osutil, "away", lambda: not self.here), mock.patch.object(engine, "DATA", self.tmp.name), mock.patch.object(engine, "load_config", lambda: {"account": "me@x.com"}),
-                   mock.patch.object(outwin, "_connect", lambda: self.box.app)]
+        self.ps = [mock.patch.object(osutil, "away", lambda: not self.here), mock.patch.object(engine, "DATA", self.tmp.name), mock.patch.object(engine, "load_config", lambda: {"account": "me@x.com"})]
+        self.link = mock.patch.object(outwin, "_connect", lambda: self.box.app)
+        self.ps.append(self.link)
         for p in self.ps:
             p.start()
 
@@ -954,12 +955,12 @@ class 经典版Outlook(unittest.TestCase):
         if outwin.installed():
             self.skipTest("这台电脑装了 Outlook")
         self.assertFalse(outwin.outlook_running())
-        self.ps[2].stop()
+        self.link.stop()
         try:
             with self.assertRaisesRegex(RuntimeError, "经典版"):
                 outwin.list_accounts()
         finally:
-            self.ps[2].start()
+            self.link.start()
 
 
 def mail_iter():
