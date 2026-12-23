@@ -35,7 +35,7 @@ class 底(unittest.TestCase):
         self.cfg = {"account": ME, "my_name": "周本人", "mail": {"kind": "demo"}, "groups": [], "directory": [], "ai": {"enabled": False}}
         engine.save_config(self.cfg)
         engine.save_state({"messages": {}, "todos": {}})
-        with library._conn() as c:
+        with library.opened() as c:
             for t in ("cards", "cards_fts"):
                 c.execute(f"DELETE FROM {t}")
         whois._book.update(at=0.0, list=[], job=None, err="")
@@ -118,6 +118,20 @@ class 找人(底):
     def test_英文名前后颠倒(self):
         self.mails(card(1, "san@corp.test", "Zhang, San"))
         self.assertEqual(self.one("San Zhang")["parts"][0]["sure"], "san@corp.test")
+
+
+class 用完就关(底):
+    def test_找完人不占着资料库(self):
+        import sqlite3
+        self.mails(card(1, "zs@corp.test", "张三"))
+        real, got = sqlite3.connect, []
+        with mock.patch.object(library.sqlite3, "connect", side_effect=lambda *a, **k: got.append(real(*a, **k)) or got[-1]):
+            whois.match([{"value": "张三", "by": "姓名"}, {"value": "李四", "by": "姓名"}], deep=True)
+            contacts.search_people(engine.load_config(), engine.load_state(), "张三")
+        self.assertGreater(len(got), 2)
+        for c in got:
+            with self.assertRaises(sqlite3.ProgrammingError):
+                c.execute("SELECT 1")
 
 
 class 问邮箱(底):

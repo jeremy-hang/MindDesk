@@ -159,6 +159,21 @@ class 读表只有一个入口(unittest.TestCase):
             want = {"tables.py": 1, "splitter.py": 2, "collect.py": 1}.get(n, 0)
             self.assertEqual(len(got), want, f"{n} 要用 tables.open_book / splitter.open_full：{got}")
 
+    def test_打开的数据库用完都要关(self):
+        """没关的话 Windows 上文件一直被占着：换数据位置、清理会失败。with 连接 只提交、不关闭，不算。"""
+        import ast
+        bad = []
+        for f in glob.glob(os.path.join(ROOT, "mailbot", "*.py")):
+            with open(f, encoding="utf-8") as fh:
+                tree = ast.parse(fh.read())
+            for fn in [x for x in ast.walk(tree) if isinstance(x, ast.FunctionDef) and x.name not in ("_conn", "_db", "__init__")]:
+                name = lambda c: getattr(c.func, "attr", getattr(c.func, "id", "")) if isinstance(c, ast.Call) else ""
+                opens = [x for x in ast.walk(fn) if name(x) == "_conn" or name(x) == "connect" and getattr(getattr(x.func, "value", None), "id", "") == "sqlite3"]
+                shut = [x for t in ast.walk(fn) if isinstance(t, ast.Try) for y in t.finalbody for x in ast.walk(y) if name(x) == "close"]
+                if opens and not shut or any(name(i.context_expr) == "_conn" for w in ast.walk(fn) if isinstance(w, ast.With) for i in w.items):
+                    bad.append(f"{os.path.basename(f)} {fn.name}")
+        self.assertEqual(bad, [])
+
     def test_模块里没有的函数不许调(self):
         """1.3.1 调了一个已经搬走的函数，附件内容就读不出来了；只在用到时才报错，所以这里全查一遍。"""
         import ast

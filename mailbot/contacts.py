@@ -203,7 +203,7 @@ def search_people(cfg, st, q, limit=30):
         add(m.get("sender"), m.get("sender_name"), 1, m.get("time"))
     like = f"%{q}%"
     try:
-        with library._conn() as c:
+        with library.opened() as c:
             for r in c.execute("SELECT sender, MAX(sender_name), COUNT(*), MAX(time) FROM cards WHERE category != 'sent' "
                                "AND (LOWER(sender) LIKE ? OR LOWER(sender_name) LIKE ?) GROUP BY sender LIMIT 200", (like, like)):
                 add(r[0], r[1], r[2], r[3])

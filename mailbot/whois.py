@@ -138,7 +138,7 @@ def _local(cfg):
         p.sent |= {str(e).lower() for e in m.get("to") or [] if m.get("sent")}
     try:
         from . import library
-        with library._conn() as c:
+        with library.opened() as c:
             for r in c.execute("SELECT sender, sender_name, COUNT(*), MAX(time) FROM cards WHERE category != 'sent' GROUP BY sender, sender_name"):
                 p.add(r[0], r[1], "mail", r[2], r[3])
             for r in c.execute("SELECT body, time FROM cards WHERE body LIKE '%<%@%>%' ORDER BY time DESC LIMIT 3000"):
@@ -176,7 +176,7 @@ def _mails_about(n):
     """收件人栏里可能有他的邮件：先是你发给他的，再是提到他的，新的在前。"""
     from . import library
     like = f"%{n}%"
-    with library._conn() as c:
+    with library.opened() as c:
         return [(r[0], r[1]) for r in c.execute(
             "SELECT id, category = 'sent' FROM cards WHERE recipients LIKE ? OR body LIKE ? OR subject LIKE ? ORDER BY (recipients LIKE ?) DESC, time DESC LIMIT 3", (like, like, like, like))]
 

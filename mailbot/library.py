@@ -61,6 +61,17 @@ def _conn():
     return c
 
 
+@contextlib.contextmanager
+def opened():
+    """用一下资料库，用完就关。不能直接写 with _conn()：那样只提交不关闭，Windows 上文件会一直被占着，换数据位置、清理都会受影响。"""
+    c = _conn()
+    try:
+        with c:
+            yield c
+    finally:
+        c.close()
+
+
 def _meta(c, k, v=None):
     if v is None:
         r = c.execute("SELECT v FROM meta WHERE k=?", (k,)).fetchone()
