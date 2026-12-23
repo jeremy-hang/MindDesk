@@ -7,8 +7,8 @@ function rvQueue(){
   return [...(D.late||[]).map(m=>({k:'late',id:m.id})),...D.suspected.map(t=>({k:'sus',id:t.id})),
     ...[...D.alerts,...D.forwards,...D.mine,...D.approves].filter(t=>!snz(t)).map(t=>({k:'todo',id:t.id}))]}
 function rvLeft(){return RV?RV.q.slice(RV.i).filter(rvItem).length:0}
-function rvBtn(){const n=rvQueue().length;if(!n)return '';const l=rvLeft();
-  return `<button class="btn sm soft" onclick="openReview()" title="一次只看一件，用键盘就能处理完">${ic('zap')}${l&&RV.i?`继续逐个过（剩 ${l} 件）`:`逐个过（${n}）`}</button>`}
+function rvBtn(){const n=rvQueue().length;if(!n)return '';const l=rvLeft(),more=[(D.late||[]).length?`补收 ${D.late.length}`:'',D.suspected.length?`待确认 ${D.suspected.length}`:''].filter(Boolean).join('、');   // 比待办多出来的是哪些，写明白
+  return `<button class="btn sm soft" onclick="openReview()" title="一次只看一件，用键盘就能处理完">${ic('zap')}${l&&RV.i?`继续逐个过（剩 ${l} 件）`:`逐个过（${n}${more?`，含${more}`:''}）`}</button>`}
 function openReview(){if(!RV||!rvLeft())RV={q:rvQueue(),i:0,done:0};
   if(!$('#rvMask')){const m=document.createElement('div');m.className='mask';m.id='rvMask';m.innerHTML='<div class="modal rv" role="dialog" aria-modal="true" aria-label="逐个过" tabindex="-1"></div>';document.body.appendChild(m)}
   $('#rvMask').classList.add('on');loadDir().then(rvDraw)}
@@ -44,7 +44,7 @@ function rvDraw(){const el=$('#rvMask .modal');if(!el||!$('#rvMask').classList.c
   el.focus({preventScroll:true})}
 const rvCur=()=>rvItem(RV.q[RV.i]);
 let RV_BUSY=false;
-async function rvDo(path,body,msg,undo){if(RV_BUSY)return;RV_BUSY=true;try{const r=await post(path,body);if(!r.ok){toast(r.error||'没有成功，请再试一次',5000);return null}
+async function rvDo(path,body,msg,undo){if(RV_BUSY)return;RV_BUSY=true;try{const r=await post(path,body);if(!r.ok){toast(r.error,5000);return null}
   RV.done++;RV.i++;const u=undo&&undo(r);if(u)toastUndo(msg,u);else if(msg)toast(msg,2500);
   if(r.learned&&r.learned.length)toastGo(`学会了：以后「${r.learned[0]}」这类邮件不再提醒`,()=>{closeReview();goSet('AI 记忆')},8000);
   DONE=null;await load();rvDraw();return r}finally{RV_BUSY=false}}

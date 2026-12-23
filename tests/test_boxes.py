@@ -1,5 +1,6 @@
 """几个邮箱一起用：不能回错邮箱，邮件不能串，一个出错不影响别的，授权码不能到页面上。
 演示邮箱走一遍全流程，再用两台本机的假 IMAP / SMTP 服务器走一遍真的收发。不联网。"""
+import sandbox  # noqa: F401  一定放第一行，见 sandbox.py
 import datetime as dt
 import email
 import json
@@ -366,7 +367,7 @@ class 两个邮箱(Base):
         real = demobox.list_drafts
         with mock.patch.object(demobox, "list_drafts", lambda a: real(a) if a == A else (_ for _ in ()).throw(RuntimeError("超时"))):
             r = web.api_box("drafts", force=True)
-        self.assertEqual(len(r["result"]), 1)
+        self.assertEqual(len(r["result"]), 2)                               # 没读到的先显示上次的，同时写明
         self.assertIn("超时", r["warn"])
 
     def test_停用_不再收_还能看和回(self):

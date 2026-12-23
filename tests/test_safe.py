@@ -1,4 +1,5 @@
 """安全：别的网页碰不到本机后台、危险附件不打开、更新包只认 GitHub。"""
+import sandbox  # noqa: F401  一定放第一行，见 sandbox.py
 import os
 import sys
 import tempfile

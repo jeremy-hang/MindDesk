@@ -89,8 +89,28 @@ Yes. With AI mode off, local rules find tasks and deadlines, and mail never leav
 That is the default: they see only what you write, the attachments and the tables from the original. To include the full original, choose With original under How to forward. Write {原文} in the text to place the original content there.
 Each automation has its own setting.
 
+### Can it send emails to different people based on what they are about?
+Yes, once AI is on. At the top of Automations, just say it, for example "From Alex: quotes go to Lee, anything about another team goes to that team". AI looks at how you handled similar emails before and turns it into a table you can check before saving.
+You can also click "Learn from past emails" and pick one you already handled; similar ones are listed automatically so you can use them together. Anything decided this way is saved as a draft until you confirm.
+
+### Can I split a table by name if those people are not in my contacts?
+Yes. Each person still gets a separate part. MindDesk looks for their email address in your past mail, in earlier recipients and in your Outlook contacts. Outlook on Windows also checks the company address book.
+Matches are listed first. They are filled in only after you choose Confirm, and saved to Contacts so the names are recognized next time. If two people share a name, or the address is outside your company, you choose. If nobody is found, type the address.
+
+### Can it send a sheet out for people to fill in, then merge it?
+Yes. In To-dos → Follow-ups, click "Send a sheet to fill in" and choose the column to split by. Each person only gets their own rows. Replies are ticked off as they arrive, and once everyone has answered the values go back into the original sheet, with formulas and formatting kept. Anything uncertain is listed for you to check.
+If someone hands you the file another way, click their name and add it for them.
+
 ### Can automatic forwards use my own template?
-Yes. Open an automation and expand Email template. You can use {称呼} (recipient's name), {主题} (subject), {发件人} (sender), {截止时间} (deadline), {原文} (original content) and {表格} (tables), or pick a saved template. Splits cannot include the original or its tables, because they may hold other people's data.
+Yes. Open an automation and edit it under "How the email is written", or ask AI to change it. You can use {称呼} (recipient's name), {主题} (subject), {发件人} (sender), {截止时间} (deadline), {原文} (original content) and {表格} (tables), or pick a saved template. Splits cannot include the original or its tables, because they may hold other people's data.
+
+### What about exceptions in an automation?
+Write them under "Special instructions" for that case, in your own words, such as "over 100,000, don't write it, remind me first" or "no attachments, body only". AI adjusts each draft accordingly and tells you what it could not do.
+To check the result first, click "Try with past emails". You can see exactly what each email would say, and no drafts are created.
+
+### Can it write a progress report on a schedule?
+Yes. At the top of Automations, switch to "On a schedule", pick a past report (yours or a colleague's) and choose how often. When it is due, MindDesk follows the format of the latest issue and summarises related mail from that period.
+Jot things down under Quick notes and they go into the next issue. Each issue waits for your review until you turn on "Send when written".
 
 ## Data and safety
 
@@ -120,4 +140,8 @@ Mail is forwarded, or split and sent, without confirmation only if you turn on A
 - Splitting is done by software and cannot be guaranteed to be right every time
 - A sender can be impersonated, and a matching subject will still be sent
 - Some companies forbid automatic sending, especially to outside addresses. Check the rules first
-MindDesk only handles mail that matches your keywords, never AI guesses, sends at most 100 emails a day, and only to recipients you have checked. If you change the recipients yourself, it keeps sending to the new ones once you save. Changing the condition or the email content, or letting AI make the change, means turning it on again. If a split contains unrecognised values, other people's data, mismatched row counts, a file that goes to everyone in full, or a new layout chosen by AI, the whole batch stays in drafts for you to check.
+MindDesk only handles mail that matches your keywords, never AI guesses, sends at most 100 emails a day, and only to recipients you have checked. If you change the recipients yourself, it keeps sending to the new ones once you save. Changing the condition or the email content, or letting AI make the change, means turning it on again. If a split contains unrecognised values, other people's data, mismatched row counts, a file that goes to everyone in full, or AI changes the split and the result differs, the whole batch stays in drafts for you to check.
+
+### Automatic sending is on. Why was nothing sent?
+Anything doubtful is kept as a draft. Open the automation: the drafts waiting for you are at the top, with the reason, file, sheet and row numbers. Click "Show these rows" to open the table with those rows highlighted.
+If it looks right, click Send. An owner guessed by AI only counts as approved after you send that part yourself. The same case will not stop again.

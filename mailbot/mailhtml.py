@@ -8,6 +8,7 @@ import html as _html
 import re
 from html.parser import HTMLParser
 
+from . import markup
 from .analyzer import HEADER_NEXT, HEADER_START, QUOTE_MARKERS
 
 KEEP = {"p", "br", "div", "span", "table", "thead", "tbody", "tfoot", "tr", "td", "th", "b", "strong", "i", "em", "u",
@@ -17,6 +18,21 @@ DROP_VOID = {"meta", "link", "img", "embed", "base", "input", "col", "area", "so
 DROP = {"script", "style", "head", "title", "meta", "link", "xml", "o:p", "noscript", "iframe", "object", "embed", "svg", "img"}
 BLOCK = {"p", "div", "tr", "li", "h1", "h2", "h3", "h4", "h5", "h6", "br", "table", "blockquote"}
 QUOTE_RE = [re.compile(p, re.I) for p in QUOTE_MARKERS]
+
+
+def _look(tag, d):
+    """写信的人特意标出来的：标黄、标红、缩进。只认出有没有、几级，原来的样式一概不带。"""
+    css = {k.strip().lower(): v.strip() for k, _, v in (x.partition(":") for x in (d.get("style") or "").split(";")) if v}
+    if tag in ("span", "b", "strong", "i", "em", "u"):
+        bg, ink = css.get("mso-highlight") or css.get("background-color") or css.get("background") or "", css.get("color") or d.get("color") or ""
+        c = [k for k, on in (("hl", bg and (markup._paint(bg) or markup._YELLOW.search(bg))), ("rtr", ink and markup._red(ink))) if on]
+        return f' class="{" ".join(c)}"' if c else ""
+    if tag in ("p", "div"):
+        m = (css.get("margin") or "").split()
+        left = markup._pt(css["margin-left"]) if "margin-left" in css else markup._pt(m[3]) if len(m) == 4 else 0
+        n = min(6, round((left + min(0, markup._pt(css.get("text-indent")))) / 21)) if left else 0
+        return f' data-l="{n}"' if n > 0 else ""
+    return ""
 
 
 class _San(HTMLParser):
@@ -70,6 +86,7 @@ class _San(HTMLParser):
         if tag in VOID:
             self.out.append(f"<{tag}>")
             return
+        a += _look(tag, d)
         self.out.append(f"<{tag}{a}>")
         self.stack.append(tag)
 

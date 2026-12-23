@@ -11,7 +11,7 @@ import re
 import threading
 import time
 
-from . import osutil
+from . import osutil, reason
 
 FIELDS = ("account", "mail", "sent_folder_id", "calendar_id")
 _ctx = threading.local()
@@ -194,7 +194,7 @@ ERR = {}                          # {邮箱: (时间, 原因)}：最近一次没
 
 def failed(b, e):
     from . import engine
-    ERR[key(b)] = (engine.now().isoformat(), str(e)[:200])
+    ERR[key(b)] = (engine.now().isoformat(), reason.why(e))
 
 
 def fine(b):

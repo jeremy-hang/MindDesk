@@ -7,7 +7,7 @@ import copy
 SERVER_KEYS = ("directory", "groups", "all_regions", "group_merge", "relay_cc_default", "split_memory",
                "boxes", "boxes_gone", "box_first", "box_name", "setup_done", "allow_send_after_confirm", "allow_auto_send", "learned_rules", "boards", "home", "sent_folder_id", "calendar_id", "account",
                "mail", "switch_from", "update", "scene", "tpl_by_scene", "lang", "signature_name", "signature_text",
-               "auto_rules", "auto_ignored", "scene_ai", "autostart", "labels_asked")
+               "auto_rules", "auto_ignored", "regulars", "scene_ai", "autostart", "labels_asked")
 SETTINGS_KEYS = ("ai", "my_role", "reply_templates", "low_priority_subjects", "summary_mail", "meeting_sync")
 
 DEFAULT_CONFIG = {

@@ -2,6 +2,7 @@
 
 运行：python3 run.py check
 """
+import sandbox  # noqa: F401  一定放第一行，见 sandbox.py
 import glob
 import json
 import os
@@ -554,10 +555,14 @@ class 后台写和停在原处(unittest.TestCase):
 
     def test_回顶部只有一个入口(self):
         """直接 scrollTo 到顶部、或者刷新时先清空列表，都会让页面跳走"""
-        rest = self.js.replace(self.part("let PY=0;", "addEventListener('scroll'"), "")
+        rest = self.js.replace(self.part("let PY=0;", "addEventListener('scroll'"), "").replace(self.part("function stay(fn)", "/* 整块重画前后"), "")
         self.assertEqual(self.part("function toTop()", "function keepPage").count("toTop()"), 1, "toTop 不能调用自己")
         self.assertNotRegex(rest, r"window\.scroll(To|By)?\(")
         self.assertNotIn("innerHTML=''", self.part("let WT=null", "/* 待办页「跟进」这一栏"))
+
+    def test_推迟中的_所有计数用同一个口径(self):
+        """以前首页「待办 2」「截止预警 3」：一个去掉了推迟的，一个没去"""
+        self.assertEqual(re.findall(r"D\.alerts\.(?:length|filter\(match)", self.js), [], "数个数、列清单都要先过 live()")
 
     def test_首页重画时先撑住高度(self):
         s = self.part("function homeDraw(", "\n")
@@ -1037,7 +1042,7 @@ class 待办和自动规则(unittest.TestCase):
                          [("江苏", ["1@test.cn"], ["x@test.cn"]), ("上海", ["s@test.cn"], [])])
         with mock.patch.object(forward, "prepare", return_value={"items": [dict(i, subject="s", body="b", files=[], skip=False, selected=True) for i in items],
                                                                   "ai_ready": False, "checks": [], "known": True}), \
-             mock.patch.object(forward, "create", side_effect=lambda mid, its: {"drafts": its, "skipped": [], "warnings": []}):
+             mock.patch.object(forward, "create", side_effect=lambda mid, its, **k: {"drafts": its, "skipped": [], "warnings": []}):
             r2 = engine.make_forward_drafts("m1", route)
             self.assertEqual([i["group"] for i in r2["drafts"]], ["江苏", "上海"])   # 扫描自动拆时用上
             self.assertTrue(r2["doubt"])                            # 信息不全就当有疑问，不直接发

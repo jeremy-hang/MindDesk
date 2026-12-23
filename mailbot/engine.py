@@ -13,7 +13,7 @@ import traceback
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 
-from . import accounts, mail, osutil
+from . import accounts, mail, osutil, reason
 from .analyzer import CAT_LABEL, SELF_SUBJECTS, analyze, clean_subject, forward_title, is_self_mail, strip_quoted
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -184,7 +184,7 @@ def secure_data_dirs():
             pass
 
 
-SWAP = ("state.json", "library.db", "library.db-wal", "library.db-shm", "kb", "chats.json")
+SWAP = ("state.json", "library.db", "library.db-wal", "library.db-shm", "kb", "chats.json", "boxlist.json")
 
 
 def account_key(cfg):
@@ -465,8 +465,9 @@ def sync_flags(days=7, extra_ids=(), out=None):
     for b, part in mail.split_ids(ids) if accounts.routed() else [(None, ids)]:
         try:
             got = {}
-            for i in range(0, len(part), 80):
-                got.update(mail.message_states(part[i:i + 80]))
+            step = getattr(mail.backend(b), "STATES_AT_ONCE", 80)
+            for i in range(0, len(part), step):
+                got.update(mail.message_states(part[i:i + step]))
         except Exception as e:
             log(f"读取 Outlook 旗标失败：{e}")
             continue
@@ -609,7 +610,7 @@ def daily_backup(keep=7):
     return dst
 
 
-CACHE_DIRS = ("拆分", "转换", "核对", "正文图片")         # 都能用原件或原邮件重新生成
+CACHE_DIRS = ("拆分", "转换", "核对", "草稿", "正文图片")         # 都能用原件或原邮件重新生成
 
 
 def folder_size(p):
@@ -805,7 +806,7 @@ def scan(full=False, progress=None, dry_run=False, auto=False):
     try:
         return _scan(full, progress, dry_run, auto)
     except Exception as e:
-        SCAN_STATUS["last_error"] = str(e)
+        SCAN_STATUS["last_error"] = reason.why(e)
         log("扫描出错：" + traceback.format_exc())
         raise
     finally:
@@ -946,6 +947,64 @@ def _retry_ai(cfg, created_ids, limit=40):
     if n:
         log(f"AI 恢复，补分类 {n} 封")
     return n
+
+
+def _retry_topics(cfg, created_ids, auto_forward, starred, recent_cut, skip=()):
+    """AI 没回应时没判断出来的邮件：再问一次，符合哪条自动化就照着做。太久以前的、你已经处理过的不再动。skip：这次刚收到的，等下次。"""
+    from . import autorules, learn, topics
+    st = load_state()
+    ids = [i for i, r in st["messages"].items() if r.get("topic_miss") and i not in skip]
+    if not ids:
+        return 0
+    drop, ms, boxes = [], [], {}
+    for i in ids:
+        r = st["messages"][i]
+        td = st["todos"].get(r.get("todo_id") or "")
+        if r["time"] < recent_cut or r.get("manual_done") or r.get("actions") or r.get("ol_replied") or r.get("ol_forwarded") or (td and td["status"] == "done"):
+            drop.append(i)
+            continue
+        bc = accounts.seen_by(r, cfg)
+        try:
+            body = mail.read_body(i, 3000)
+        except Exception as e:
+            if type(e).__name__ == "Blocked":
+                raise
+            log(f"补判断自动化时有一封读不了（编号 {i}）：{e}")
+            continue
+        me = bc["account"].lower()
+        boxes[i] = bc
+        ms.append(dict(_msg_of(r), body=body, attachments=r.get("attachments") or [], to=[me] if r.get("to_me") else [], cc=[me] if r.get("cc_me") else []))
+    hits, missed = topics.match(cfg, ms)
+    got = {}
+    for m in ms:
+        if m["id"] in hits:
+            r, why, gs = hits[m["id"]]
+            res = analyze(m, boxes[m["id"]])
+            learn.apply(res, {"category": topics.todo(cfg, r, gs)[0], "example": topics.title(r)}, m, cfg)
+            if res.get("forward"):
+                res["forward"]["groups"] = topics.groups_of(cfg, r, gs) or res["forward"]["groups"]
+            ev = f"符合自动化「{topics.title(r)}」" + (f"：{why}" if why else "")
+            res["evidence"], res["reason"] = [ev] + (res.get("evidence") or [])[1:3], ev
+            got[m["id"]] = (m, res, r, gs)
+    with _lock:
+        st = load_state()
+        for i in drop + [m["id"] for m in ms if m["id"] not in missed]:
+            rec = st["messages"].get(i)
+            if not rec or not rec.pop("topic_miss", None) or i not in got:
+                continue
+            m, res, rule, gs = got[i]
+            _reapply(st, rec, m, res, created_ids)
+            rec["ai_rule"] = rule["id"]
+            td = st["todos"].get(rec.get("todo_id") or "")
+            if td and topics.todo(cfg, rule, gs)[1]:
+                td["star"] = True
+                starred.append((rule["id"], td["id"], td["title"], i))
+            if topics.writes(cfg, rule, gs):
+                auto_forward.append((i, dict(rule, hit=gs), m["subject"]))
+        save_state(st)
+    if got:
+        log(f"AI 恢复，补做按内容的自动化 {len(got)} 封")
+    return len(got)
 
 
 def late_list(st):
@@ -1156,6 +1215,27 @@ def _scan(full, progress, dry_run=False, auto=False):
                     except Exception as e:
                         log(f"AI 判断自动化失败，只按关键词：{e}")
                         ai_hits = {}
+                # 按内容认的：不管谁发来的，讲的是哪个分组、哪类事，就归到哪条
+                topic_hits, missed = {}, []
+                if ordered and not first_run and not dry_run:
+                    try:
+                        from . import autorules, learn, topics
+                        left = [m for m in ordered if m["id"] not in ai_hits and not autorules.match(cfg, m)]
+                        topic_hits, missed = topics.match(cfg, left)
+                        for m, res in zip(ordered, results):
+                            if m["id"] in topic_hits:
+                                r, why, gs = topic_hits[m["id"]]
+                                learn.apply(res, {"category": topics.todo(cfg, r, gs)[0], "example": topics.title(r)}, m, cfg)
+                                if res.get("forward"):
+                                    res["forward"]["groups"] = topics.groups_of(cfg, r, gs) or res["forward"]["groups"]
+                                ev = f"符合自动化「{topics.title(r)}」" + (f"：{why}" if why else "")
+                                res["evidence"], res["reason"] = [ev] + (res.get("evidence") or [])[1:3], ev
+                        if missed:
+                            from . import notices
+                            notices.safe("remind", f"AI 没有回应，有 {len(missed)} 封新邮件还没按内容判断要不要自动处理，下次同步会再试", {}, key=f"topic:{today}")
+                    except Exception as e:
+                        log(f"按内容判断自动化失败：{e}")
+                        topic_hits = {}
                 with _lock:
                     st = load_state()
                     for m, res in zip(ordered, results):
@@ -1169,6 +1249,8 @@ def _scan(full, progress, dry_run=False, auto=False):
                                    todo_id=None)
                         if res.get("ai_failed"):
                             rec["ai_failed"] = True                 # 连不上 AI 时先用规则分的，下次扫描再补
+                        if m["id"] in missed:
+                            rec["topic_miss"] = True                # 该不该自动处理还没判断出来，下次再问
                         if m.get("unreadable"):                     # 正文读不到：照样收下，写明原因，提醒你去看
                             rec["unreadable"] = str(m["unreadable"])[:200]
                             rec["snippet"] = m["body"][:400]
@@ -1180,7 +1262,13 @@ def _scan(full, progress, dry_run=False, auto=False):
                         if m.get("sender", "").lower() not in accounts.mine(cfg):
                             try:
                                 from . import waits
-                                if waits.match_replies(st, [m]):
+                                n_in = waits.match_replies(st, [m])
+                                if rec.pop("ack", None):
+                                    rec["category"] = "fyi"
+                                    rec["reason"] = "对方说收到了，表还没交，接着在「跟进」里等"
+                                    rec["evidence"] = [rec["reason"]]
+                                    res = dict(res, todo=None, category="fyi")
+                                elif n_in or rec.get("reply_to_wait"):
                                     # 你在等的回信：在「等待回复」里打勾就够了，不再单独生成待办
                                     ws = st["waits"].get(rec.get("reply_to_wait") or "") or {}
                                     rec["category"] = "fyi"
@@ -1204,20 +1292,25 @@ def _scan(full, progress, dry_run=False, auto=False):
                                 if first_run and m["time"] < old_cut:
                                     td["status"] = "suspected"
                                     td["suspect_reason"] = "首次导入的历史邮件（超过 7 天），请确认是否已经处理"
-                            from . import autorules
-                            rule = None if first_run else (autorules.match(cfg, m) or (ai_hits.get(m["id"]) or (None,))[0])
-                            if rule and m["id"] in ai_hits:
+                            from . import autorules, topics
+                            rule = None if first_run else (autorules.match(cfg, m) or (ai_hits.get(m["id"]) or topic_hits.get(m["id"]) or (None,))[0])
+                            if rule and (m["id"] in ai_hits or m["id"] in topic_hits):
                                 rec["ai_rule"] = rule["id"]
-                            if rule and rule.get("action") == "star" and is_new:
+                            if rule and is_new and (rule.get("action") == "star" or rule.get("action") == "to_group" and topics.todo(cfg, rule, topic_hits[m["id"]][2])[1]):
                                 td["star"] = True                       # 你设的自动化：这类邮件一来就标重点
                                 starred.append((rule["id"], td["id"], td["title"], m["id"]))
                             if res["category"] == "forward":
                                 td["forward_msg"] = m["id"]
                                 td["forward_groups"] = res["forward"]["groups"]
-                                frule = rule if rule and rule.get("action", "split") in ("split", "forward_to") else None
+                                frule = rule if rule and rule.get("action", "split") in ("split", "forward_to", "to_group") else None
+                                if frule and frule.get("action") == "to_group":
+                                    frule = dict(frule, hit=topic_hits[m["id"]][2])
                                 if ((cfg.get("auto_create_forward_drafts") or frule) and not first_run and m["time"] >= recent_cut
                                         and not m.get("forwarded") and not m.get("unreadable")):
                                     auto_forward.append((m["id"], frule, m["subject"]))
+                            elif (rule and rule.get("action") == "to_group" and m["id"] in topic_hits and topics.writes(cfg, rule, topic_hits[m["id"]][2])
+                                  and m["time"] >= recent_cut and not m.get("replied") and not m.get("unreadable")):
+                                auto_forward.append((m["id"], dict(rule, hit=topic_hits[m["id"]][2]), m["subject"]))      # 只要写回复的，不归「需要转发」
                     save_state(st)
                 oldest = dt.datetime.fromisoformat(min(m["time"] for m in batch))
                 covered = (now() - oldest).total_seconds() / 86400
@@ -1245,6 +1338,10 @@ def _scan(full, progress, dry_run=False, auto=False):
             _retry_ai(cfg, created_ids)
         except Exception as e:
             log(f"补做 AI 分类失败：{e}")
+        try:
+            _retry_topics(cfg, created_ids, auto_forward, starred, recent_cut, {m["id"] for m in all_new})
+        except Exception as e:
+            log(f"补做按内容的自动化失败：{e}")
     # 新来的会议纪要存一份全文到「资料」（不随邮件记录清理）
     if not dry_run:
         try:
@@ -1328,52 +1425,22 @@ def _scan(full, progress, dry_run=False, auto=False):
         if tid in st["todos"]:
             manual._calendar_follow(st["todos"][tid], cfg, True)
 
+    if not dry_run and any(w.get("collect") and w.get("status") == "open" for w in (st.get("waits") or {}).values()):
+        from . import collect
+        try:
+            collect.sweep()                                # 发出去要填的表：谁交了、收齐了没有
+        except Exception as e:
+            log(f"收表处理失败：{e}")
+        now_ = load_state()["messages"]
+        auto_forward = [x for x in auto_forward if not (now_.get(x[0]) or {}).get("reply_to_wait")]        # 认出来是同事代交的表：不能再当新邮件拆一遍
     drafts = 0
-    from . import autorules, notices
+    from . import autorules, notices, topics
     from .analyzer import clean_subject as _cs
     for rid, tid, title, smid in starred:                  # 存好待办以后再记，免得和上面写入的数据互相覆盖
         autorules.ran(rid, 0, smid)
         notices.safe("remind", f"按你设的自动化，把「{title[:30]}」加进待办并标为重点", {"todo": tid}, key=f"star:{tid}")
     for mid, rule, subj in auto_forward:
-        rid = rule and rule["id"]
-        why = "按你设的自动化" if rid else "按「要转发的邮件自动写好草稿」"
-        try:
-            SCAN_STATUS.update(msg="正在生成转发草稿……", writing=True)      # 写草稿时退出会留下重复的草稿，退出前等它写完这一件
-            r = autorules.forward_to(mid, rule) if rule and rule.get("action") == "forward_to" else make_forward_drafts(mid, (rule or {}).get("route"), (rule or {}).get("tpl") or "")
-            n = len({d.get("draft_id") for d in r.get("drafts", [])})
-            drafts += len(r.get("drafts", []))
-            if rid:
-                autorules.ran(rid, n, mid)
-            sent, left, note, whole = [], [], "", bool(rule) and rule.get("action") == "forward_to"
-            if n and rule and autorules.sends(load_config(), rule):
-                from . import compose
-                try:
-                    if r.get("doubt", "没有核对过"):
-                        raise ValueError(r.get("doubt") or "没有核对过")
-                    sent, left = compose.send_auto(mid, rid, [{"draft_id": d["draft_id"], "group": "" if whole else d["group"]} for d in r["drafts"]])
-                    note = left[0][1] if left else ""
-                except Exception as e:
-                    note = str(e)[:90]
-                    log(f"没有自动发出 {mid}：{e}")
-            names = r["drafts"][0]["group"] if whole and n else "、".join(sent)
-            go = {"mid": mid, "tab": "split"}
-            if sent and not left:
-                notices.safe("system", f"{why}，已把「{_cs(subj)[:30]}」" + (f"转发给 {names[:40]}" if whole else f"拆成 {len(sent)} 份发出：{names[:80]}"), go, key=f"fwd:{mid}", popup=True)
-            elif sent:
-                notices.safe("confirm", f"「{_cs(subj)[:30]}」已自动发出 {len(sent)} 份，还有 {len(left)} 份等你确认：{'、'.join(g for g, _ in left)[:40]}，{note}", go, key=f"fwd:{mid}", popup=True)
-            elif note:
-                notices.safe("confirm", f"「{_cs(subj)[:30]}」没有自动发出，草稿在草稿箱：{note}", go, key=f"fwd:{mid}", popup=True)
-            elif n and rule and rule.get("action") == "forward_to":
-                notices.safe("confirm", f"{why}写好了「{_cs(subj)[:30]}」的转发草稿，检查后再发送", {"mid": mid, "tab": "split"}, key=f"fwd:{mid}", popup=True)
-            elif n:
-                notices.safe("confirm", f"{why}拆好了「{_cs(subj)[:30]}」：{n} 封草稿在草稿箱，检查后再发送", {"mid": mid, "tab": "split"}, key=f"fwd:{mid}", popup=True)
-            else:
-                notices.safe("system", f"{why}处理「{_cs(subj)[:30]}」时没拆出能发的草稿，请打开看看", {"mid": mid, "tab": "split"}, key=f"fwd:{mid}")
-        except Exception as e:
-            log(f"生成转达草稿失败 {mid}：{e}")
-            notices.safe("system", f"{why}自动拆分「{_cs(subj)[:30]}」没成功：{str(e)[:60]}", {"mid": mid, "tab": "split"}, key=f"fwd:{mid}")
-        finally:
-            SCAN_STATUS["writing"] = False
+        drafts += auto_forward_one(mid, rule, subj)
 
     if not dry_run:
         try:
@@ -1394,7 +1461,7 @@ def _scan(full, progress, dry_run=False, auto=False):
     SCAN_STATUS["pct"] = 100
     SCAN_STATUS["finished"] = now().isoformat()
     if errs:
-        SCAN_STATUS["last_error"] = "；".join(f"{accounts.name(b)} 没收到：{e}" for b, e in errs) + "。其他邮箱已收好"
+        SCAN_STATUS["last_error"] = "；".join(f"{accounts.name(b)} 没收到：{reason.why(e)}" for b, e in errs) + "。其他邮箱已收好"
     SCAN_STATUS["msg"] = (f"完成：新邮件 {new_count} 封，新待办 {len(created_ids)} 条，"
                           f"写入日历 {events} 条，生成草稿 {drafts} 封")
     return summary
@@ -1415,22 +1482,76 @@ def _prune(st, cfg):
 
 
 # ---------------- 转达草稿 ----------------
-def text_to_html(text):
-    """把纯文本正文转成邮件 HTML：段落之间只留一个正常间距，不会出现大片空白。"""
-    text = (text or "").replace("\r", "").strip()
-    text = re.sub(r"[ \t]+\n", "\n", text)
-    paras = [p.strip() for p in re.split(r"\n\s*\n", text) if p.strip()]
-    out = []
-    for p in paras:
-        out.append("<p style='margin:0 0 10px;line-height:1.7'>" + "<br>".join(html.escape(l) for l in p.split("\n")) + "</p>")
-    return ("<div style='font-family:\"PingFang SC\",\"Microsoft YaHei\",微软雅黑,sans-serif;font-size:14px;color:#222'>"
-            + "".join(out) + "</div>")
+def text_to_html(text, style=None):
+    """正文转成邮件 HTML。加粗、标黄、表格这些格式写法见 markup.py；style：照以前某封邮件的样子排。"""
+    from . import markup
+    return markup.to_html(text, style)
 
 
-def make_forward_drafts(msg_id, route=None, tpl=""):
-    """定时扫描自动生成：默认正文 + 默认附件（只存草稿箱）。route：自动化里单独改过的收件人；tpl：自动化里设的邮件模板。"""
+def auto_forward_one(mid, rule, subj):
+    """按自动化处理一封新邮件：写草稿、能直接发的发出去、发不了的把原因记下来并告诉你。返回写了几封草稿。"""
+    from . import autorules, notices, topics
+    from .analyzer import clean_subject as _cs
+    made = 0
+    rid = rule and rule["id"]
+    why = "按你设的自动化" if rid else "按「要转发的邮件自动写好草稿」"
+    try:
+        SCAN_STATUS.update(msg="正在生成转发草稿……", writing=True)      # 写草稿时退出会留下重复的草稿，退出前等它写完这一件
+        by_topic = bool(rule) and rule.get("action") == "to_group"
+        r = topics.drafts(mid, rule, rule["hit"]) if by_topic else autorules.forward_to(mid, rule) if rule and rule.get("action") == "forward_to" else make_forward_drafts(mid, (rule or {}).get("route"), (rule or {}).get("tpl") or "")
+        n = len({d.get("draft_id") for d in r.get("drafts", [])})
+        made = len(r.get("drafts", []))
+        if rid:
+            autorules.ran(rid, n, mid)
+        sent, left, note, whole = [], [], "", bool(rule) and rule.get("action") == "forward_to"
+        if n and rule and autorules.sends(load_config(), rule):
+            from . import compose
+            try:
+                if r.get("doubt", "没有核对过"):
+                    raise ValueError(r.get("doubt") or "没有核对过")
+                sent, left = compose.send_auto(mid, rid, [{"draft_id": d["draft_id"], "group": "" if whole else d["group"]} for d in r["drafts"]])
+                note = left[0][1] if left else ""
+            except Exception as e:
+                note = reason.why(e)
+                log(f"没有自动发出 {mid}：{e}" + "".join(f"；{autorules.at(w)}" for w in r.get("where") or []))
+            autorules.noted(mid, note, r.get("where") if not sent else (), left, missed=r.get("missed"), then=r.get("next") if note else "")
+        elif n:
+            autorules.noted(mid, "", missed=r.get("missed"))
+        names = r["drafts"][0]["group"] if whole and n else "、".join(sent)
+        go = {"mid": mid, "tab": "split"}
+        miss = r.get("missed") or {}
+        less = f"。还有 {len(miss)} 份没写草稿：" + "；".join(f"{g}，{w}" for g, w in list(miss.items())[:3]) if miss and n else ""
+        if by_topic:
+            gs, extra = "、".join(dict.fromkeys(d["group"] for d in r["drafts"])), f"。{r['note']}" if r.get("note") else ""
+            notices.safe("confirm" if n else "remind" if r.get("hold") else "system", f"「{_cs(subj)[:30]}」符合{gs or '、'.join(rule['hit'])}，" + (f"写好了 {n} 封草稿，检查后再发送{extra}" if n else f"没有写草稿{extra}"),
+                         go, key=f"fwd:{mid}", popup=bool(n or r.get("hold")))
+        elif sent and not left:
+            notices.safe("system", f"{why}，已把「{_cs(subj)[:30]}」" + (f"转发给 {names[:40]}" if whole else f"拆成 {len(sent)} 份发出：{names[:80]}") + less, go, key=f"fwd:{mid}", popup=True)
+        elif sent:
+            notices.safe("confirm", f"「{_cs(subj)[:30]}」已自动发出 {len(sent)} 份，还有 {len(left)} 份等你确认：{'、'.join(g for g, _ in left)[:40]}，{note}{less}", go, key=f"fwd:{mid}", popup=True)
+        elif note:
+            notices.safe("confirm", f"「{_cs(subj)[:30]}」没有自动发出，草稿在草稿箱：{note}" + (f"（{autorules.at(r['where'][0])}）" if r.get("where") else "") + less, go, key=f"fwd:{mid}", popup=True)
+        elif n and rule and rule.get("action") == "forward_to":
+            notices.safe("confirm", f"{why}写好了「{_cs(subj)[:30]}」的转发草稿，检查后再发送", {"mid": mid, "tab": "split"}, key=f"fwd:{mid}", popup=True)
+        elif n:
+            notices.safe("confirm", f"{why}拆好了「{_cs(subj)[:30]}」：{n} 封草稿在草稿箱，检查后再发送{less}", {"mid": mid, "tab": "split"}, key=f"fwd:{mid}", popup=True)
+        else:
+            no = "；".join(str(x) for x in [r.get("error"), *(r.get("warnings") or []), *(r.get("skipped") or [])] if x)[:200] or "没有写出草稿，请打开这封邮件手动拆分"
+            autorules.noted(mid, no, fail=True)
+            notices.safe("system", f"{why}处理「{_cs(subj)[:30]}」时没拆出能发的草稿：{no}", {"mid": mid, "tab": "split"}, key=f"fwd:{mid}")
+    except Exception as e:
+        log(f"生成转达草稿失败 {mid}：{type(e).__name__} {e}")
+        autorules.noted(mid, reason.why(e), fail=True)
+        notices.safe("system", f"{why}自动拆分「{_cs(subj)[:30]}」没成功：{reason.why(e)}", {"mid": mid, "tab": "split"}, key=f"fwd:{mid}")
+    finally:
+        SCAN_STATUS["writing"] = False
+    return made
+
+
+def make_forward_drafts(msg_id, route=None, tpl="", only=None, skip=(), tweak=None):
+    """定时扫描自动生成：默认正文 + 默认附件（只存草稿箱）。route：自动化里单独改过的收件人；tpl：自动化里设的邮件模板；only：只写给这几个分组。"""
     from . import forward
-    return forward.auto(msg_id, route, tpl)
+    return forward.auto(msg_id, route, tpl, only, skip, tweak)
 
 
 def backfill_evidence():
@@ -1559,7 +1680,7 @@ def reclassify(days=7, since=None):
         log("AI 重新分类：" + json.dumps(stats, ensure_ascii=False))
         return stats
     except Exception as e:
-        SCAN_STATUS["last_error"] = str(e)
+        SCAN_STATUS["last_error"] = reason.why(e)
         log("AI 重新分类出错：" + traceback.format_exc())
         raise
     finally:
@@ -1722,7 +1843,11 @@ def mark_draft_sent(draft_id, via="system"):
                 a["state"] = "sent"
                 a["sent_time"] = now().isoformat()
                 a["via"] = via
+                gs = a.get("groups") or []
         save_state(st)
+        if rec.get("split_learn"):
+            from . import forward
+            forward.approve(mid, gs)
         return mid
 
 
@@ -1761,6 +1886,34 @@ def fix_asof_deadlines():
                 td.setdefault("log", []).append({"time": now().isoformat(timespec="seconds"), "text": "去掉了误判的截止时间（原文说的是数据统计日期）"})
         st["asof_fixed"] = True
         save_state(st)
+
+
+def fix_midnight_deadlines():
+    """以前 AI 只给了日期、没给钟点的，截止时间存成了当天 0 点，当天一早就算逾期：改成原文说的钟点，没说就 18:00（只做一次）。"""
+    from . import manual
+    from .dates import ai_time
+    moved = []
+    with _lock:
+        st = load_state()
+        if st.get("midnight_fixed"):
+            return
+        for td in st["todos"].values():
+            if td.get("manual") or td.get("deadline_mine") or td["status"] == "done" or not str(td.get("deadline") or "")[10:].startswith("T00:00"):
+                continue
+            new = ai_time(td["deadline"], td.get("deadline_text")).isoformat()
+            if new != td["deadline"]:
+                td["deadline"] = new
+                td.setdefault("log", []).append({"time": now().isoformat(timespec="seconds"), "text": f"原文没说几点，截止时间改成当天 {new[11:16]}"})
+                if td.get("event_id"):
+                    moved.append(dict(td))
+        st["midnight_fixed"] = True
+        save_state(st)
+    cfg = load_config()
+    for td in moved:                                       # 写进日历的那条跟着挪
+        try:
+            manual._calendar_follow(td, cfg, True)
+        except Exception as e:
+            log(f"日历事项没有跟着改时间：{e}")
 
 
 def migrate_actions():
@@ -1823,7 +1976,7 @@ def sync_status(sent_msgs=None, days=7, out_flags=None):
                 st2 = load_state()
                 for d in new_pending:
                     if not ex.get(str(d), True) and d in st2.get("new_mails", {}):
-                        st2["new_mails"][d]["sent"] = True          # 草稿箱里没了：你在 Outlook 里发出了
+                        st2["new_mails"][d].update(sent=True, sent_time=now().isoformat())          # 草稿箱里没了：你在 Outlook 里发出了
                 save_state(st2)
         except Exception as e:
             log(f"检查新邮件草稿失败：{e}")
@@ -1850,6 +2003,7 @@ def sync_status(sent_msgs=None, days=7, out_flags=None):
             if rec and (rec.get("ol_replied"), rec.get("ol_forwarded")) != (r, f):
                 rec["ol_replied"], rec["ol_forwarded"] = r, f
                 changed += 1
+        seen = []                                         # 你在 Outlook 里自己发出去的：这次的拆法算认可了
         for mid, a0 in pending:
             if gone.get(str(a0["draft_id"]), True):
                 continue  # 还在草稿箱
@@ -1867,9 +2021,15 @@ def sync_status(sent_msgs=None, days=7, out_flags=None):
                 a["via"] = "outlook"
                 if hit:
                     a["sent_time"] = hit[0]["time"]
+                    if rec.get("split_learn"):
+                        seen.append((mid, a.get("groups") or []))
                 changed += 1
         if changed:
             save_state(st)
+        if seen:
+            from . import forward
+            for mid, gs in seen:
+                forward.approve(mid, gs)
     return changed
 
 

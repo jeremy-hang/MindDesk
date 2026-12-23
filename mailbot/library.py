@@ -128,7 +128,7 @@ def sent_card(msg, cfg, source="scan"):
                   and not re.match(r"^(各位|大家|您好|你好|Hi|Dear|.{0,8}[:：，,]$)", ln.strip(), re.I)), "")
     return {"id": str(msg["id"]), "time": msg["time"], "subject": msg.get("subject", ""), "sender": me,
             "sender_name": cfg.get("my_name") or "我", "category": "sent", "priority": 3,
-            "summary": (first or msg.get("subject", ""))[:120], "recipients": _names(to, cfg)[:12],
+            "summary": (first or msg.get("subject", ""))[:120], "recipients": _names(to, cfg)[:200],
             "attachments": real_attachments(msg.get("attachments") or []), "body": body, "engine": "rules",
             "enriched": False, "source": source}
 
@@ -299,6 +299,63 @@ def search(q="", days=None, category="", sender="", limit=20, with_body=False):
         return s
     rows = sorted(rows, key=lambda r: (score(r), r["time"]), reverse=True)[:int(limit)]
     return [_out(r, with_body) for r in rows]
+
+
+def like(text, limit=20, sent=None, since="", until="", who="", skip=()):
+    """和一段话讲的是同一件事的邮件，最像的在前（全文索引算好的相关度，几千封里找一次几毫秒）。
+    sent：True 只看自己发出的，False 只看收到的；who：只看这个人发来的（或发给这个人的）。每条带 score，越大越像。"""
+    g = []
+    for w in re.split(r"[\W_]+", text or ""):
+        g += [w[i:i + 3] for i in range(len(w) - 2)]
+    g = list(dict.fromkeys(g))[:300]
+    where, args = ["c.category != 'low'"], []
+    if sent is not None:
+        where.append("c.category = 'sent'" if sent else "c.category != 'sent'")
+    for sign, v in ((">=", since), ("<=", until)):
+        if v:
+            where.append(f"c.time {sign} ?")
+            args.append(v)
+    if who:
+        where.append("(CASE WHEN c.category = 'sent' THEN c.recipients ELSE c.sender_name || ' ' || c.sender END) LIKE ?")
+        args.append(f"%{who}%")
+    if skip:
+        where.append(f"c.id NOT IN ({','.join('?' * len(skip))})")
+        args += [str(x) for x in skip]
+    c = _conn()
+    try:
+        if g:
+            rows = c.execute("SELECT c.*, -bm25(cards_fts, 0, 6, 2, 3, 3, 3, 1) AS score FROM cards_fts f JOIN cards c ON c.id = f.id WHERE cards_fts MATCH ? AND "
+                             + " AND ".join(where) + " ORDER BY score DESC LIMIT ?", [" OR ".join(f'"{x}"' for x in g), *args, int(limit)]).fetchall()
+        else:
+            rows = c.execute("SELECT c.*, 0 AS score FROM cards c WHERE " + " AND ".join(where) + " ORDER BY c.time DESC LIMIT ?", [*args, int(limit)]).fetchall()
+    finally:
+        c.close()
+    return [_long(r, r["score"]) for r in rows]
+
+
+def _long(r, score=0):
+    """带正文、是不是自己发的、发件邮箱。写信找资料都用这一种。"""
+    return dict(_out(r, body=True), score=score, email=(r["sender"] or "").lower(), mine=r["category"] == "sent")
+
+
+def many(ids):
+    """按编号取几封，顺序不变，没有的跳过。"""
+    ids = [str(i) for i in ids or []][:200]
+    c = _conn()
+    try:
+        got = {r["id"]: _long(r) for r in c.execute(f"SELECT * FROM cards WHERE id IN ({','.join('?' * len(ids))})", ids)} if ids else {}
+    finally:
+        c.close()
+    return [got[i] for i in ids if i in got]
+
+
+def between(since, until, limit=1200):
+    """这段时间收到和发出的（低优先级的不算），新的在前，带正文。"""
+    c = _conn()
+    try:
+        return [_long(r) for r in c.execute("SELECT * FROM cards WHERE time >= ? AND time <= ? AND category != 'low' ORDER BY time DESC LIMIT ?", (since, until, limit))]
+    finally:
+        c.close()
 
 
 def related(grams_fn, qg, limit=10, days=400):

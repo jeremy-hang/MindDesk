@@ -4,7 +4,7 @@ import html
 import json
 import re
 
-from . import engine, llm, mail, memory
+from . import engine, llm, mail, memory, reason
 from .analyzer import CAT_LABEL
 from .briefing import KIND_LABEL, build, due_label, eff_deadline, fmt_dl
 
@@ -180,7 +180,7 @@ def render(cfg, d, mails, now, w, model="", web=False):
     # 指标
     tiles = [("已逾期", s["overdue"], C["red"]), ("今天到期", s["today"], C["orange"]),
              (f"{cfg.get('deadline_warn_days', 7)}天内到期", s["soon"], C["amber"]),
-             ("待转发", s["forward"], C["blue"]), ("未完成", s["open"], C["ink"])]
+             ("待转发", s["forward"], C["blue"]), ("进行中", s["active"], C["ink"])]
     out.append("<tr><td style='padding:20px 20px 0'><table width='100%' cellpadding='0' cellspacing='8'><tr>")
     for name, n, col in tiles:
         out.append(f"<td width='20%' style='background:{C['bg']};border-radius:12px;padding:14px 12px;text-align:center'>"
@@ -300,7 +300,7 @@ def generate(save_draft=False, send_mail=False):
             w = ai_write(cfg, d, mails, now)
             model = ai.get("name") or ai.get("model", "")
         except Exception as e:
-            err = str(e)[:120]
+            err = reason.why(e)
             w = rule_write(d, mails, now)
     else:
         w = rule_write(d, mails, now)
@@ -326,7 +326,7 @@ def generate(save_draft=False, send_mail=False):
             rec["sent"] = now.isoformat(timespec="seconds")
             engine.log(f"已用发信邮箱把每日总结发给自己：{subject}")
         except Exception as e:
-            rec["send_error"] = str(e)[:150]
+            rec["send_error"] = reason.why(e)
             engine.log(f"每日总结发送失败：{e}")
     with engine._lock:
         st = engine.load_state()
@@ -501,7 +501,7 @@ def generate_week(save_draft=False, send_mail=False):
             w = _norm(llm.ask_json(ai, prompt, max_tokens=16000, system=memory.block(prompt[-4000:]).strip() or None), WEEK_DICTS, WEEK_STRS, ("headline", "relay_note"))
             model = ai.get("name") or ai.get("model", "")
         except Exception as e:
-            err = str(e)[:120]
+            err = reason.why(e)
     key = "W-" + start.date().isoformat()
     rec = {"type": "week", "time": now.isoformat(timespec="seconds"), "model": model, "error": err, "content": w,
            "html": render_week(cfg, start, now, stats, done, d, relay, w, model, web=True),
@@ -514,7 +514,7 @@ def generate_week(save_draft=False, send_mail=False):
             mailer.deliver(cfg, subject, rec["mail_html"])
             rec["sent"] = now.isoformat(timespec="seconds")
         except Exception as e:
-            rec["send_error"] = str(e)[:150]
+            rec["send_error"] = reason.why(e)
     elif save_draft:
         rec["draft_id"] = mail.create_draft(subject, rec["mail_html"], [cfg["account"]], account=cfg["account"])
     with engine._lock:

@@ -60,11 +60,11 @@ async function sceneAiClick(){if(SC.ai)return sceneAi();const ms=((CFG||{}).ai||
   if(!(m.base_url&&m.api_key&&m.model)){toast('正在用的模型没有填完整：接口地址、API Key、模型名都要有',6000);return toModels()}
   if(!CFG.ai.enabled&&!await aiAskOn())return;await sceneAiSync();if(SC.ai)sceneAi()}
 async function sceneAi(){D.scene_ai_tip=false;if(SC)SC.tip=false;const mine=SCF={busy:true};sceneDraw();const r=await post('/api/scene/suggest',{});if(SCF!==mine)return;   // 等的时候取消了、又开了别的
-  if(!r.ok){SCF=null;sceneDraw();return toast(r.error||'没有成功，请再试一次',6000)}
+  if(!r.ok){SCF=null;sceneDraw();return toast(r.error,6000)}
   const x=r.result;x.tags.forEach(t=>t.on=true);SCF=x;sceneDraw();if(view!=='settings')toastGo('AI 推荐好了适合你的场景和分类',()=>goSet('场景与分类'))}
 /* 新建、换、删、导入场景都走这里 */
-async function sceneDo(path,body,ok){if(!await SETS.flush())return toast('上次的修改还没存上，请稍后再试',4000);if(SMISS.length)return toast('先把没填好的填完：'+SMISS[0][1],5000);   // 先存好没保存的，换场景重画页面时才不会丢
-  const r=await post(path,body);if(!r.ok){toast(r.error||'没有成功',5000);return}
+async function sceneDo(path,body,ok){if(!await SETS.flush())return toast('上次的修改还没存上'+SAVE_NO()+'，存上以后再点',4000);if(SMISS.length)return toast('先把没填好的填完：'+SMISS[0][1],5000);   // 先存好没保存的，换场景重画页面时才不会丢
+  const r=await post(path,body);if(!r.ok){toast(r.error,5000);return}
   SCF=null;sceneSettings(r);toast(ok+(r.tagged?`，最近的邮件里有 ${r.tagged} 封分到了新分类`:'，新邮件会按它来分'),5000);await load();if(typeof loadMails==='function')await loadMails();
   if(!SETS.dirty){CFG=null;await settingsView();const p=$('#scBox');if(p)setTo(p.closest('.panel'))}}
 function sceneUse(id){const p=SC.packs.find(x=>x.id===id);if(id!==SC.scene.id)return sceneDo('/api/scene/use',{id},`已换成「${p.name}」`)}

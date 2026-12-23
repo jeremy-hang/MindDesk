@@ -58,12 +58,13 @@ def build(st, cfg, now=None):
     nowiso = now.isoformat()
     is_snz = lambda t: (t.get("snooze_until") or "") > nowiso
     snoozed = [t for t in todos if t["status"] == "open" and is_snz(t)]
-    # 推迟中的仍然是待办：照常计数、照常进截止预警（7 天内到期 / 已逾期），只是排在同一组的后面
+    # 推迟中的：待办数、截止预警、待转发、待审批都先不算，到点一起回来；它们仍在各自那一类里（排最后），不会丢。
+    # 这样截止预警永远是「进行中」里的一部分，不会出现待办 2 件、截止预警 3 件
     active = [t for t in todos if t["status"] == "open"]
     alerts, forwards, mine, approves = [], [], [], []
     for t in active:
         d = _d(eff_deadline(t))
-        if d and (d < now or (d.date() - now.date()).days <= warn):
+        if d and not is_snz(t) and (d < now or (d.date() - now.date()).days <= warn):
             alerts.append(t)
         elif t["kind"] == "forward":
             forwards.append(t)
@@ -86,8 +87,8 @@ def build(st, cfg, now=None):
         "overdue": sum(1 for t in alerts if _d(eff_deadline(t)) < now),
         "today": sum(1 for t in alerts if _d(eff_deadline(t)).date() == now.date() and _d(eff_deadline(t)) >= now),
         "soon": sum(1 for t in alerts if _d(eff_deadline(t)).date() > now.date()),
-        "forward": sum(1 for t in active if t["kind"] == "forward"),
-        "approve": len(approves) + sum(1 for t in alerts if t["kind"] == "approve"),
+        "forward": sum(1 for t in active if t["kind"] == "forward" and not is_snz(t)),
+        "approve": sum(1 for t in active if t["kind"] == "approve" and not is_snz(t)),
         "suspected": len(suspected),
         "done_today": len(today_done),
         "snoozed": len(snoozed),

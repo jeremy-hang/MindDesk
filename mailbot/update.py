@@ -23,7 +23,7 @@ import urllib.parse
 import urllib.request
 import zipfile
 
-from . import REPO, __version__, engine, osutil
+from . import REPO, __version__, engine, osutil, reason
 
 API = "https://api.github.com"
 WEB = "https://github.com"
@@ -78,21 +78,9 @@ def _get(url, limit=3_000_000, wait=60, show=None, raw=None, accept="application
 def _reason(e):
     """没连上的原因，说成看得懂的话。"""
     e = e.reason if isinstance(e, urllib.error.URLError) and isinstance(getattr(e, "reason", None), Exception) else e
-    if isinstance(e, urllib.error.HTTPError):
-        return f"服务器返回错误 {e.code}"
     if isinstance(e, (json.JSONDecodeError, UnicodeError)):
         return "收到的不是更新信息，可能被公司网络拦下了"
-    if isinstance(e, ssl.SSLCertVerificationError):
-        return "网站证书没有通过核对，常见于公司的安全软件或代理"
-    if isinstance(e, socket.gaierror):
-        return "找不到服务器的地址"
-    if isinstance(e, (socket.timeout, TimeoutError)):
-        return "服务器没有回应，或者网速太慢"
-    if isinstance(e, ConnectionRefusedError):
-        return "连接被拒绝"
-    if isinstance(e, (ConnectionError, http.client.HTTPException, ssl.SSLError)):
-        return "连接中途被断开"
-    return str(e)[:100] or type(e).__name__
+    return reason.why(e)
 
 
 def _lines(info):

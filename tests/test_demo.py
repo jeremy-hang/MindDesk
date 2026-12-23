@@ -1,4 +1,5 @@
 """整套流程：启动演示模式（虚构邮箱），像页面一样通过接口走一遍。Mac 和 Windows 都跑，不联网、不碰真实数据。"""
+import sandbox  # noqa: F401  一定放第一行，见 sandbox.py
 import glob
 import json
 import os

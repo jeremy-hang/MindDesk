@@ -5,7 +5,7 @@
 import html as _html
 import re
 
-from . import engine, mail, mailhtml, waits, writer
+from . import engine, mail, mailhtml, markup, waits, writer
 from .analyzer import strip_quoted
 
 
@@ -22,9 +22,10 @@ def draft_text(draft_id):
         html, blocks = "", []
     if blocks:                                             # 表格不能当文字改：换成占位，存的时候原样放回去
         ctx = full[len(body):].strip() if full.startswith(body) else ""
-        return {"body": _text(html), "context": ctx[:4000], "keep": len(blocks)}
+        return {"body": _body(html), "context": ctx[:4000], "keep": len(blocks)}
     ctx = full[len(body):].strip() if full.startswith(body) else full.replace(body, "", 1).strip()
-    return {"body": body, "context": ctx[:4000], "keep": 0}
+    rich = markup.cut_quote(markup.from_html(html)[0])[0] if html else ""
+    return {"body": rich if markup.is_rich(rich) else body, "context": ctx[:4000], "keep": 0}
 
 
 _HOLD = re.compile(r"\{保留内容(\d+)\}")
@@ -39,10 +40,17 @@ def _text(h):
     return re.sub(r"\n{3,}", "\n\n", re.sub(r"[ \t]*\n[ \t]*", "\n", t)).strip()
 
 
+def _body(h):
+    """有加粗、标黄、层级的，连格式一起带出来改；平常的草稿还是普通文字。"""
+    t = markup.from_html(h)[0]
+    return t if markup.is_rich(t) else _text(h)
+
+
 REFINE_SYS = """你是{name}的邮件助理，帮他修改一封还没发出的邮件草稿。
 按他的要求改主题和正文，没让改的地方尽量保持原样；不编造事实和数字，不确定的地方用【】标出来让他补。
 正文里的 {{保留内容1}} 这类是原文的表格，原样留着，位置可以挪；正文保留原来的称呼和落款；不要写引用的历史邮件。
-只输出 JSON：{{"reply": "一两句话说明改了什么", "subject": "主题", "body": "正文（纯文本，换行用 \\n）"}}"""
+只输出 JSON：{{"reply": "一两句话说明改了什么", "subject": "主题", "body": "正文（换行用 \\n）"}}
+""" + markup.HOWTO.replace("{", "{{").replace("}", "}}") + "\n草稿里原来有的格式记号要保留。"
 
 
 def refine(history, subject, body, to_names=None, context="", files=None):
@@ -55,6 +63,8 @@ def refine(history, subject, body, to_names=None, context="", files=None):
            f"附件：{'、'.join(files or []) or '没有（正文不要提附件）'}\n当前主题：{subject}\n当前正文：\n{body[:6000] or '（还没写，按要求起草）'}"
            + (f"\n\n【下面引用的历史邮件，只作参考，不要写进正文】\n{context[:4000]}" if context else ""))
     j = writer.ask(ai, sys, ctx, "好的，要怎么改？", history, max_tokens=3000)
+    if j.get("answer"):
+        return {"reply": j["answer"], "subject": subject, "body": body}
     new = writer.tidy(j.get("body") or body)
     lost = [x[0] for x in _HOLD.finditer(body) if x[0] not in new]      # AI 漏掉的表格补回来
     return {"reply": str(j.get("reply") or "改好了").strip(),
@@ -74,7 +84,8 @@ def update_draft(draft_id, subject, body):
         blocks = quote_.parts(raw)[1]
         if any(not 0 < int(n) <= len(blocks) for n in _HOLD.findall(body)):
             raise ValueError("这封草稿刚在邮箱里改过，请重新打开再改")
-    html = "".join(blocks[int(x) - 1] if i % 2 else engine.text_to_html(x) if x.strip() else "" for i, x in enumerate(_HOLD.split(body)))
+    look = markup.from_html(raw)[1]                         # 字体、字号、标色照这封草稿原来的
+    html = "".join(blocks[int(x) - 1] if i % 2 else engine.text_to_html(x, look if markup.is_rich(body) else None) if x.strip() else "" for i, x in enumerate(_HOLD.split(body)))
     quote = "" if kept else mailhtml.sanitize(raw)["quote"]
     if kept:                                               # 原邮件按原格式保留，表格、图片、字体都不变
         html += kept

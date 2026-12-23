@@ -312,11 +312,16 @@ def recent_ids(folder_expr: str, n: int, start: int = 1):
     return [x.strip() for x in raw.split(",") if x.strip().isdigit()]
 
 
+_OLD = {}                        # {文件夹: {编号: 时间}}：读到过、但比要的范围还早的。记住它们，不然边界上那一批每次都要重读
+
+
 def iter_new(folder_expr: str, known: dict, days: float, max_body: int = 3000, with_body: bool = True, batch: int = 50):
     """最近 days 天里还没记录过的邮件，一批批给。known：{已有的邮件编号: 时间}。
 
     按编号比对，不看邮件时间：Outlook 断线后会把几小时前的邮件成批补下载回来，只看「上次扫描之后的邮件」会漏掉它们。"""
     cutoff, pos, step = (dt.datetime.now() - dt.timedelta(days=days)).isoformat(timespec="seconds"), 1, 200
+    old = _OLD.setdefault(folder_expr, {})
+    known = {**{i: t for i, t in old.items() if t <= cutoff}, **known}
     while True:
         ids = recent_ids(folder_expr, step, pos)
         for k in range(0, len(ids), batch):
@@ -327,7 +332,11 @@ def iter_new(folder_expr: str, known: dict, days: float, max_body: int = 3000, w
                 fresh = [m for m in msgs if m["id"] not in known and m["time"] > cutoff]
                 if fresh:
                     yield fresh
-                if any(m["time"] <= cutoff for m in msgs):
+                late = {m["id"]: m["time"] for m in msgs if m["time"] <= cutoff}
+                if late:
+                    if len(old) > 2000:
+                        old.clear()
+                    old.update(late)
                     return
             elif min(known[i] for i in part) <= cutoff:
                 return
@@ -423,11 +432,57 @@ def list_drafts(account: str, limit: int = 200):
 DELETED_FOLDERS = ("已删除邮件", "Deleted Items", "垃圾邮件", "Junk Email")
 
 
+STATES_AT_ONCE = 2000            # 一次可以交给 message_states 多少封（里面自己分批）
+
+
+def _inbox_states(want):
+    """收件箱里最近的这些邮件，一次把编号、已回复、已转发、旗标成批取回来：几百封不到一秒，逐封问要好几秒，还占着 Outlook。
+    取的过程中来了新邮件，前后就对不齐了：编号前后各取一次，不一样就不用这次的结果。"""
+    from . import accounts
+    box = inbox_expr(accounts.conf()["account"])
+    n = min(folder_count(box), max(200, len(want) * 2))
+    if n < 2:
+        return {}
+    r = f"messages 1 thru {n} of b"
+    out = _osa(f'''tell application "Microsoft Outlook"
+  set b to {box}
+  set fn to name of b
+  set a1 to id of {r}
+  set a2 to replied to of {r}
+  set a3 to forwarded of {r}
+  set a4 to todo flag of {r}
+  set a5 to id of {r}
+end tell
+set AppleScript's text item delimiters to ","
+return fn & linefeed & (a1 as string) & linefeed & (a2 as string) & linefeed & (a3 as string) & linefeed & (a4 as string) & linefeed & (a5 as string)''', timeout=120).splitlines()
+    if len(out) != 6 or out[1] != out[5]:
+        return {}
+    cols = [[x.strip() for x in ln.split(",")] for ln in out[1:5]]
+    if len({len(c) for c in cols}) != 1:
+        return {}
+    fn = out[0].strip()
+    return {i: {"replied": p == "true", "forwarded": f == "true", "flag": g, "folder": fn, "deleted": False} for i, p, f, g in zip(*cols) if i in want}
+
+
 def message_states(msg_ids):
     """批量查询原邮件的状态：{id: {replied, forwarded, flag, folder, deleted}}。
-    flag：not flagged / not completed（插了旗未完成）/ completed。找不到的 id 不在结果里。"""
-    if not msg_ids:
-        return {}
+    flag：not flagged / not completed（插了旗未完成）/ completed。找不到的 id 不在结果里。
+    先从收件箱成批取，不在收件箱里的（挪走了、删掉了、更早的）再逐封问。"""
+    ids, res = [str(int(i)) for i in msg_ids], {}
+    if len(ids) > 12:
+        try:
+            res = _inbox_states(set(ids))
+        except SafetyViolation:
+            raise
+        except Exception:                                  # 成批取不了：照旧逐封问
+            res = {}
+    rest = [i for i in ids if i not in res]
+    for i in range(0, len(rest), 80):
+        res.update(_states_one_by_one(rest[i:i + 80]))
+    return res
+
+
+def _states_one_by_one(msg_ids):
     ids = ", ".join(str(int(i)) for i in msg_ids)
     script = f'''
 tell application "Microsoft Outlook"

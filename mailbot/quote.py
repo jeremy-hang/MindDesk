@@ -10,7 +10,7 @@ import html as _html
 import os
 import re
 
-from . import engine, keepstyle, mail
+from . import engine, keepstyle, mail, markup
 
 MARK = "divRplyFwdMsg"        # 各家 Outlook 通用的「原邮件从这里开始」标记，改草稿时靠它原样保留下面的内容
 KEEP = "mdKeepBlock"          # 转达时放进正文的原文、表格：改草稿时按原样式放回去
@@ -44,7 +44,7 @@ def _load(email_id, fallback="", raw=None):
         engine.log(f"读取原邮件格式失败，改用纯文本：{e}")
         css, body, base = "", "", {}
     if not re.sub(r"(?s)<(?!img)[^>]+>|&nbsp;|\s", "", body):
-        body = engine.text_to_html(fallback)
+        body = markup.to_html(fallback, rich=False)          # 别人写的原文，照字面放
     try:
         return keepstyle.keep(css, body, base), css
     except Exception as e:                                 # 写法太怪、整理不了的：原样带上，不能因此转不出去

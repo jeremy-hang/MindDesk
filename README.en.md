@@ -78,6 +78,7 @@ Drafts made by automations wait in one place. Preview each one, then send them a
 - **Forwards that keep their format**: table colours, borders and widths stay the same; include the original or not, and give automatic forwards your own template
 - **AI writing**: drafts replies, forwards and reminders from the thread history, and learns your style and signature
 - **Reply tracking**: for mail you sent that needs an answer, shows who replied, who hasn't and what is overdue
+- **Collect filled-in sheets**: send each person their rows, tick replies off as they arrive, and put the answers back into the original sheet with formulas and formatting kept
 - **Calendar and meetings**: before a meeting it gathers recent mail and open tasks for the attendees; afterwards it turns notes into minutes and a follow-up email
 - **Reports**: daily summary, weekly report and minutes, built from the mail and tasks you pick
 - **Library**: mail, attachments and meeting notes become searchable records the assistant can cite

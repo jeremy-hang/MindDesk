@@ -9,7 +9,7 @@ import time
 import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from . import REPO, __version__, accounts, boards, engine, flow, mail, osutil, briefing, forward, assistant, llm, mailer, manual, memory, plugins, scenes
+from . import REPO, __version__, accounts, boards, engine, flow, mail, osutil, briefing, forward, assistant, llm, mailer, manual, memory, plugins, scenes, reason
 from .analyzer import forward_title, real_attachments
 
 STATIC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
@@ -199,19 +199,74 @@ def _p_notices(body):
     return {"result": notices.view()}
 
 
+def _timed(text):
+    from . import regular
+    return regular.is_timed(text)
+
+
+@route("/api/regular")
+def _p_regular(body):
+    """定期进展：到点照以前的格式写好一封。"""
+    from . import regular
+    op, rid = body.get("op"), str(body.get("id") or "")
+    r = None
+    if op == "plan":
+        r = regular.draft(body.get("text") or "", body.get("like") or [], body.get("base") if isinstance(body.get("base"), dict) else None)
+    elif op == "found":
+        r = regular.found()
+    elif op == "facts":
+        r = regular.facts(regular._like(body.get("ids")))
+    elif op == "same":
+        r = regular.same_people(str(body.get("mail") or ""))
+    elif op == "save":
+        r = regular.save(body.get("form") or {}, rid)
+    elif op == "switch":
+        r = regular.switch(rid, body.get("on") is True)
+    elif op == "delete":
+        r = regular.delete(rid)
+    elif op == "restore":
+        r = regular.restore(body.get("undo"))
+    elif op == "note":
+        r = regular.note(rid, body.get("text"))
+    elif op == "note_del":
+        r = regular.note_del(rid, str(body.get("note") or ""))
+    elif op == "note_back":
+        r = regular.note_back(rid, body.get("note"))
+    elif op == "write":
+        run = regular.write(rid, "hand", str(body.get("say") or "")[:2000], run_id=str(body.get("run") or ""))
+        r = {"run": run["id"], "say": run["say"]}
+    elif op == "run":
+        r = regular.open_run(rid, str(body.get("run") or ""))
+    elif op == "send":
+        r = regular.set_send(rid, body.get("on"))
+    elif op != "get":
+        raise ValueError("不认识的操作")
+    return {"result": r, "regulars": regular.view()}
+
+
 @route("/api/rules")
 def _p_rules(body):
     from . import autorules
     op = body.get("op")
     if op == "add":
         r = autorules.add(str(body.get("action") or ""), str(body.get("msg_id") or "") or None, body.get("sender") or "",
-                          body.get("keyword") or "", body.get("to") or [], cc=body.get("cc") or [], quote=body.get("quote") is True, tpl=body.get("tpl") or "")
+                          body.get("keyword") or "", body.get("to") or [], cc=body.get("cc") or [], quote=body.get("quote") is True, tpl=body.get("tpl") or "",
+                          about=body.get("about") or "", only=body.get("only") or [], learn_ids=body.get("learn") or [], found=body.get("found") if isinstance(body.get("found"), list) else None)
     elif op == "update":
         r = autorules.update(str(body.get("id") or ""), body.get("on"), bool(body.get("delete")))
     elif op == "find":
         r = autorules.find(str(body.get("msg_id") or ""))
+        r = r and dict(r, send=autorules.sends(engine.load_config(), r))
     elif op == "edit":
-        r = autorules.edit(str(body.get("id") or ""), body.get("keyword"), body.get("action"), body.get("to"), body.get("cc"), keep=body.get("keep"))
+        r = autorules.edit(str(body.get("id") or ""), body.get("keyword"), body.get("action"), body.get("to"), body.get("cc"), keep=body.get("keep"),
+                           about=body.get("about"), only=body.get("only"), sender=body.get("sender"), quote=body.get("quote"), learn_ids=body.get("learn"), tpl=body.get("tpl"), found=body.get("found") if isinstance(body.get("found"), list) else None)
+    elif op == "restore":
+        r = autorules.restore(body.get("undo"), str(body.get("id") or ""))
+    elif op == "facts":
+        from . import ways
+        r = ways.facts(ways.pick([str(i) for i in body.get("ids") or []][:ways.MOST]))
+    elif op == "tpl":
+        r = autorules.write_tpl(body.get("text") or "", body.get("tpl") or "", str(body.get("kind") or ""), [str(i) for i in body.get("learn") or []])
     elif op == "history":
         r = autorules.detail(str(body.get("id") or "") or None, str(body.get("sender") or ""), str(body.get("keyword") or ""),
                              str(body.get("action") or ""), body.get("to") or [], body.get("cc") or [])
@@ -230,10 +285,25 @@ def _p_rules(body):
         r = autorules.apply(str(body.get("id") or ""), body.get("changes") or {})
     elif op == "preview":
         r = autorules.match_preview(body.get("sender") or "", body.get("keyword") or "")
+    elif op == "try":
+        from . import topics, ways
+        ids = [str(i) for i in body.get("learn") or []][:ways.MOST]
+        r = topics.try_out(autorules.topic_rule("", body.get("about") or "", body.get("only") or [], quote=body.get("quote") is True, tpl=body.get("tpl") or "", learn_ids=[], strict=False), ids=[x["id"] for x in ways.pick(ids)])
+    elif op == "past":
+        from . import ways
+        r = ways.search(body.get("q") or "", who=str(body.get("who") or ""))
+    elif op == "alike":
+        from . import ways
+        r = ways.alike([str(i) for i in body.get("ids") or []][:ways.MOST])
+    elif op == "past_one":
+        from . import ways
+        r = ways.full(body.get("id"))
     elif op == "pattern":
         r = autorules.pattern(str(body.get("msg_id") or ""))
+    elif op == "ai" and body.get("timed") and not body.get("learn") and _timed(body.get("text")):
+        r = {"timed": True}                             # 说的是「到点写一封」：页面换到那一边接着整理
     elif op == "ai":
-        r = autorules.ai_draft(body.get("text") or "")
+        r = autorules.ai_draft(body.get("text") or "", body.get("learn") or [], body.get("base") if isinstance(body.get("base"), dict) else None, str(body.get("before") or ""))
     elif op == "accept":
         r = autorules.accept(str(body.get("sid") or ""))
     elif op == "ignore":
@@ -907,43 +977,112 @@ def api_messages(days=7):
 
 
 _BOX_CACHE = {}
+_BOX_LOCK = threading.Lock()
+BOX_FULL = 1800                 # 已发送隔多久从头核对一次（在邮箱里删掉的要跟着去掉）；中间只补新的
 
 
-def api_box(box, days=30, force=False):
-    """已发送 / 草稿箱：直接从 Outlook 读（只读），缓存 60 秒。"""
+def _box_file():
+    return os.path.join(engine.DATA, "boxlist.json")
+
+
+def _box_saved(cfg, box):
+    """上次读到的已发送 / 草稿箱：(名字, 内容)。换了邮箱、加减过邮箱的不算。从文件里拿回来的先给你看，但一定会再去邮箱核对。"""
+    key = "|".join([box] + sorted(engine.account_key(b) for b in accounts.each(cfg)))
+    c = _BOX_CACHE.get(key)
+    if not c:
+        try:
+            with open(_box_file(), encoding="utf-8") as f:
+                c = json.load(f).get(key)
+            c = {"rows": c["rows"], "days": c["days"], "time": c["time"], "at": 0, "full": 0} if c else None
+        except (OSError, ValueError, KeyError, TypeError):
+            c = None
+        if c:
+            _BOX_CACHE[key] = c
+    return key, c
+
+
+def _box_keep(key, c):
+    _BOX_CACHE[key] = c
+    with _BOX_LOCK:
+        try:
+            try:
+                with open(_box_file(), encoding="utf-8") as f:
+                    old = json.load(f)
+            except (OSError, ValueError):
+                old = {}
+            who = key.split("|", 1)[1]
+            old = {k: v for k, v in old.items() if k.split("|", 1)[-1] == who} if isinstance(old, dict) else {}
+            old[key] = {k: c[k] for k in ("rows", "days", "time")}
+            tmp = _box_file() + ".tmp"
+            with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as f:
+                json.dump(old, f, ensure_ascii=False)
+            os.replace(tmp, _box_file())
+        except OSError as e:
+            engine.log(f"已发送列表没存下来：{e}")
+
+
+def api_box(box, days=30, force=False, saved=False):
+    """已发送 / 草稿箱（只读）。读过的存在本机：saved 只拿上次的，马上返回；不带 saved 时去邮箱更新，已发送只补新的；force 从头读。"""
     import time
     cfg = engine.load_config()
-    key = (box, days)
-    c = _BOX_CACHE.get(key)
-    if c and not force and time.time() - c[0] < 60:
-        return c[1]
+    key, c = _box_saved(cfg, box)
+    if saved:
+        return _box_out(c, box, days) if c else {"result": None}
+    if c and not force and c["days"] >= days and time.time() - c["at"] < 60:
+        return _box_out(c, box, days)
     if box == "sent" and not cfg.get("sent_folder_id"):
         raise ValueError("还没找到「已发送」文件夹，请到设置里重新选一下邮箱账号")
+    old = c["rows"] if c else []
+    add = box == "sent" and bool(c) and not force and c["days"] >= days and time.time() - c["full"] < BOX_FULL
     msgs, failed = [], []
     for one in accounts.loop(cfg, "读取已发送" if box == "sent" else "读取草稿箱", need=True):
         with one as bc:
+            k = bc.get("_box") or ""
+            mine = [m for m in old if m["box"] == k]
             accounts.skip_closed(bc)
-            got = [m for b in mail.iter_folder(mail.sent_expr(bc), days, 0, with_body=False, batch=100) for m in b] if box == "sent" else mail.list_drafts(bc["account"])
-            msgs += [dict(m, box=bc.get("_box") or "") for m in got]
-        if one.err:
+            if add:
+                got = [m for b in mail.iter_new(mail.sent_expr(bc), {m["id"]: m["time"] for m in mine}, days, 0, with_body=False, batch=100) for m in b]
+            elif box == "sent":
+                got = [m for b in mail.iter_folder(mail.sent_expr(bc), days, 0, with_body=False, batch=100) for m in b]
+            else:
+                got = mail.list_drafts(bc["account"])
+            got = [{"id": str(m["id"]), "time": m["time"], "subject": m["subject"], "to": m.get("to", []), "cc": m.get("cc", []),
+                    "attachments": real_attachments(m.get("attachments", [])), "box": k} for m in got]
+            ids = {m["id"] for m in got}
+            msgs += got + ([m for m in mine if m["id"] not in ids] if add else [])
+        if one.err:                                             # 这个邮箱没读到：先用它上次的，并且写明，不能悄悄少几封
+            msgs += [m for m in old if m["box"] == (one.b.get("_box") or "")]
             failed.append(f"{accounts.name(one.b)} 没读到：{one.err}")
+    msgs.sort(key=lambda m: m["time"], reverse=True)
+    t = time.time()
+    c = {"rows": msgs, "days": c["days"] if add else days, "time": engine.now().isoformat(timespec="seconds"),
+         "at": 0 if failed else t, "full": c["full"] if add else 0 if failed else t}
+    _box_keep(key, c)
+    return dict(_box_out(c, box, days), warn="；".join(failed))
+
+
+def _box_out(c, box, days):
+    from . import boxes
     st = engine.load_state()
     mine = set(st.get("new_mails", {}))
     for d in st.get("drafts", []):
         mine.update(str(x.get("draft_id")) for x in (d.get("result") or {}).get("drafts", []))
-    from . import boxes
-    out = [{"id": m["id"], "time": m["time"], "subject": m["subject"], "to": m.get("to", []), "cc": m.get("cc", []),
-            "attachments": real_attachments(m.get("attachments", [])), "by_app": m["id"] in mine, "box": m["box"],
-            "wait": boxes.wait_for(st, m) if box == "sent" else None} for m in msgs]
-    out.sort(key=lambda m: m["time"], reverse=True)
-    out = {"result": out, "warn": "；".join(failed)}             # 有个邮箱没读到要写明，不能悄悄少几封
-    _BOX_CACHE[key] = (time.time(), out)
-    return out
+    cut = (dt.datetime.now() - dt.timedelta(days=days)).isoformat() if box == "sent" else ""
+    return {"result": [dict(m, by_app=m["id"] in mine, wait=boxes.wait_for(st, m) if box == "sent" else None) for m in c["rows"] if m["time"] >= cut],
+            "warn": "", "time": c["time"]}
 
 
 def api_box_msg(mid):
     from . import mailhtml
-    r = mailhtml.sanitize(mail.read_html(str(int(mid))))
+    try:
+        r = mailhtml.sanitize(mail.read_html(str(int(mid))))
+    except Exception:
+        from . import library                             # 邮箱里已经删了、或者 Outlook 没开：用资料库里存的文字
+        old = library.get(str(mid))
+        if not old or not (old.get("body") or "").strip():
+            raise
+        import html
+        return {"html": html.escape(old["body"]).replace("\n", "<br>"), "quote": "", "saved": True}
     return {"html": r["html"][:150000], "quote": r["quote"][:150000]}
 
 
@@ -952,7 +1091,7 @@ def _bg(fn, *a, **kw):
         try:
             fn(*a, **kw)
         except Exception as e:
-            engine.SCAN_STATUS["last_error"] = str(e)
+            engine.SCAN_STATUS["last_error"] = reason.why(e)
             engine.log(f"后台任务出错：{e}")
     threading.Thread(target=run, daemon=True).start()
 
@@ -1230,6 +1369,25 @@ def _p_newmail_turn(body):
     return {"result": newmail.turn(body.get("history") or [], body.get("draft") or {})}
 
 
+@route("/api/mail/look")
+def _p_mail_look(body):
+    """AI 参考过的某一封：按原来的样子显示（只留排版，没有脚本和图片）。"""
+    from . import library, markup, recall
+    c = library.get(body.get("id"))
+    if not c:
+        raise ValueError("找不到这封邮件")
+    text, look = recall.text_of(c["id"])
+    return {"result": {"subject": c["subject"], "time": c["time"], "sender": "我" if c["category"] == "sent" else engine.cn_name(c["sender"]), "to": c["to"], "html": markup.to_html(text, look)}}
+
+
+@route("/api/mail/render")
+def _p_mail_render(body):
+    """正文发出去是什么样子。"""
+    from . import markup
+    look = body.get("look") if isinstance(body.get("look"), dict) else None
+    return {"result": markup.to_html(str(body.get("body") or "")[:100000], markup.clean_style(look))}
+
+
 @route("/api/newmail/upload")
 def _p_newmail_upload(body):
     from . import newmail
@@ -1239,7 +1397,7 @@ def _p_newmail_upload(body):
 @route("/api/newmail/analyze")
 def _p_newmail_analyze(body):
     from . import newmail
-    return {"result": newmail.analyze(body.get("file"), body.get("sheet"), body.get("col"))}
+    return {"result": newmail.analyze(body.get("file"), body.get("sheet"), body.get("col"), body.get("vals"))}
 
 
 @route("/api/newmail/ai_bodies")
@@ -1247,13 +1405,13 @@ def _p_newmail_ai_bodies(body):
     from . import newmail
     return {"result": newmail.ai_bodies(
         body.get("file"), body.get("sheet"), body.get("col"), body.get("pieces") or [],
-        body.get("subject") or "", body.get("body") or "", body.get("instruction") or "")}
+        body.get("subject") or "", body.get("body") or "", body.get("instruction") or "", body.get("vals"))}
 
 
 @route("/api/newmail/piece_preview")
 def _p_newmail_piece_preview(body):
     from . import newmail
-    return {"result": newmail.piece_preview(body.get("file"), body.get("sheet"), body.get("col"), body.get("piece") or {})}
+    return {"result": newmail.piece_preview(body.get("file"), body.get("sheet"), body.get("col"), body.get("piece") or {}, body.get("vals"))}
 
 
 @route("/api/newmail/save")
@@ -1319,6 +1477,27 @@ def _p_wait_open(body):
         return {"ok": False, "error": "汇总表不存在，请重新合并"}
     osutil.open_attachment(f)
     return {}
+
+
+@route("/api/wait/hand")
+def _p_wait_hand(body):
+    from . import collect
+    return {"ok": collect.hand(str(body.get("msg_id") or ""), str(body.get("email") or ""), str(body.get("name") or ""), body.get("data") or "")}
+
+
+@route("/api/wait/file")
+def _p_wait_file(body):
+    """把合并好的总表放进「写邮件」当附件。"""
+    import base64
+    from . import analyzer, newmail
+    w = (engine.load_state().get("waits") or {}).get(str(body.get("msg_id") or "")) or {}
+    f = (w.get("merged") or {}).get("file")
+    if not f or not os.path.exists(f):
+        return {"ok": False, "error": "汇总表不存在，请重新合并"}
+    with open(f, "rb") as fh:
+        r = newmail.upload(re.sub(r"^汇总-|-\d{4}-\d{4,6}(?=\.\w+$)", "", os.path.basename(f)), base64.b64encode(fh.read()).decode())
+    m = engine.load_state()["messages"].get(str(w.get("msg_id"))) or {}
+    return {"result": {"file": r, "to": [m["sender"]] if m.get("sender") else [], "subject": analyzer.clean_subject(w.get("subject") or "")}}
 
 
 @route("/api/wait/merge")
@@ -1430,6 +1609,10 @@ def _p_boxes(body):
     else:
         raise ValueError("不认识的操作")
     _BOX_CACHE.clear()
+    try:
+        os.remove(_box_file())                                 # 移除了的邮箱，本机不留它的已发送列表
+    except OSError:
+        pass
     from . import agenda
     agenda.clear_cache()
     return {"key": k, "boxes": accounts.view(engine.load_config())}
@@ -1558,7 +1741,7 @@ def _p_safety(body):
         cfg["allow_send_after_confirm"] = not body["on"]
         if body["on"]:
             cfg["allow_auto_send"] = False         # 不让发送了，自动发送也一起关；以后重新打开发送，不会跟着打开
-            for r in cfg.get("auto_rules") or []:
+            for r in (cfg.get("auto_rules") or []) + (cfg.get("regulars") or []):
                 r.pop("send", None)
                 r.pop("send_to", None)
         engine.save_config(cfg)
@@ -1577,7 +1760,7 @@ def _p_auto_send(body):
             raise ValueError("先打开「允许发送邮件」")
         cfg["allow_auto_send"] = body["on"]
         if not body["on"]:
-            for r in cfg.get("auto_rules") or []:
+            for r in (cfg.get("auto_rules") or []) + (cfg.get("regulars") or []):
                 r.pop("send", None)                # 关掉再打开，要一条条重新确认
                 r.pop("send_to", None)
         engine.save_config(cfg)
@@ -1643,7 +1826,11 @@ def _p_forward_ai_body(body):
 
 @route("/api/forward/create")
 def _p_forward_create(body):
-    return {"result": forward.create(body["msg_id"], body["items"])}
+    r = forward.create(body["msg_id"], body["items"])
+    if r["drafts"]:                                       # 自己重新拆过了：以前自动处理没成的原因不再显示
+        from . import autorules
+        autorules.noted(body["msg_id"], "")
+    return {"result": r}
 
 
 @route("/api/forward/dismiss")
@@ -1694,6 +1881,12 @@ def _p_assistant(body):
     return {"result": assistant.chat(body.get("history") or [])}
 
 
+@route("/api/find")
+def _p_find(body):
+    from . import find
+    return {"result": find.find(body.get("q"))}
+
+
 @route("/api/edit/get")
 def _p_edit_get(body):
     r = engine.get_edit(body["key"])
@@ -1716,12 +1909,12 @@ def _p_edit_put(body):
 
 @route("/api/file/preview")
 def _p_file_preview(body):
-    return {"result": forward.file_preview(body["msg_id"], body["name"], body.get("group"))}
+    return {"result": forward.file_preview(body["msg_id"], body["name"], body.get("group"), draft=body.get("draft") is True, rows=(body.get("rows") or [])[:50])}
 
 
 @route("/api/file/open")
 def _p_file_open(body):
-    return {"result": forward.file_open(body["msg_id"], body["name"], body.get("group"))}
+    return {"result": forward.file_open(body["msg_id"], body["name"], body.get("group"), draft=body.get("draft") is True)}
 
 
 @route("/api/compose/start")
@@ -1769,7 +1962,10 @@ def _p_directory(body):
     from . import contacts
     with engine._lock:          # 读改写配置要整段加锁，免得和别的请求互相覆盖
         cfg = engine.load_config()
+        was = {x.get("id"): (x.get("email") or "").lower() for x in cfg.get("directory") or [] if x.get("id")}
         cfg["directory"] = contacts.normalize(body.get("contacts") or [])
+        now, names = {x["email"] for x in cfg["directory"]}, {}
+        moved = {was[x["id"]]: x["email"] for x in cfg["directory"] if was.get(x["id"]) and x["email"] and was[x["id"]] != x["email"] and was[x["id"]] not in now}
         if isinstance(body.get("groups"), list):          # 通讯录页面管理的完整分组列表（名称 + 别名）
             old = {p["name"]: p for p in cfg["groups"]}
             newp, seen = [], set()
@@ -1779,7 +1975,10 @@ def _p_directory(body):
                     continue
                 seen.add(n)
                 al = [str(x).strip() for x in (g.get("aliases") or []) if str(x).strip() and str(x).strip() != n]
-                newp.append(dict(old.get(n, {}), name=n, aliases=al))
+                w = str(g.get("was") or "")                    # 改名前叫什么：原来的设置带过来，自动化里的名字也跟着改
+                if n not in old and w in old and w not in {str(x.get("name") or "").strip() for x in body["groups"]}:
+                    names[w] = n
+                newp.append(dict(old.get(n) or (old[w] if w in names else {}), name=n, aliases=al))
             cfg["groups"] = newp
         have = {p["name"] for p in cfg["groups"]}
         for g in body.get("new_groups") or []:          # 通讯录里新建的分组（部门、客户、团队……）
@@ -1788,8 +1987,24 @@ def _p_directory(body):
                 cfg["groups"].append({"name": g, "aliases": []})
                 have.add(g)
         contacts.derive_groups(cfg)
+        from . import autorules
+        autorules.follow(cfg, names, moved)
         engine.save_config(cfg)
     return {"count": len(cfg["directory"])}
+
+
+@route("/api/people/match")
+def _p_people_match(body):
+    """表里写着、通讯录里没有的人是谁。deep：本机没找到的，再去邮箱里问。"""
+    from . import whois
+    return {"result": whois.match(body.get("names") if isinstance(body.get("names"), list) else [], bool(body.get("deep")))}
+
+
+@route("/api/people/keep")
+def _p_people_keep(body):
+    """你确认过的收件人存进通讯录。"""
+    from . import whois
+    return {"result": whois.keep([x for x in body.get("items") or [] if isinstance(x, dict)] if isinstance(body.get("items"), list) else [])}
 
 
 @route("/api/reclassify")
@@ -1826,11 +2041,9 @@ def _tidy(path, body):
 
 def _oops(path, e):
     """出错时给用户看的话。程序自己写的提示原样给；别的多半是程序的问题：说人话，位置记进日志，方便查。"""
-    s = str(e)
-    if isinstance(e, KeyError):
-        s = f"请求缺少参数 {e}，请刷新页面后重试"
-    elif isinstance(e, (TypeError, AttributeError, IndexError)) or type(e) in (ValueError, AssertionError) and not re.search("[\u4e00-\u9fff]", s):
-        s = f"这一步没有做成，请刷新页面后重试；一直这样，请到「关于」里反馈（{type(e).__name__}：{s[:120]}）"
+    s = f"请求缺少参数 {e}，请刷新页面后重试" if isinstance(e, KeyError) else reason.why(e, 600)
+    if isinstance(e, (TypeError, AttributeError, IndexError)) or type(e) in (ValueError, AssertionError) and not reason.CN.search(str(e)):
+        s = f"这一步没有做成，请刷新页面后重试；一直这样，请到「关于」里反馈（{type(e).__name__}：{str(e)[:120]}）"
     at = [f"{os.path.basename(f.filename)}:{f.lineno}" for f in traceback.extract_tb(e.__traceback__) if "mailbot" in f.filename]
     engine.log(f"接口出错 {path}：{e!r}（{' > '.join(at[-3:])}）")
     return s
@@ -1958,7 +2171,7 @@ class H(BaseHTTPRequestHandler):
             try:
                 lst = mail.list_contacts()
             except Exception as e:
-                return self._send(200, {"ok": False, "error": f"读取 Outlook 联系人失败：{e}"})
+                return self._send(200, {"ok": False, "error": f"读取 Outlook 联系人失败：{reason.why(e)}"})
             for x in lst:
                 x["name"] = contacts.parse_name(x["name"], x["email"])
             return self._send(200, {"ok": True, "result": lst})
@@ -2048,9 +2261,9 @@ class H(BaseHTTPRequestHandler):
                 box = (q.get("box") or ["sent"])[0]
                 return self._send(200, {"ok": True, **api_box("drafts" if box == "drafts" else "sent",
                                                                        min(float((q.get("days") or ["30"])[0]), 365),
-                                                                       (q.get("force") or [""])[0] == "1")})
+                                                                       (q.get("force") or [""])[0] == "1", (q.get("saved") or [""])[0] == "1")})
             except Exception as e:
-                return self._send(200, {"ok": False, "error": str(e)})
+                return self._send(200, {"ok": False, "error": _oops(path, e)})
         if path == "/api/messages":
             from urllib.parse import urlparse, parse_qs
             q = parse_qs(urlparse(self.path).query)
@@ -2333,8 +2546,12 @@ def _auto_sync():
                     engine.log("到点生成每周总结")
                     engine.mark_attempt("week")
                     summary.generate_week(save_draft=cfg.get("briefing_draft_email", True) and not mailer.ready(cfg), send_mail=mailer.ready(cfg))
+                if cfg.get("regulars"):
+                    from . import regular
+                    if any(regular.due(r, st) for r in cfg["regulars"]):
+                        _bg(regular.tick)                 # 要等 AI 写，放到后台，不耽误同步；上一次还没写完时它自己会跳过
         except Exception as e:
-            engine.log(f"定时生成总结出错：{e}")
+            engine.log(f"定时生成总结出错：{str(e) or type(e).__name__}")
         try:
             from . import notices                         # 弹不弹系统通知跟着「设置 → 通知」走
             for r in mail.due_reminders():
@@ -2399,7 +2616,7 @@ def _auto_sync():
             _library_bg()
             _bg(_kb_backfill)                               # 新邮件先出来，历史的慢慢补
         except Exception as e:
-            engine.log(f"自动同步出错：{e}")
+            engine.log(f"自动同步出错：{str(e) or type(e).__name__}")
 
 
 class _Server(ThreadingHTTPServer):
@@ -2434,7 +2651,7 @@ def serve(port):
     _bg(sync.loop)
     _bg(engine.backfill_evidence)
     _bg(engine.daily_backup)
-    _bg(lambda: (engine.fix_asof_deadlines(), engine.migrate_actions(), engine.sync_status() if not engine.load_config().get("sync_minutes", 30) or not mail.tells() else None, _library_bg()))    # Windows 的 Outlook 一分钟后由 touched 核对，不赶在开机最忙的时候
+    _bg(lambda: (engine.fix_asof_deadlines(), engine.fix_midnight_deadlines(), engine.migrate_actions(), engine.sync_status() if not engine.load_config().get("sync_minutes", 30) or not mail.tells() else None, _library_bg()))    # Windows 的 Outlook 一分钟后由 touched 核对，不赶在开机最忙的时候
     osutil.gentle()
     engine.log(f"看板已启动：http://127.0.0.1:{port}")
     srv.serve_forever()

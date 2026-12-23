@@ -1,5 +1,6 @@
 """Windows 上读 Outlook 经典版（outwin.py）：用一套模拟的 Outlook 逐项核对，Mac 上也能跑；
 在 Windows 上另外用系统自带的 COM 对象核对真实的连接、时间和拦截。"""
+import sandbox  # noqa: F401  一定放第一行，见 sandbox.py
 import datetime as dt
 import os
 import re

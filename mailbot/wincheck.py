@@ -127,6 +127,9 @@ def judge(got, about=None, times=None, tagging=False, share=None):
         out.append(f"Outlook 崩溃过 {len(bad)} 次，最多的一次出在 {c}" + ("" if c.lower() in ("outlook.exe", "ntdll.dll", "kernelbase.dll", "unknown") else "，看看它是哪个加载项或安全软件的"))
     if m and (m["free"] < 1 or m["free"] / m["total"] < 0.1):
         out.append(f"内存快用完了，只剩 {m['free']:.1f} GB，整台电脑都会卡")
+    own = next((x[2] for x in got.get("busy") or [] if x[0].lower() in ("pythonw", "python")), 0)
+    if own > 800:
+        out.append(f"MindDesk 占着 {own:.0f} MB 内存，平时只要一两百 MB，多半是刚处理过很大的表格；重启 MindDesk 就会还回来")
     if got.get("disk", 99) < 5:
         out.append(f"磁盘只剩 {got['disk']:.0f} GB，Outlook 会变慢")
     for n, c, _ in sorted(got.get("busy") or [], key=lambda x: -x[1])[:3]:

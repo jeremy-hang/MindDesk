@@ -99,6 +99,12 @@ def list_contacts():
     return _outlook().list_contacts()
 
 
+def find_person(name):
+    """去公司通讯录里按姓名找：[{name, email, title, department}]。只有 Windows 的 Outlook 查得到，别的返回空的。"""
+    f = getattr(_outlook(), "find_person", None)
+    return f(name) if f else []
+
+
 def outlook_running():
     """邮箱现在能不能读。有几个邮箱时，有一个能读就算。"""
     if accounts.current() is None and accounts.many():

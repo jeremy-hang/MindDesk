@@ -2,6 +2,7 @@
 
 随机种子固定，结果可以重现；失败时会打印出反例。全部用虚构数据，不联网、不碰你的邮箱和设置。
 """
+import sandbox  # noqa: F401  一定放第一行，见 sandbox.py
 import datetime as dt
 import json
 import os
@@ -51,6 +52,7 @@ class 不漏邮件(unittest.TestCase):
         rnd = random.Random(1)
         for case in range(300):
             box, known, seen = FakeBox(), {}, []
+            outlook._OLD.clear()
             now = dt.datetime.now()
             with mock.patch.object(outlook, "recent_ids", box.recent_ids), mock.patch.object(outlook, "_fetch_range", box.fetch):
                 for step in range(rnd.randint(1, 5)):
@@ -723,6 +725,38 @@ class 待办不丢不乱(unittest.TestCase):
             b = briefing.build({"todos": T}, {}, REF)
             got = sorted(t["id"] for k in ("alerts", "forwards", "mine", "approves") for t in b[k])
             self.assertEqual(got, sorted(i for i, t in T.items() if t["status"] == "open"), T)
+            # 首页几个数用同一个口径：推迟中的都不算，截止预警不会比待办还多
+            on = [t for t in T.values() if t["status"] == "open" and not (t["snooze_until"] or "") > REF.isoformat()]
+            s = b["stats"]
+            self.assertEqual((s["active"], s["snoozed"]), (len(on), s["open"] - len(on)))
+            self.assertTrue({t["id"] for t in b["alerts"]} <= {t["id"] for t in on}, T)
+            self.assertEqual(s["overdue"] + s["today"] + s["soon"], len(b["alerts"]))
+            self.assertEqual((s["forward"], s["approve"]), tuple(sum(1 for t in on if t["kind"] == k) for k in ("forward", "approve")))
+
+    def test_推迟的到点就回到截止预警(self):
+        t = dict(id="1", status="open", kind="todo", deadline=iso(REF + dt.timedelta(days=1)), snooze_until=iso(REF + dt.timedelta(hours=5)), last_time=iso(REF), done_at=None)
+        n = lambda h: [len(briefing.build({"todos": {"1": t}}, {}, REF + dt.timedelta(hours=h))[k]) for k in ("alerts", "mine", "snoozed")]
+        self.assertEqual((n(1), n(6)), ([0, 1, 1], [1, 0, 0]))
+
+    def test_截止时间只有日期的_不能一早就算逾期(self):
+        for s, text, want in (("2026-12-23", "明天周三前反馈我一版", "2026-12-23T18:00:00"), ("2026-12-23 00:00", "请于12月23日前反馈", "2026-12-23T18:00:00"),
+                              ("2026-12-23T00:00", "23日下午3点前", "2026-12-23T15:00:00"), ("2026-12-23 09:30", "", "2026-12-23T09:30:00"),
+                              ("2026-12-24T00:00", "23日24点前", "2026-12-24T00:00:00"), ("2026-12-23T00:00", "零点切换", "2026-12-23T00:00:00")):
+            self.assertEqual(dates.ai_time(s, text).isoformat(), want, (s, text))
+        for s in (None, "", "null", "下周", "2026-13-40"):
+            self.assertIsNone(dates.ai_time(s))
+
+    def test_存成0点的旧待办改过来_只改一次_你定的不动(self):
+        T = lambda **k: dict(dict(id="1", status="open", deadline="2026-12-23T00:00:00", deadline_text="周三前反馈"), **k)
+        engine.save_state({"messages": {}, "todos": {"a": T(), "b": T(deadline_mine=True), "c": T(manual=True), "d": T(status="done"), "e": T(deadline="2026-12-23T09:00:00")}})
+        engine.fix_midnight_deadlines()
+        got = {k: v["deadline"][11:16] for k, v in engine.load_state()["todos"].items()}
+        self.assertEqual(got, {"a": "18:00", "b": "00:00", "c": "00:00", "d": "00:00", "e": "09:00"})
+        st = engine.load_state()
+        st["todos"]["a"]["deadline"] = "2026-12-25T00:00:00"
+        engine.save_state(st)
+        engine.fix_midnight_deadlines()
+        self.assertEqual(engine.load_state()["todos"]["a"]["deadline"], "2026-12-25T00:00:00")
 
 
 class 认回信(unittest.TestCase):
@@ -920,6 +954,53 @@ class 大模型(unittest.TestCase):
         self.assertEqual(go(a_long, a_ok, api_type="anthropic"), "好")
         with self.assertRaisesRegex(llm.LLMError, "回答上限"):
             go(a_long, a_long, api_type="anthropic")
+
+    def test_建议最多两步_凑数的不占位_以前存的也精简(self):
+        from mailbot import plan
+        s = lambda *acts: [plan._step(str(i) + a, "me" if a == "me" else "ai", "none" if a == "me" else a) for i, a in enumerate(acts)]
+        got = lambda main, *acts: [x["text"][1:] for x in plan._brief({"primary": {"action": main}, "steps": s(*acts)})["steps"]]
+        self.assertEqual(got("split", "search", "split", "me"), ["split", "me"])
+        self.assertEqual(got("done", "me", "done"), ["me"])
+        self.assertEqual(got("reply", "me", "compose", "reply", "done"), ["me", "reply"])       # 主要的那一步不能丢
+        self.assertEqual(got("search", "search", "compose", "done"), ["search", "compose"])
+        self.assertEqual(got("done", "done"), ["done"])                                         # 只有这一步的，不能变成空的
+        self.assertEqual(got("none", "me", "me", "me"), ["me", "me"])
+        t = {"id": "t", "title": "提交名单", "kind": "todo", "msg_ids": [], "detail": "", "status": "open"}
+        st = {"messages": {}, "todos": {"t": t}, "plans": {"todo:t": {"fp": plan._fp("todo", t), "time": engine.now().isoformat(), "hint": "", "primary": {"label": "回复", "action": "reply"}, "steps": s("search", "me", "reply", "done")}}}
+        self.assertEqual([x["text"][1:] for x in plan.cached_hint("todo", t, st)["steps"]], ["me", "reply"])
+        for title in ("转发通知", "审批合同", "组织会议", "提交名单", "随便"):
+            for kind in ("todo", "forward", "approve"):
+                for manual in (True, False):
+                    self.assertIn(len(plan.rule_plan_todo(dict(t, title=title, kind=kind, manual=manual), st, {})["steps"]), (1, 2))
+        self.assertFalse([x for x in plan.rule_plan_todo(dict(t, kind="forward"), st, {})["steps"] if x["text"].startswith("发出时")])      # 提醒放小字，不占一步
+
+    def test_随口问一句_四处对话都直接回答_不动草稿(self):
+        """他只是提问，AI 按格式回答或直接说话都行：给他看回答，草稿一个字不改；写到一半的 JSON 仍然算出错。"""
+        from mailbot import boxes, compose, forward, newmail, writer
+        cfg = dict(core.CFG if hasattr(core, "CFG") else {}, account="me@x.com", my_name="我", directory=[], groups=[])
+        d = {"action": "reply", "to": ["a@x.com"], "cc": [], "subject": "回复：材料", "body": "我写的", "mode": "one"}
+        ask = [{"role": "user", "content": "这邮件说了啥"}]
+        m = {"id": "1", "subject": "材料", "sender": "a@x.com", "sender_name": "甲", "time": iso(REF), "attachments": [], "snippet": ""}
+        st = {"messages": {"1": m}, "todos": {}}
+        for raw in ('{"answer": "让你交材料"}', "让你交材料"):
+            with mock.patch.object(llm, "chat", lambda *a, **k: {"content": raw, "tool_calls": []}), mock.patch.object(engine, "ai_conf", lambda c: dict(self.AI, enabled=True)), \
+                    mock.patch.object(engine, "load_config", lambda: cfg), mock.patch.object(engine, "load_state", lambda: st), mock.patch.object(compose, "_original", lambda i: (m, "请交材料", [], [])):
+                r = compose.turn("1", ask, dict(d))
+                self.assertEqual((r["switch"], r["say"], r["draft"]), ("none", "让你交材料", d))
+                r = newmail.turn(ask, dict(d))
+                self.assertEqual((r["answer"], r["say"], r["draft"]), (True, "让你交材料", d))
+                r = boxes.refine(ask, "材料", "我写的")
+                self.assertEqual(r, {"reply": "让你交材料", "subject": "材料", "body": "我写的"})
+                r = forward.chat("1", ask, {"items": {}})
+                self.assertEqual((r["say"], r["ops"], r["pick"]), ("让你交材料", [], None))
+                if raw[0] != "{":                                  # 「智能处理」要的是草稿，不能拿一段话充数
+                    with self.assertRaises(llm.LLMError):
+                        compose.turn("1", ask, dict(d), auto=True)
+        for raw in ('{"say": "写到一半', ""):
+            with mock.patch.object(llm, "chat", lambda *a, **k: {"content": raw, "tool_calls": []}), self.assertRaises(llm.LLMError):
+                writer.ask(self.AI, "s", "资料", "好的", ask)
+        with mock.patch.object(llm, "chat", lambda *a, **k: {"content": '{"answer": "好", "draft": {"body": "改了"}}', "tool_calls": []}):
+            self.assertEqual(writer.ask(self.AI, "s", "资料", "好的", ask), {"draft": {"body": "改了"}})
 
     def test_助理查资料时_把思考带回去(self):
         from mailbot import assistant

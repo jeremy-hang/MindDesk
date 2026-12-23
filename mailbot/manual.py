@@ -14,7 +14,7 @@ import re
 import uuid
 
 from . import engine, llm
-from .dates import find_deadline, _time_of
+from .dates import ai_time, find_deadline, _time_of
 
 WD = {"一": 0, "二": 1, "三": 2, "四": 3, "五": 4, "六": 5, "日": 6, "天": 6, "1": 0, "2": 1, "3": 2, "4": 3, "5": 4, "6": 5, "7": 6}
 CN_NUM = {"一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9, "十": 10}
@@ -268,11 +268,8 @@ def extract(text, cfg=None):
                 title = str(x.get("title") or "").strip()[:80]
                 if not title:
                     continue
-                dl = x.get("deadline")
-                try:
-                    dl = dt.datetime.fromisoformat(str(dl)[:16]).isoformat() if dl else None
-                except ValueError:
-                    dl = None
+                dl = ai_time(x.get("deadline"), x.get("deadline_text"))
+                dl = dl and dl.isoformat()
                 tags, people = _tags_people(title + " " + str(x.get("detail") or ""), cfg)
                 rule, _ = _parse_repeat(str(x.get("repeat") or ""))
                 if rule:

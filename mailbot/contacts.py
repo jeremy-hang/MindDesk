@@ -98,6 +98,9 @@ def normalize(entries):
         out.append({"id": x.get("id") or _id(), "name": n, "title": "、".join(dict.fromkeys(t for t in re.split(r"\s*[、,，;；\n]\s*", (x.get("title") or "").strip()) if t)), "groups": provs,
                     "email": e, "phone": (x.get("phone") or "").strip(), "note": (x.get("note") or "").strip(),
                     "relay": relay_role(x), "forward": relay_role(x) == "to"})
+        also = [str(a).strip()[:40] for a in x.get("aliases") or [] if str(a).strip() and str(a).strip() != n] if isinstance(x.get("aliases"), list) else []
+        if also:
+            out[-1]["aliases"] = list(dict.fromkeys(also))[:20]      # 也叫：表格里、别人嘴里的其他写法
     return out
 
 
@@ -137,7 +140,7 @@ def for_prompt(cfg):
     """给 AI 的通讯录摘要：全部条目（最多 150 条），每行：姓名｜职位｜负责的分组｜邮箱"""
     rows = []
     for x in cfg.get("directory", [])[:150]:
-        rows.append(f"{x['name']}｜{x.get('title') or '-'}｜{'、'.join(x.get('groups') or []) or '-'}｜{x['email']}")
+        rows.append(f"{x['name']}｜{x.get('title') or '-'}{'（也叫' + '、'.join(x['aliases']) + '）' if x.get('aliases') else ''}｜{'、'.join(x.get('groups') or []) or '-'}｜{x['email']}")
     return "\n".join(rows) or "（通讯录为空）"
 
 
@@ -160,11 +163,17 @@ def split_targets(cfg):
         if not e or e in me or len(n) < 2 or n in groups:
             continue
         by_name.setdefault(n, []).append(x)
+    also = {}                                                    # 「也叫」只在不会和别人混的时候用
+    for xs in by_name.values():
+        for x in xs:
+            for a in x.get("aliases") or []:
+                also.setdefault(a, set()).add(x["email"].lower())
     for n, xs in by_name.items():
         for x in xs:
             # 重名的人用「姓名(邮箱前缀)」区分；表格里只写姓名时认不出，会让你手动指定
             label = n if len(xs) == 1 else f"{n}({x['email'].split('@')[0]})"
-            out.append({"name": label, "aliases": [], "kind": "person", "region": False, "title": x.get("title", ""),
+            out.append({"name": label, "aliases": [a for a in x.get("aliases") or [] if len(also[a]) == 1 and a not in by_name and a not in groups],
+                        "kind": "person", "region": False, "title": x.get("title", ""),
                         "contacts": [{"name": n, "email": x["email"].lower()}], "cc": []})
     return out
 

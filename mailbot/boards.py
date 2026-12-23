@@ -19,7 +19,7 @@ import threading
 import uuid
 from urllib.parse import urlparse
 
-from . import boardshow, charts, engine, plugins, tables
+from . import boardshow, charts, engine, plugins, tables, reason
 
 TYPES = {"metrics": "手动指标", "table": "文件", "sync": "自动同步", "web": "网页"}
 TABLE_EXT = (".xlsx", ".xlsm", ".xls", ".csv")
@@ -480,7 +480,6 @@ def _table_metrics(headers, raw):
 
 def _read_table(b):
     """读一张表（只读）。文件没变就用缓存。"""
-    import openpyxl
     from .forward import csv_to_xlsx, fmt_cell, xls_to_xlsx
     path = b["path"]
     st = os.stat(path)
@@ -496,7 +495,7 @@ def _read_table(b):
         src = csv_to_xlsx(path, work) if low.endswith(".csv") else xls_to_xlsx(path, work) if low.endswith(".xls") else path
         if not src:
             raise ValueError("读不出这个文件的内容")
-        wb = openpyxl.load_workbook(src, read_only=True, data_only=True)
+        wb = tables.open_book(src)
         try:
             vis = [ws for ws in wb.worksheets if ws.sheet_state == "visible"]
             if b.get("sheet"):
@@ -598,7 +597,7 @@ def view(b, full=False):
         out["error"] = "文件不在原来的位置了，请在设置里重新填写"
     except Exception as e:
         engine.log(f"读取看板「{b.get('name')}」失败：{e}")
-        out["error"] = "读取失败：" + str(e)[:120]
+        out["error"] = "读取失败：" + reason.why(e)
     return out
 
 

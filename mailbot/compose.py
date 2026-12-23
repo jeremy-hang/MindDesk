@@ -11,7 +11,7 @@ import secrets
 import threading
 import time
 
-from . import accounts, boards, contacts, engine, llm, mail, memory, plugins, quote, writer
+from . import accounts, attach, boards, contacts, engine, llm, mail, memory, plugins, quote, writer, reason
 from .analyzer import clean_subject, history_of, real_attachments, strip_quoted
 
 EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
@@ -144,6 +144,14 @@ def _advice(email_id, cfg):
     from . import flow
     h = flow.last_to(m)
     past = f"\n\n这类邮件他上次转发给了：{'、'.join(h['to'])}" + (f"，抄送 {'、'.join(h['cc'])}" if h["cc"] else "") + "。这次如果也是转发，没有别的依据时先按这个来。" if h else ""
+    try:
+        from . import ways
+        near = ways.similar(f"{m.get('subject', '')} {(m.get('summary') or m.get('snippet') or '')[:200]}", m.get("sender") or "", 5, skip=email_id)
+        past += f"\n\n以前收到类似邮件时他是这样处理的（真的是同一类事才参考，没有别的依据时照着来）：\n{ways.lines(near)}" if near else ""
+        own = ways.similar(m.get("subject", ""), limit=3, pool=ways.mine())
+        past += f"\n\n他自己以前就类似的事发出过（看他发给了哪些人）：\n{ways.lines(own)}" if own else ""
+    except Exception as e:
+        engine.log(f"找类似邮件的处理失败：{e}")
     t = st["todos"].get(m.get("todo_id") or "")
     c = plan.cached_hint("todo", t, st) if t and t["status"] in ("open", "suspected") else plan.cached_hint("mail", m, st)
     if not c:
@@ -203,7 +211,10 @@ def turn(email_id, history, draft, auto=False):
         sys += "\n\n如果是转发：对方看不到原邮件，正文要把事情说完整，不要写「见下方邮件」。当前草稿正文里的 {原文} 发出时会换成原邮件内容，他没要求保留就改写成你自己的说明。" + (f"原文里的 {n} 张表格会由程序原样放在正文后面，正文里不要再把表格抄成文字，写「见下表」就行。" if n else "")
     sys += plugins.prompt(" ".join([m.get("subject", ""), last, plines]), cfg)
     sys += boards.prompt_block(" ".join([m.get("subject", ""), last]), cfg)
-    j = writer.ask(ai, sys, ctx, "好的，我已经看过这封邮件，请告诉我要怎么处理。", history, max_tokens=4000, effort="low")     # 已经让它先列事实，不用再长时间思考
+    j = writer.ask(ai, sys, ctx, "好的，我已经看过这封邮件，请告诉我要怎么处理。", history, chat=not auto,
+                   files=attach.MailFiles(email_id, m.get("attachments")), max_tokens=4000, effort="low")     # 已经让它先列事实，不用再长时间思考
+    if j.get("answer"):                                          # 他只是问问题：回答就好，草稿不动
+        return {"switch": "none", "say": j["answer"], "draft": draft, "unresolved": [], "candidates": [], "warnings": []}
     d = j.get("draft") or {}
     # 一封草稿做不到「每人一封」：AI 判断出是这个意思，或者嘴上说已经拆好了，都转去拆分分发，不能让草稿和说法对不上
     if auto and d.get("action") == "none":
@@ -260,25 +271,9 @@ def turn(email_id, history, draft, auto=False):
             roles[u] = "to"
     candidates = []
     if unresolved:
-        st = engine.load_state()
-        seen = {}
-        for mm in st["messages"].values():
-            e = (mm.get("sender") or "").lower()
-            nm = contacts.parse_name(mm.get("sender_name"), e)
-            if e and nm:
-                seen.setdefault((nm, e), 0)
-                seen[(nm, e)] += 1
-        for nm, e in re.findall(r"([^\n;；:：<>]{2,40})<(?:mailto:)?([\w.+-]+@[\w.-]+)[>\s]", body):     # 往来记录的收件人、抄送里也找
-            nm, e = contacts.parse_name(nm.strip(), e), e.lower()
-            if e != me:
-                seen.setdefault((nm, e), 1)
-        for u in unresolved:
-            core = re.sub(r"(总|老师|经理|主任|部长|总监)$", "", u) or u
-            for x in contacts.search_people(cfg, st, core, 3):                                    # 资料库里更早的邮件
-                seen.setdefault((x["name"], x["email"]), x["count"])
-            hits = sorted([(c, nm, e) for (nm, e), c in seen.items() if core in nm or nm in u], reverse=True)[:3]
-            for c, nm, e in hits:
-                candidates.append({"for": u, "name": nm, "email": e, "count": c, "as": roles.get(u, "to")})
+        from . import whois
+        for r in whois.match([{"value": u, "by": "姓名"} for u in unresolved], extra=whois._INLINE.findall(body))["rows"]:      # 往来记录的收件人、抄送里也找
+            candidates += [{"for": r["value"], "name": x["name"], "email": x["email"], "count": x["count"], "as": roles.get(r["value"], "to")} for p in r["parts"] for x in p["found"][:3]]
     # 转给省区对接人 + 附件里可能有多省数据 -> 建议拆分
     prov_people = {c["email"] for p in cfg["groups"] for c in p.get("contacts", [])}
     if action == "forward" and new["attach_original"] and (set(new["to"]) | set(new["cc"])) & prov_people \
@@ -403,7 +398,7 @@ def send_auto(msg_id, rule_id, drafts):
             g, did = d["group"], d["draft_id"]
             want = ok.get(g)
             if not want:
-                left.append((g, "这一份你还没核对过收件人"))
+                left.append((g, "这一份是新出现的，你还没核对过收件人。在「自动化」里重新打开一次自动发送就会带上它"))
                 continue
             cfg = engine.load_config()                                               # 发到一半你关了开关，剩下的就不发
             rule = next((r for r in cfg.get("auto_rules") or [] if r["id"] == rule_id), None)
@@ -413,21 +408,22 @@ def send_auto(msg_id, rule_id, drafts):
             try:
                 info = mail.draft_info(did)
             except Exception as e:
-                left.append((g, f"读不到草稿：{str(e)[:40]}"))
+                left.append((g, f"读不到草稿：{reason.why(e)}"))
                 continue
             if _already_sent(did):
                 left.append((g, "已经发送过了"))
                 continue
             if autorules._low(info.get("to")) != want["to"] or autorules._low(info.get("cc")) != want["cc"]:
-                left.append((g, "收件人和你核对过的不一样"))
+                left.append((g, f"草稿的收件人是 {'、'.join(autorules._low(info.get('to'))) or '空的'}，和你核对过的 {'、'.join(want['to'])} 不一样"
+                             if autorules._low(info.get("to")) != want["to"] else "草稿的抄送和你核对过的不一样"))
                 continue
             try:
                 with mail.for_draft(did):
                     mail.send_confirmed_draft(did)
             except Exception as e:                                                   # 可能已经发出去了：不能说「没发」，后面的也先停下
                 engine.log(f"自动发送出错 {rule_id} {g}：{e}")
-                left.append((g, "发送时出错，不确定发出去没有，请先看「已发送」"))
-                left += [(x["group"], "前一份出错，先停下") for x in drafts[i + 1:]]
+                left.append((g, f"发送时出错（{reason.why(e, 120)}），不确定发出去没有，请先看「已发送」"))
+                left += [(x["group"], f"前一份（{g or '整封'}）发送时出错，先停下，没有发") for x in drafts[i + 1:]]
                 break
             engine.mark_draft_sent(did, via="auto")
             sent.append(g)

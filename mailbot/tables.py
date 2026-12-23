@@ -3,7 +3,10 @@
 表头可能有两行（上面是「ICMA认证」这样的大类，下面是「目标人数 / 达成人数」），列可能很多，行可能被发件人隐藏。
 这些情况都在这里处理好，别的模块不要自己再写一遍「取第一行当表头」「只看前 12 列」。
 """
+import os
 import re
+
+from . import osutil
 
 
 SMALL_TABLE = 150       # 数据行不超过这个数，整张表原样给 AI；更大的表先由程序算汇总
@@ -170,12 +173,62 @@ def _sheet_digest(title, rows, first, last, names):
     return "\n".join(out)
 
 
+_CELL = re.compile(rb"\sr=[\"']([A-Z]{1,3})(\d{1,7})[\"']")
+_FILLED = re.compile(rb"<(?:\w+:)?c\b[^>]*?\sr=[\"']([A-Z]{1,3})\d{1,7}[\"'][^>]*(?<!/)>(?!</)")
+_LETTERS = {}
+
+
+def _real_size(wb, ws, cols):
+    """真正有内容的最后一行、最后一列（cols=False 就不数列）。只翻一遍原文找位置，不解析，几十万行也只要零点几秒。"""
+    row = col = 0
+    with wb._archive.open(ws._worksheet_path) as fh:
+        left = b""
+        while True:
+            more = fh.read(1 << 22)
+            left += more
+            at = max(left.rfind(b"</v>"), left.rfind(b":v>"), left.rfind(b"</is>"), left.rfind(b":is>"))
+            if at >= 0:
+                near = _CELL.findall(left, max(0, at - 40000), at)
+                row = int(near[-1][1]) if near else row
+            if cols:
+                for x in set(_FILLED.findall(left)):
+                    if x not in _LETTERS:
+                        _LETTERS[x] = sum((c - 64) * 26 ** k for k, c in enumerate(reversed(x)))
+                    col = max(col, _LETTERS[x])
+            left = left[-400:]
+            if not more:
+                return row, col
+
+
+def open_book(path):
+    """只读打开一个 Excel（只要数值，省内存）。读表都用这个，不要自己调 load_workbook(read_only=True)。
+    文件自己写的「一共几行几列」常常不对：系统导出的没写或写成只有一格，会被当成空表；整列设过格式的写到第一百多万行、一万多列，
+    照着读一遍能把内存撑爆。这两种都按真正有内容的范围来。"""
+    import openpyxl
+    wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
+    for ws in wb.worksheets:
+        r, c = ws.max_row or 0, ws.max_column or 0
+        if not hasattr(ws, "_worksheet_path") or 1 < r <= 5000 and 0 < c <= 300:
+            continue
+        rows, cols = _real_size(wb, ws, r <= 1 or not 0 < c <= 300)
+        if rows:
+            ws._max_row, ws._max_column = rows, cols or c
+        elif r <= 1:                                                   # 每格都没写位置的：老老实实数一遍
+            ws.reset_dimensions()
+            try:
+                ws.calculate_dimension(force=True)
+            except Exception:
+                pass
+        else:
+            ws._max_row, ws._max_column = min(r, 5000), min(c, 300) or 1
+    return wb
+
+
 def _sheets(path, max_col=80, max_rows=200000):
     """逐张读可见的工作表：(表名, [(行号, 值, 数字格式)])，跳过空行和发件人隐藏的行。"""
-    import openpyxl
     from .splitter import hidden_rows
     hid = hidden_rows(path)
-    wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
+    wb = open_book(path)
     try:
         for ws in wb.worksheets:
             if ws.sheet_state != "visible":
@@ -213,13 +266,25 @@ def _cap(text, max_chars):
     return text if len(text) <= max_chars else text[:max_chars] + "\n……（内容太长，后面省略）"
 
 
+def _big(path):
+    return os.path.getsize(path) > 400_000
+
+
 def preview_text(path, max_rows=25, max_chars=6000):
     """每张表的列名和前几行，给 AI 了解这是什么表。"""
+    return osutil.aside(_preview_text, path, max_rows, max_chars, when=_big(path))
+
+
+def _preview_text(path, max_rows, max_chars):
     return _cap("\n\n".join(f"【工作表 {t}】\n" + "\n".join(_lines(rows, keep=max_rows)) for t, rows in _sheets(path, max_rows=100000)), max_chars)
 
 
 def table_digest(path, max_chars=12000):
     """给 AI 看的表格：小表整张原样给；大表（几百、几千行）由程序算好合计、分布、分组小计，再附几行样例。"""
+    return osutil.aside(_table_digest, path, max_chars, when=_big(path))
+
+
+def _table_digest(path, max_chars):
     parts = []
     for title, rows in _sheets(path):
         if len(rows) <= SMALL_TABLE:

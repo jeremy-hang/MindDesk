@@ -38,6 +38,34 @@ def setup():
             s.reconfigure(encoding="utf-8", errors="replace")
 
 
+_ASIDE = threading.Lock()
+
+
+def aside(fn, *args, when=True):
+    """又吃 CPU 又吃内存的活（拆大表）：放到单独的低优先级进程里做，一次只做一件，做完进程就关、内存全还给电脑。
+    when=False（活不大）或者电脑不让另开进程时，就在这里直接做。fn 要是模块里的函数，参数和结果都是普通数据。"""
+    if not when:
+        return fn(*args)
+    import multiprocessing
+    from concurrent.futures import ProcessPoolExecutor
+    from concurrent.futures.process import BrokenProcessPool
+    with _ASIDE:
+        try:
+            with ProcessPoolExecutor(1, mp_context=multiprocessing.get_context("spawn"), initializer=gentle) as pool:
+                pool.submit(os.getpid).result(60)                  # 先确认进程真的开得起来
+                try:
+                    return pool.submit(fn, *args).result()
+                except BrokenProcessPool:
+                    raise
+                except Exception as e:                             # 活本身出的错：照样报给调用的人
+                    err = e
+        except Exception:
+            err = None
+    if err is not None:
+        raise err
+    return fn(*args)
+
+
 def powershell(script, timeout=60):
     """运行一段 PowerShell。用编码后的命令传入，引号和中文都不会出错；参数请先用 ps_quote 处理。"""
     pre = "$ProgressPreference='SilentlyContinue';[Console]::OutputEncoding=[Text.Encoding]::UTF8;"
@@ -213,6 +241,28 @@ def port_idle(port):
     return WIN and _port_pids(port) == []        # 别的系统连接会马上被拒绝，不用这个办法
 
 
+def _linux_listeners(port, root="/proc"):
+    """没有 lsof 时，从 /proc 里找谁在监听这个端口。查不到就当没有。"""
+    socks, out = set(), []
+    for f in ("tcp", "tcp6"):
+        try:
+            with open(f"{root}/net/{f}", encoding="ascii", errors="ignore") as fh:
+                for x in (line.split() for line in fh.readlines()[1:]):
+                    if len(x) > 9 and x[3] == "0A" and int(x[1].rsplit(":", 1)[-1], 16) == int(port):
+                        socks.add(f"socket:[{x[9]}]")
+        except (OSError, ValueError):
+            pass
+    for pid in (os.listdir(root) if socks and os.path.isdir(root) else []):
+        if pid.isdigit():
+            try:
+                if any(os.readlink(f"{root}/{pid}/fd/{n}") in socks for n in os.listdir(f"{root}/{pid}/fd")):
+                    with open(f"{root}/{pid}/cmdline", "rb") as fh:
+                        out.append((int(pid), fh.read().replace(b"\0", b" ").decode("utf-8", "replace").strip()))
+            except OSError:
+                pass                                            # 别人的进程，或者刚好退出了
+    return out
+
+
 def listeners(port):
     """哪些进程在监听这个端口：[(进程号, 启动命令)]。"""
     out = []
@@ -230,7 +280,10 @@ def listeners(port):
             if pid.strip().isdigit():
                 out.append((int(pid), cmd))
     else:
-        r = subprocess.run(["lsof", "-nP", f"-tiTCP:{int(port)}", "-sTCP:LISTEN"], capture_output=True, text=True)
+        try:
+            r = subprocess.run(["lsof", "-nP", f"-tiTCP:{int(port)}", "-sTCP:LISTEN"], capture_output=True, text=True)
+        except OSError:                                         # 精简的 Linux 没有 lsof：自己查系统的连接表
+            return _linux_listeners(port)
         env = dict(os.environ, LC_ALL="en_US.UTF-8")            # 不指定的话，路径里的中文可能变成乱码，认不出是不是自己
         for pid in r.stdout.split():
             out.append((int(pid), subprocess.run(["ps", "-ww", "-o", "command=", "-p", pid], capture_output=True, encoding="utf-8", errors="replace", env=env).stdout))

@@ -14,6 +14,8 @@
 """
 import os
 import re
+import shutil
+import tempfile
 
 from . import osutil, plugins, scenes, tables
 
@@ -100,7 +102,7 @@ class Matcher:
 
     def __init__(self, targets, value_map=None):
         self.vmap = dict(value_map or {})
-        self.index, self.region, self.kinds = {}, {}, {}
+        self.index, self.region, self.kinds, self.links = {}, {}, {}, {}
         for t in targets:
             name = t["name"]
             self.kinds[name] = t.get("kind") or "group"
@@ -115,6 +117,10 @@ class Matcher:
 
     def kind(self, key):
         return self.kinds.get(key, "group")
+
+    def at(self, sheet):
+        """这张表怎么认：没写归谁、靠别的表学来的，用学到的对应关系。"""
+        return self.links.get(sheet, self)
 
     def dim(self, key):
         """属于哪个维度：人 / 地区 / 其他分组。按部门拆时，别的列里写着地区是正常的，不用提醒。"""
@@ -142,6 +148,35 @@ class Matcher:
             if k:
                 return k
         return None
+
+
+def _lkey(v):
+    """拿来对照的写法：「浙江省」「浙江小计」和「浙江」算同一个；客户名里带地名的不算地区。"""
+    raw = str(v).strip()
+    m = SUB_RE.match(raw)
+    return norm_prov(raw) or (norm_prov(m[1]) or _nkey(m[1]) if m else _nkey(raw))
+
+
+class Linked(Matcher):
+    """这张表没写归谁，只写了他管的东西（地区、部门、客户…）：按从别的表学到的「它归谁」来认。
+    owner：{值: 归谁}；multi：{值: [好几位]}，这种不猜，留给人定。你手动指定过的优先。"""
+
+    def __init__(self, base, owner, multi):
+        self.__dict__.update(base.__dict__)
+        self.owner, self.multi, self.links = owner, multi, {}
+
+    def resolve(self, v):
+        raw = "" if v is None else str(v).strip()
+        if not raw:
+            return None
+        if raw in self.vmap:
+            return self.vmap[raw] or IGNORE
+        return self.owner.get(_lkey(raw))
+
+    def unsure(self, v):
+        """像是有归属、但说不准归谁的。"""
+        raw = "" if v is None else str(v).strip()
+        return bool(raw) and self.resolve(raw) is None and (_lkey(raw) in self.multi or norm_prov(raw) is not None)
 
 
 def resolve(v, value_map=None):
@@ -270,8 +305,21 @@ def _hint_score(v, prefer):
     return 0
 
 
-def _detect(ws, scan_rows=400, matcher=None, prefer=None):
-    """自动找按哪一列拆：返回 (列号, 表头行号, 数据起始行号) 或 None。
+def _below_head(rows, header, col, first):
+    """表头下面的数据从第几行开始。只有拆分列空着、又不像数据的才算小表头；写了别人名字的、有数字的，都是数据——当成表头会发给所有人。"""
+    r = header + 1
+    while r < first:
+        row = rows[r - 1]
+        nums = [v for v in row if isinstance(v, (int, float)) and not isinstance(v, bool)]
+        if (row[col] if col < len(row) else None) not in (None, "") or any(not (float(v).is_integer() and (1 <= v <= 31 or 1990 <= v <= 2100)) for v in nums) \
+                or nums and any(isinstance(v, str) and v.strip() for v in row) or any(isinstance(v, str) and v.strip() in ERR_VALUES for v in row) or _is_sum_row(row):
+            break
+        r += 1
+    return r
+
+
+def _detect(ws, scan_rows=400, matcher=None, prefer=None, only=None):
+    """自动找按哪一列拆：返回 (列号, 表头行号, 数据起始行号) 或 None。only：你指定了按哪一列，只看这一列。
     每一列数一数有多少格能对上拆分对象（地区、分组、人名），再按表头文字加分。"""
     max_c = min(ws.max_column or 1, 120)
     rows = list(ws.iter_rows(min_row=1, max_row=min(ws.max_row or 1, scan_rows), max_col=max_c, values_only=True))
@@ -283,7 +331,7 @@ def _detect(ws, scan_rows=400, matcher=None, prefer=None):
             return r is not None and r != IGNORE and not is_header_word(v)
         return bool(norm_prov(v))
 
-    for c in range(max_c):
+    for c in range(max_c) if only is None else [only - 1]:
         total, first, keys, filled = 0, None, set(), 0
         for i, row in enumerate(rows):
             v = row[c] if c < len(row) else None
@@ -298,7 +346,7 @@ def _detect(ws, scan_rows=400, matcher=None, prefer=None):
         # 证据要够：至少 2 行对得上，并且（对上了好几个不同对象，或这一列大部分都对得上）；
         # 一列里偶尔出现一个人名（如会议纪要里的「负责人」）不算，留给你手动选
         ratio = total / max(filled, 1)
-        if total < 2 or ratio < 0.3 or (len(keys) < 2 and ratio < 0.6):
+        if only is None and (total < 2 or ratio < 0.3 or (len(keys) < 2 and ratio < 0.6)):
             continue
         # 表头 = 第一个匹配值上方、离它最近的带表头字样的那一行（多段表格里后面几段的表头不能算）
         header, bonus = None, 0
@@ -318,16 +366,42 @@ def _detect(ws, scan_rows=400, matcher=None, prefer=None):
                     header, bonus = i, sc
                     break
         else:
-            start = max(first, header + 1)     # 表头和第一个值之间的小表头行（如「X86」）属于表头区
+            start = _below_head(rows, header, c, max(first, header + 1))     # 表头和第一个值之间的小表头行（如「X86」）属于表头区
         score = total + bonus
         if best is None or score > best[0]:
             best = (score, c + 1, header, start)
-    if not best or best[0] < 2:
+    if not best or best[0] < 2 and only is None:
         return None
     _, col, header, start = best
-    if header is None:
-        header = start - 1
+    if header is None:                          # 表头不是常见的字样：第一个匹配值上面，格子填得最满的那行里最靠上的
+        n = [sum(1 for v in row if v not in (None, "")) for row in rows[:start - 1]]
+        header = n.index(max(n)) + 1 if n and max(n) else start - 1
+        start = _below_head(rows, header, col - 1, start)
     return col, header, start
+
+
+def _people_col(ws, headers, first):
+    """哪一列写着人名：列名像（姓名、负责人…），下面大半也真是人名。返回 {col, name, n 几个人}。"""
+    from . import whois
+    hs = [h for h in headers if whois._HINT.search(h["name"])]
+    if not hs:
+        return None
+    seen = {h["col"]: [] for h in hs}
+    for row in ws.iter_rows(min_row=first, max_row=first + 400, max_col=max(seen), values_only=True):
+        for c, l in seen.items():
+            v = str(row[c - 1]).strip() if c <= len(row) and row[c - 1] is not None else ""
+            if v and not ROW_SUM_RE.search(v) and not SUMMARY_RE.search(v):
+                l.append(v)
+    best = None
+    for h in hs:
+        l = seen[h["col"]]
+        ok = [v for v in l if all(whois.is_person(n, h["name"]) for n in whois.parts(v, h["name"]))]
+        n = len({whois.clean(v) for v in ok})
+        if n >= 2 and len(ok) >= 0.7 * len(l):
+            k = (bool(whois._NAMED.search(h["name"])), len(ok) / len(l))
+            if best is None or k > best[0]:
+                best = (k, {"col": h["col"], "name": h["name"], "n": n})
+    return best and best[1]
 
 
 def _guess_header(ws):
@@ -364,8 +438,12 @@ def sheet_meta(path):
                 hid, merges, uncomputed, hcols = set(), [], 0, set()
                 try:
                     with z.open(t) as fh:
-                        for ev, el in ET.iterparse(fh, events=("end",)):
+                        data = None
+                        for ev, el in ET.iterparse(fh, events=("start", "end")):
                             tag = el.tag.rsplit("}", 1)[-1]
+                            if ev == "start":
+                                data = el if tag == "sheetData" else data
+                                continue
                             if tag == "c":
                                 kids = {k.tag.rsplit("}", 1)[-1]: k for k in el}
                                 # 没有 <v>，或 <v> 空着又不是文字类型（Excel 算出空字符串时会标 t="str"，那不算）
@@ -375,6 +453,8 @@ def sheet_meta(path):
                                 if el.get("hidden") in ("1", "true"):
                                     hid.add(int(el.get("r")))
                                 el.clear()
+                                if data is not None:
+                                    data.clear()                          # 看过的行就扔掉，一百多万行也不占内存
                             elif tag == "col" and el.get("hidden") in ("1", "true"):
                                 hcols.update(range(int(el.get("min", 0)), int(el.get("max", 0)) + 1))
                             elif tag == "mergeCell":
@@ -412,7 +492,7 @@ NUMLIKE = re.compile(r"^[-+¥$]?[\d,.]+%?$|^\d{2,4}[-/.年]\d{1,2}")
 def column_values(path, sheets, limit=60, scan=5000):
     """每张可见表里，哪些列适合用来拆（值有重复、种类不多、不是数字日期）。
     返回 {表名: [{col, name, n, values}]}，给页面选列和 AI 分析用。"""
-    wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
+    wb = tables.open_book(path)
     out = {}
     try:
         for sh in sheets:
@@ -445,23 +525,218 @@ def column_values(path, sheets, limit=60, scan=5000):
     return out
 
 
-def analyze_workbook(path, opts=None, mine=None, matcher=None, prefer=None):
-    """每个工作表：处理方式、按哪列拆、各对象行数、认不出的值、核对数。"""
+def _inner(merges, frm):
+    """合并区域里除了第一格都不算数（有的文件里还留着旧值）：{行: [(从哪列, 到哪列)]}。"""
+    out = {}
+    for r1, c1, r2, c2 in merges:
+        for r in range(max(r1, frm), min(r2, r1 + 200000) + 1):
+            out.setdefault(r, []).append((c1 + (r == r1), c2))
+    return out
+
+
+def _t(v):
+    return re.sub(r"\s+", "", str(v)) if v is not None else ""
+
+
+def _same_cols(ws, names):
+    """前 12 行里，列名和这几个一样的是哪几列。"""
+    if not names:
+        return []
+    return list(dict.fromkeys(ci for row in ws.iter_rows(min_row=1, max_row=12, max_col=200, values_only=True) for ci, v in enumerate(row, 1) if _t(v) in names))
+
+
+def _cell_text(v):
+    """拿来认归属的文字：数字、日期、汇总、表头字样都不算。"""
+    if not isinstance(v, str):
+        return ""
+    t = v.strip()
+    ok = 0 < len(t) <= 40 and re.search(r"[^\W\d_]", t) and t not in ERR_VALUES and not is_header_word(t) and not ROW_SUM_RE.search(t) and not SUMMARY_RE.search(t)
+    return t if ok else ""
+
+
+_col_key = lambda name: _t((name or "").split("·")[-1])
+_keyish = lambda name: any(h in name for h in HEADER_HINTS + PERSON_HINTS)
+
+
+def _learn(src, read, matcher):
+    """从同时写着「归谁」和别的内容的表里，学出每个地区、部门、客户…归谁。
+    返回 {列名: {owner: {值: 谁}, multi: {值: [好几位]}, region: 是不是地区, from: [工作表…]}}，只留靠得住的列。"""
+    from math import log10
+    got, share, names = {}, {}, {}
+    for s in src:
+        rows, eff, merges = read[s["sheet"]]
+        who = {}
+        for rn, vals in rows:
+            p, how = eff[rn]
+            v = vals[s["col"] - 1] if s["col"] - 1 < len(vals) else None
+            if how in ("blank", "summary", "header") or p == IGNORE or v not in (None, "") and SUB_RE.match(str(v)):
+                continue
+            p = p or _cell_text(v)                                       # 不在这次名单里的人也要记：他的那些不能算成别人的
+            if p:
+                who[rn] = p
+                share[p] = share.get(p, 0) + 1
+                names[_nkey(p)] = p
+        for h in s["headers"]:
+            c, key = h["col"], _col_key(h["name"])
+            if c == s["col"] or not key:
+                continue
+            top, last, cells = _merge_top(merges, c), None, []
+            val = {rn: vals[c - 1] if c - 1 < len(vals) else None for rn, vals in rows}
+            for rn in who:
+                v = val[top[rn]] if val[rn] in (None, "") and rn in top and top[rn] in val else val[rn]
+                cells.append((rn, _cell_text(v), v in (None, "")))
+            sparse = sum(1 for x in cells if x[2]) >= len(cells) * .2      # 同一组只写一次的写法：空着的算上一个的
+            for rn, t, empty in cells:
+                t = last if empty and sparse else t
+                last = t
+                if t:
+                    d = got.setdefault(key, {"n": {}, "from": [], "seen": 0})
+                    o = d["n"].setdefault(_lkey(t), {})
+                    o[who[rn]] = o.get(who[rn], 0) + 1
+                    if s["sheet"] not in d["from"]:
+                        d["from"].append(s["sheet"])
+    out, total = {}, sum(share.values()) or 1
+    for key, d in got.items():
+        owner = {v: next(iter(o)) for v, o in d["n"].items() if len(o) == 1}
+        multi = {v: sorted(o) for v, o in d["n"].items() if len(o) > 1}
+        region = sum(1 for v in d["n"] if norm_prov(v)) >= len(d["n"]) * .8
+        near = region or _keyish(key)
+        # 同一个值反复出现、每次都是同一个人，才不像是碰巧（状态、备注这类列也可能碰巧一人一种）
+        sure = sum((sum(d["n"][v].values()) - 1) * -log10(share[p] / total) for v, p in owner.items())
+        if len(set(owner.values())) < 2 or len(multi) > len(d["n"]) * (.6 if near else .2) or not near and (sure < 3 or len(owner) < 4):
+            continue
+        out[key] = {"owner": owner, "multi": multi, "region": region, "near": near, "from": d["from"]}
+    return out, names
+
+
+def _borrow(wb, info, read, sheet_opts, mine, matcher, prefer):
+    """没写归谁的表，用哪一列、按什么对应关系来认：逐张给出 (第几张, 设置, 认法, 核对函数)。"""
+    vis = [s for s in info if not s.get("hidden")]
+    dims = lambda s: {matcher.dim(k) for k in s["counts"] if k != IGNORE}
+    has = [s for s in vis if s["mode"] == "split" and s["col"] and any(k in mine for k in s["counts"])]
+    lead = [s for s in has if (sheet_opts.get(s["sheet"]) or {}).get("col") or prefer and s["col_name"] in prefer] or has
+    want = {matcher.dim(k) for s in lead for k in s["counts"] if k in mine}
+    # 你手动指定过归谁的值不算「这张表自己写着归谁」：不然指定了一个，其余的反而都不认了
+    said = lambda s: any(v not in matcher.vmap and matcher.dim(matcher.resolve(v)) in want for v in
+                         {str(vals[s["col"] - 1]).strip() for _, vals in read[s["sheet"]][0] if s["col"] - 1 < len(vals) and vals[s["col"] - 1] is not None}
+                         if matcher.resolve(v) not in (None, IGNORE)) if s["col"] and s["sheet"] in read else False
+    src = [s for s in has if dims(s) & want and said(s)]
+    todo = []
+    for i, s in enumerate(info):
+        so = sheet_opts.get(s["sheet"]) or {}
+        if not s.get("hidden") and s not in src and so.get("mode") in (None, "split") and not so.get("own") and not said(s) and not (so.get("col") and any(k in mine for k in s["counts"]) and dims(s) - want):
+            todo.append((i, s, so))
+    if not todo or not src:
+        return
+    learned, names = _learn(src, read, matcher)
+    title = next((s["col_name"] for s in lead if s["col_name"]), "")
+    person = lambda x: names.get(_nkey(x)) or next((k for k in [matcher.index.get(_nkey(x))] if k and matcher.dim(k) in want), None) if isinstance(x, str) and x.strip() else None
+
+    def look_up(s, so):
+        """这张表里哪一列能用学到的对应关系：(列, 列名, 对应关系, 每列的列名, 每行)。"""
+        ws, best = wb[s["sheet"]], None
+        rows = [vals for _, vals in read[s["sheet"]][0]] if s["sheet"] in read else list(ws.iter_rows(max_row=5000, max_col=60, values_only=True))
+        heads = {h["col"]: _col_key(h["name"]) for h in s["headers"]}
+        for key in learned:
+            for c in _same_cols(ws, {key}):
+                heads.setdefault(c, key)
+        for c in [int(so["col"])] if so.get("col") else sorted(heads):
+            texts = [_lkey(t) for t in (_cell_text(r[c - 1]) if c - 1 < len(r) else "" for r in rows) if t]
+            for key, d in learned.items():
+                if not texts or heads.get(c) != key and not (d["region"] and sum(1 for t in texts if norm_prov(t)) >= len(texts) * .8):
+                    continue
+                hit = sum(1 for t in texts if t in d["owner"] or t in d["multi"])
+                if hit >= len(texts) * (.5 if d["near"] else .8):
+                    sc = (sum(1 for t in texts if t in d["owner"]), d["near"], -c)
+                    if best is None or sc > best[0]:
+                        best = (sc, c, key, d)
+        return best and best[1:], heads, rows
+
+    def written(best, rows):
+        """其实写着名字、只是没有列名的那一列。学到的对应关系能对上的行必须全都一致；有两列都像就不用。"""
+        full, seen = [r for r in rows if _nonempty(r)], {}
+        for r in full:
+            by = best[2]["owner"].get(_lkey(r[best[0] - 1])) if best and best[0] - 1 < len(r) and _cell_text(r[best[0] - 1]) else None
+            for ci, x in enumerate(r[:200]):
+                p = person(x)
+                if p or by or _cell_text(x):
+                    e = seen.setdefault(ci + 1, [0, 0, 0, 0])                 # 写着名字的、别的文字、和对应关系一致的、应该有却没写或不一致的
+                    e[0] += bool(p)
+                    e[1] += not p and bool(_cell_text(x))
+                    e[2] += bool(p and by and p == by)
+                    e[3] += bool(by and p != by)
+        got = [c for c, e in seen.items() if e[0] >= 3 and e[0] >= e[1] * 9 and (e[2] >= 3 and not e[3] if best else e[0] >= len(full) * .6)]
+        return got[0] if len(got) == 1 else None
+
+    rest = []
+    for i, s, so in todo:
+        best, _, rows = look_up(s, so)
+        c = None if so.get("col") else written(best, rows)
+        if not c:
+            rest.append((i, s, so))
+            continue
+
+        def note(s, rows, eff, c=c):
+            if not s["col_name"]:
+                s["named"] = s["col_name"] = _col_letter(c) + " 列"
+                s["headers"] = sorted(s["headers"] + [{"col": c, "name": s["col_name"]}], key=lambda h: h["col"])
+        yield i, dict(so, col=c, mode="split"), matcher, note
+        src.append(info[i])
+    if len(rest) < len(todo):                                                 # 这些表里也写着谁管什么，再学一遍
+        learned, names = _learn(src, read, matcher)
+    for i, s, so in rest:
+        best, heads, _ = look_up(s, so)
+        if not best:
+            continue
+        c, key, d = best
+        link = Linked(matcher, d["owner"], d["multi"])
+        twins = [x for x, k in heads.items() if x != c and k == key]          # 左右并排放着两块，行没对齐就会带出别人的
+
+        def tune(s, rows, eff, c=c, d=d, link=link, twins=twins, key=key):
+            clash, people = {}, {}
+            for rn, vals in rows:
+                p = eff[rn][0]
+                v = str(vals[c - 1]).strip() if c - 1 < len(vals) and vals[c - 1] is not None else ""
+                if p and p != IGNORE and v not in link.vmap:
+                    near = {names.get(_nkey(x)) or (matcher.index.get(_nkey(x)) if matcher.dim(p) == matcher.dim(matcher.index.get(_nkey(x))) else None)
+                            for ci, x in enumerate(vals) if ci != c - 1 and isinstance(x, str) and x.strip()}
+                    near |= {d["owner"].get(_lkey(vals[x - 1])) for x in twins if x - 1 < len(vals) and _cell_text(vals[x - 1])}
+                    near -= {None, p}
+                    if near:                                                 # 同一行别处写着另一位：不猜
+                        eff[rn] = (None, "clash")
+                        clash.setdefault(v or p, sorted({p, *near}))
+                if v and _lkey(v) in d["multi"] and eff[rn][0] is None:
+                    people[v] = d["multi"][_lkey(v)]
+            s["link"], s["via"] = link, {"who": title, "by": s["col_name"] or key, "from": d["from"][:3], "multi": dict(list(people.items())[:30]), "clash": dict(list(clash.items())[:30])}
+        yield i, dict(so, col=c, mode="split"), link, tune
+
+
+def analyze_workbook(path, opts=None, mine=None, matcher=None, prefer=None, read=None):
+    """每个工作表：处理方式、按哪列拆、各对象行数、认不出的值、核对数。read：给一个空字典，就把读到的每一行也留给后面拆分用。
+    有的表没写归谁、只写了他管的地区或客户：从同时写着两样的表里学出对应关系，再用过来（s["via"]、s["link"]）。"""
     opts = opts or {}
     sheet_opts = opts.get("sheets") or {}
     vmap = matcher if matcher is not None else (opts.get("value_map") or {})
     mine = mine or set()
-    wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
+    read = {} if read is None else read
+    wb = tables.open_book(path)
     meta = sheet_meta(path)
-    info = []
-    for ws in wb.worksheets:
+    info, same = [], []
+    order = {ws.title: i for i, ws in enumerate(wb.worksheets)}
+
+    def one(ws, so, m, tune=None):
         sm = meta["sheets"].get(ws.title) or {"hidden": set(), "merges": [], "uncomputed": 0}
         hid_rows = sm["hidden"]
-        if ws.sheet_state != "visible":
-            info.append({"sheet": ws.title, "hidden": True, "mode": "drop"})
-            continue
-        so = sheet_opts.get(ws.title) or {}
-        det = _detect(ws, matcher=matcher, prefer=prefer)
+        det = _detect(ws, matcher=m, prefer=prefer)
+        if not so.get("col") and m is not None:                # 你指定了按哪一列，别的表里有同名的列也按它
+            for c in _same_cols(ws, same):
+                d = _detect(ws, matcher=m, prefer=prefer, only=c)
+                if d and any(m.resolve(r[0]) in mine for r in ws.iter_rows(min_row=d[2], max_row=d[2] + 400, min_col=c, max_col=c, values_only=True)):
+                    det = d
+                    break
+        auto = det
+        if so.get("col") and (not det or det[0] != int(so["col"])):
+            det = _detect(ws, matcher=m, prefer=prefer, only=int(so["col"])) or det
         header = det[1] if det else _guess_header(ws)
         if so.get("header_row"):
             header = int(so["header_row"])
@@ -475,14 +750,19 @@ def analyze_workbook(path, opts=None, mine=None, matcher=None, prefer=None):
             headers = [{"col": i + 1, "name": n[:cut_]} for i, n in enumerate(names) if any(i < len(r) and r[i] not in (None, "") for r in near[a:b + 1])]
         col = so.get("col") or (det[0] if det else None)
         mode = so.get("mode") or ("split" if col else "drop")
-        data_row = (det[2] if det and not so.get("col") and not so.get("header_row") else max(header, last) + 1)
+        data_row = (det[2] if det and int(so.get("col") or det[0]) == det[0] and not so.get("header_row") else max(header, last) + 1)
         fill = so.get("fill_down", True) is not False
-        s = {"sheet": ws.title, "hidden": False, "mode": mode, "col": col, "auto_col": det[0] if det else None,
+        s = {"sheet": ws.title, "hidden": False, "mode": mode, "col": col, "auto_col": auto[0] if auto else None,
              "header_row": header, "header_last": last, "data_row": data_row, "headers": headers,
              "col_name": next((h["name"] for h in headers if h["col"] == col), None),
              "counts": {}, "unknown": {}, "blank": 0, "total": 0, "filled": 0, "merged": 0,
              "fill_down": fill, "uncomputed": sm["uncomputed"]}
+        if so.get("col") and s["col_name"]:
+            same.append(_t(s["col_name"].split("·")[-1]))
         if not col:
+            who = _people_col(ws, headers, data_row)              # 写着人名、只是联系人里还没有这些人：告诉你可以按这一列拆
+            if who:
+                s["people"] = who
             # 找不到拆分列：看看是不是省名横着排在表头上（每个省一列），提示人工处理
             for row in ws.iter_rows(min_row=1, max_row=min(ws.max_row or 1, 12), max_col=120, values_only=True):
                 n = sum(1 for v in row if norm_prov(v))
@@ -492,12 +772,28 @@ def analyze_workbook(path, opts=None, mine=None, matcher=None, prefer=None):
         if col:
             anomalies = {}
             rows, cell_rows = [], {}
-            for ri, cells in enumerate(ws.iter_rows(min_row=data_row, max_col=max(col, 60))):
+            merges = [m for m in sm["merges"] if m[2] >= data_row]
+            inner = _inner(merges, data_row)
+            for ri, cells in enumerate(ws.iter_rows(min_row=data_row, max_col=max(col, 60, min(200, ws.max_column or 0)))):
                 rn = data_row + ri
                 vals = [c.value for c in cells]
+                for c1, c2 in inner.get(rn, ()):
+                    for c in range(c1, min(c2, len(vals)) + 1):
+                        vals[c - 1] = None
+                odd = [(ci, f"错误值 {v.strip()}" if isinstance(v, str) else "百分比超过 1000%") for ci, v in enumerate(vals[:60])
+                       if isinstance(v, str) and v.strip() in ERR_VALUES
+                       or isinstance(v, (int, float)) and not isinstance(v, bool) and abs(v) >= 10 and "%" in str(getattr(cells[ci], "number_format", ""))]
+                if odd:
+                    cell_rows[rn] = odd
+                while vals and vals[-1] is None:                       # 后面空着的格子不留，大表能省一大半内存
+                    vals.pop()
+                if not vals and rows and not rows[-1][1]:                # 连着的空行只记最后一行：有的表范围一直拉到第一百多万行
+                    rows.pop()
                 rows.append((rn, vals))
-                cell_rows[rn] = [getattr(c, "number_format", "") for c in cells[:60]]
-            eff = effective_groups(rows, col, vmap, _merge_top(sm["merges"], col), fill)
+            eff = effective_groups(rows, col, m if m is not None else vmap, _merge_top(merges, col), fill)
+            if tune:
+                tune(s, rows, eff)
+            read[ws.title] = (rows, eff, merges)
             for rn, vals in rows:
                 p, how = eff[rn]
                 if how == "blank":
@@ -511,18 +807,11 @@ def analyze_workbook(path, opts=None, mine=None, matcher=None, prefer=None):
                 if rn in hid_rows:
                     s["hidden_rows"] = s.get("hidden_rows", 0) + 1
                 elif p and p != IGNORE and p in mine:
-                    fmts = cell_rows[rn]
-                    for ci, cv in enumerate(vals[:60]):
-                        issue = None
-                        if isinstance(cv, str) and cv.strip() in ERR_VALUES:
-                            issue = f"错误值 {cv.strip()}"
-                        elif isinstance(cv, (int, float)) and not isinstance(cv, bool) and "%" in str(fmts[ci] if ci < len(fmts) else "") and abs(cv) >= 10:
-                            issue = "百分比超过 1000%"
-                        if issue:
-                            a = anomalies.setdefault((p, issue), {"group": p, "issue": issue, "rows": [], "cells": 0})
-                            a["cells"] += 1
-                            if rn not in a["rows"] and len(a["rows"]) < 8:
-                                a["rows"].append(rn)
+                    for _, issue in cell_rows.get(rn, ()):
+                        a = anomalies.setdefault((p, issue), {"group": p, "issue": issue, "rows": [], "cells": 0})
+                        a["cells"] += 1
+                        if rn not in a["rows"] and len(a["rows"]) < 8:
+                            a["rows"].append(rn)
                 if p is None:
                     v = vals[col - 1] if col - 1 < len(vals) else None
                     if how in ("summary",) or (v not in (None, "") and SUMMARY_RE.search(str(v).strip())):
@@ -534,6 +823,9 @@ def analyze_workbook(path, opts=None, mine=None, matcher=None, prefer=None):
                     else:
                         k = str(v).strip()[:30]
                         s["unknown"][k] = s["unknown"].get(k, 0) + 1
+                        at = s.setdefault("unknown_at", {}).setdefault(k, [])
+                        if len(at) < 8:
+                            at.append(rn)
                 elif p == IGNORE:
                     s["counts"][IGNORE] = s["counts"].get(IGNORE, 0) + 1
                 else:
@@ -543,15 +835,63 @@ def analyze_workbook(path, opts=None, mine=None, matcher=None, prefer=None):
             for row in ws.iter_rows(min_row=last + 1, max_col=60, values_only=True):
                 if any(v not in (None, "") for v in row[:60]):
                     s["total"] += 1
-        info.append(s)
+        return s
+
+    for ws in sorted(wb.worksheets, key=lambda w: not (sheet_opts.get(w.title) or {}).get("col")):     # 你指定了列的先看
+        if ws.sheet_state != "visible":
+            info.append({"sheet": ws.title, "hidden": True, "mode": "drop"})
+            continue
+        info.append(one(ws, sheet_opts.get(ws.title) or {}, matcher))
+    if matcher is not None and mine:
+        for i, so, link, tune in _borrow(wb, info, read, sheet_opts, mine, matcher, prefer):
+            s = one(wb[info[i]["sheet"]], so, link, tune)
+            s["auto_col"] = s["auto_col"] or s["col"]
+            info[i] = s
     wb.close()
+    info.sort(key=lambda s: order[s["sheet"]])
     info_meta = {k: meta[k] for k in ("pivots", "charts", "external")}
     for s in info:
         s.setdefault("book", info_meta)
     return info
 
 
-SPLIT_VERSION = "2026-12-21.1"   # 拆分逻辑有改动就改这个号，旧的拆分缓存自动失效
+def _also(path, sheet, col, names, vals):
+    """选了这张表的这一列以后，同一个文件里别的表会怎么拆：[{sheet, how, by, ask: {说不准的值: [可能是谁]}}]。
+    how：same 自己写着；via 靠对应关系；none 找不到归谁，不附。"""
+    tg = [{"name": n, "aliases": [n], "kind": "group"} for n in names]
+    out = []
+    for s in analyze_workbook(path, {"sheets": {sheet: {"col": int(col), "mode": "split"}}, "value_map": vals or {}}, set(names), Matcher(tg, vals)):
+        if s.get("hidden") or s["sheet"] == sheet:
+            continue
+        v = s.get("via") or {}
+        ok = s["mode"] == "split" and any(k in names for k in s["counts"])
+        ask = {k: v["multi"].get(k) or v["clash"].get(k) or [] for k in s["unknown"] if k in v["multi"] or k in v["clash"] or norm_prov(k) or v["by"] and _keyish(v["by"]) and len(s["unknown"]) <= 5} if ok and v else {}
+        out.append({"sheet": s["sheet"], "how": "none" if not ok else "via" if v else "same", "by": s["col_name"] or "", "ask": dict(list(ask.items())[:20])})
+    return out
+
+
+def look(path, targets, sheet=None, col=None, vals=None):
+    """拆分前看一眼：用哪张表、按哪一列、列名、数据从第几行开始、这一列每个值几行、别的表怎么拆。"""
+    plan = [x for x in analyze_workbook(path, {}, {t["name"] for t in targets}, Matcher(targets)) if not x.get("hidden")]
+    if not plan:
+        raise ValueError("这个文件里没有可见的工作表")
+    sh = next((x for x in plan if x["sheet"] == sheet), None) or next((x for x in plan if x.get("col")), None) or next((x for x in plan if x.get("people")), plan[0])
+    c = int(col) if col else sh.get("col") or (sh.get("people") or {}).get("col")
+    data_row = sh.get("data_row") if (not col or int(col) == sh.get("col")) else max(sh.get("header_row") or 1, sh.get("header_last") or 0) + 1
+    counts = {}
+    if c:
+        wb = tables.open_book(path)
+        for row in wb[sh["sheet"]].iter_rows(min_row=data_row, min_col=c, max_col=c, values_only=True):
+            t = str(row[0]).strip() if row[0] is not None else ""
+            if t and not is_header_word(t):
+                counts[t] = counts.get(t, 0) + 1
+        wb.close()
+    names = [v for v in counts if not ROW_SUM_RE.search(v) and not (SUMMARY_RE.search(v) and not norm_prov(v))]
+    also = _also(path, sh["sheet"], c, names[:300], vals) if len(plan) > 1 and 1 < len(names) else []
+    return sh, c, sh.get("headers") or [], data_row, counts, also, [{"sheet": x["sheet"], "col": x.get("col"), "headers": x.get("headers", [])} for x in plan]
+
+
+SPLIT_VERSION = "2026-12-23.5"   # 拆分逻辑有改动就改这个号，旧的拆分缓存自动失效
 
 
 def _remap_ranges(ranges, rowmap, keep_from):
@@ -622,27 +962,9 @@ def _others_named(text, wanted):
     return None
 
 
-def _filter_rows(ws, keep_from, col, wanted, vmap, fill_down=True, count_data_only=False):
-    """删除 keep_from 行之后、不属于 wanted 省的行（成块删除，从下往上）。
-    - 表中间的分段表头（拆分列写着「省区」的行 + 紧跟的小表头 + 上面一行标题）在这一段有本省数据时保留；
-    - 拆分列是合并单元格、或同一组只写一次省名：按所在组归属；
-    - 行高、隐藏、分组层级、合并单元格、条件格式、下拉框、表格、筛选范围都跟着保留下来的行移动。
-    返回本省数据行数。"""
-    last = ws.max_row
-    maxc = min(max(ws.max_column or 1, col), 200)
-    merges = [(m.min_row, m.min_col, m.max_row, m.max_col) for m in ws.merged_cells.ranges if m.max_row >= keep_from]
-    merge_vals = {m: ws.cell(m[0], m[1]).value for m in merges}
-    # 直接从单元格表里取值（ws.iter_rows 会给每个空位置都创建单元格，大表很慢）
-    rv = {}
-    for (r, c), cell in ws._cells.items():
-        if r >= keep_from and c <= maxc and cell.value is not None:
-            rv.setdefault(r, [None] * maxc)[c - 1] = cell.value
-    empty = [None] * maxc
-    rows = [(r, rv.get(r, empty)) for r in range(keep_from, last + 1)]
-    eff = effective_groups(rows, col, vmap, _merge_top(merges, col), fill_down)
-    for m in merges:
-        ws.unmerge_cells(start_row=m[0], start_column=m[1], end_row=m[2], end_column=m[3])
-
+def _keep_rows(rows, eff, col, wanted, keep_from):
+    """这一份要留下哪些行：(行号的集合, 其中数据有几行)。
+    表中间的分段表头（拆分列写着「省区」的行 + 紧跟的小表头 + 上面一行标题）在这一段有本省数据时保留。"""
     keep = {rn for rn, _ in rows if eff[rn][0] in wanted}
     n_data = len(keep)
     # 分段表头：拆分列是「省区」等表头字样、且整行没有数字
@@ -653,7 +975,7 @@ def _filter_rows(ws, keep_from, col, wanted, vmap, fill_down=True, count_data_on
         run = [rows[i][0]]
         j = i + 1
         while j < len(rows) and _nonempty(rows[j][1]) and not _has_num(rows[j][1]) \
-                and rows[j][1][col - 1] in (None, "") and eff[rows[j][0]][0] is None:
+                and (rows[j][1][col - 1] if col - 1 < len(rows[j][1]) else None) in (None, "") and eff[rows[j][0]][0] is None:
             run.append(rows[j][0])
             j += 1
         nxt = heads[k + 1] if k + 1 < len(heads) else len(rows)
@@ -669,6 +991,33 @@ def _filter_rows(ws, keep_from, col, wanted, vmap, fill_down=True, count_data_on
         if b >= 0 and not _nonempty(rows[b][1]) and rows[b][0] != keep_from and any(r in keep for r in range(keep_from, rows[b][0])):
             run.insert(0, rows[b][0])                 # 和上一段之间留一个空行
         keep.update(run)
+    return keep, n_data
+
+
+def _filter_rows(ws, keep_from, col, wanted, vmap, fill_down=True, count_data_only=False, ready=None):
+    """删除 keep_from 行之后、不属于 wanted 省的行。ready：已经算好的 (留哪些行, 数据几行)，没给就现算。
+    - 拆分列是合并单元格、或同一组只写一次省名：按所在组归属；
+    - 行高、隐藏、分组层级、合并单元格、条件格式、下拉框、表格、筛选范围都跟着保留下来的行移动。
+    返回本省数据行数。"""
+    maxc = min(max(ws.max_column or 1, col), 200)
+    merges = [(m.min_row, m.min_col, m.max_row, m.max_col) for m in ws.merged_cells.ranges if m.max_row >= keep_from]
+    merge_vals = {m: ws.cell(m[0], m[1]).value for m in merges}
+    if ready is None:
+        # 直接从单元格表里取值（ws.iter_rows 会给每个空位置都创建单元格，大表很慢）
+        rv = {}
+        for (r, c), cell in ws._cells.items():
+            if r >= keep_from and c <= maxc and cell.value is not None:
+                rv.setdefault(r, [None] * maxc)[c - 1] = cell.value
+        empty, rows, at = [None] * maxc, [], keep_from
+        for r in sorted(rv):                                          # 连着的空行只记最后一行
+            if r > at:
+                rows.append((r - 1, empty))
+            rows.append((r, rv[r]))
+            at = r + 1
+        ready = _keep_rows(rows, effective_groups(rows, col, vmap.at(ws.title) if isinstance(vmap, Matcher) else vmap, _merge_top(merges, col), fill_down), col, wanted, keep_from)
+    keep, n_data = ready
+    for m in merges:
+        ws.unmerge_cells(start_row=m[0], start_column=m[1], end_row=m[2], end_column=m[3])
 
     keep_rows = sorted(keep)
     # 记下保留行原来的行格式（高度 / 隐藏 / 分组）
@@ -818,18 +1167,22 @@ def verify_split(out, specs, wanted, vmap):
     - 其他列里有单元格正好是别的对象名 -> 提醒你确认（可能是拆分列选错了）；
     - 只是以别处地名开头的（客户名常这样）偶尔出现不算，同一列里占到三成才提醒。"""
     problems, warns = [], []
-    wb = openpyxl.load_workbook(out, read_only=True, data_only=True)
+    wb = tables.open_book(out)
     try:
         for sheet, data_row, col in specs:
             if sheet not in wb.sheetnames:
                 continue
             ws = wb[sheet]
             loose, filled = {}, {}
+            own = vmap.at(sheet) if isinstance(vmap, Matcher) else vmap
             for rn, vals in enumerate(ws.iter_rows(min_row=1, max_col=min(200, max(col, ws.max_column or col)), values_only=True), 1):
                 v = vals[col - 1] if col - 1 < len(vals) else None
-                p = resolve(v, vmap)
+                p = resolve(v, own)
                 if p and p != IGNORE and p not in wanted and not SUB_RE.match(str(v)):
                     problems.append(f"「{sheet}」第 {rn} 行是 {p} 的")
+                    break
+                if isinstance(own, Linked) and rn >= data_row and own.unsure(v):
+                    problems.append(f"「{sheet}」第 {rn} 行的「{str(v).strip()[:20]}」说不准归谁")
                     break
                 if rn >= data_row and len(warns) < 3:
                     for ci, cv in enumerate(vals):
@@ -852,10 +1205,134 @@ def verify_split(out, specs, wanted, vmap):
     return {"ok": not problems, "problems": problems, "warns": warns}
 
 
-def _make_group(path, out, keep, split_specs, wanted, vmap, fills=None):
-    """生成某一个省的文件（独立函数，可以在子进程里并行跑）。返回 (文件, 本省行数, 去掉的对象, 复核结果)。"""
-    fills = fills or {}
-    wb = openpyxl.load_workbook(path, data_only=True)
+def _part_of(z):
+    """工作表名 -> 它在文件里的位置。"""
+    import xml.etree.ElementTree as ET
+    rel = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id"
+    to = {r.get("Id"): r.get("Target") or "" for r in ET.fromstring(z.read("xl/_rels/workbook.xml.rels"))}
+    out = {}
+    for sh in ET.fromstring(z.read("xl/workbook.xml")).iter():
+        if sh.tag.endswith("}sheet"):
+            t = to.get(sh.get(rel), "").lstrip("/")
+            out[sh.get("name")] = t if t.startswith("xl/") else "xl/" + t
+    return out
+
+
+_ROW = re.compile(rb"<(?:\w+:)?row\b(?:[^>]*?\sr=[\"'](\d+)[\"'])?[^>]*?(?:/>|>.*?</(?:\w+:)?row>)", re.S)
+_FULL = re.compile(rb"<(?:\w+:)?(?:v|is|f)[\s/>]")          # 这一行里有内容（不只是格式）
+_ROW_OPEN = re.compile(rb"<(?:\w+:)?row[\s/>]")
+
+
+MANY_BLANK = 2000          # 连着这么多空行就不带了：多半是整列设过格式，范围被拉到第一百多万行，打开一次要占一两个 GB
+
+
+def _thin(path, outs):
+    """大表先瘦身：一份只留自己的行，别人的行不带进来，后面打开时又快又省内存。行号不变，格式和合并都不动。
+    outs：[(输出文件, {工作表名: (从第几行开始, 留哪些行)})]，没写到的工作表清空（后面本来就要删掉）。行上没写行号的不敢动，报错退回老办法。"""
+    import zipfile
+    with zipfile.ZipFile(path) as z:
+        sheets = {part: name for name, part in _part_of(z).items()}
+        dst = [zipfile.ZipFile(o, "w", zipfile.ZIP_DEFLATED, compresslevel=1) for o, _ in outs]
+        try:
+            for it in z.infolist():
+                name = sheets.get(it.filename)
+                if name is None:
+                    raw = z.read(it)
+                    for d in dst:
+                        d.writestr(it.filename, raw)
+                    continue
+                rules = [r.get(name, (1, ())) for _, r in outs]
+                bufs, blank, end, full = [[] for _ in outs], [], 0, 0      # end：这一段空行到第几行；full：上一个有内容的是第几行
+
+                def flush():
+                    if end - full <= MANY_BLANK:                           # 表格末尾留着给人填的几行空格子照样带上
+                        for r, b in blank:
+                            for x, (frm, keep) in zip(bufs, rules):
+                                if r < frm or r in keep:
+                                    x.append(b)
+                    blank.clear()
+
+                def put(b):
+                    if b:
+                        for x in bufs:
+                            x.append(b)
+                with z.open(it) as fh:
+                    left = b""
+                    while True:
+                        more = fh.read(1 << 20)
+                        left, at = left + more, 0
+                        for m in _ROW.finditer(left):
+                            if m[1] is None:
+                                raise ValueError("行上没有行号")
+                            r, gap = int(m[1]), left[at:m.start()]
+                            at = m.end()
+                            if gap:
+                                flush()
+                                put(gap)
+                            if not _FULL.search(m[0]):
+                                end = r
+                                if r - full <= MANY_BLANK:
+                                    blank.append((r, m[0]))
+                                continue
+                            flush()
+                            full = end = r
+                            for x, (frm, keep) in zip(bufs, rules):
+                                if r < frm or r in keep:
+                                    x.append(m[0])
+                        left = left[at:]
+                        if not more:
+                            flush()
+                            put(left)
+                            break
+                        s = _ROW_OPEN.search(left)                      # 一行读到一半：留着和下一块接起来
+                        cut = s.start() if s else max(left.rfind(b"<"), 0)
+                        if cut:
+                            flush()
+                            put(left[:cut])
+                        left = left[cut:]
+                for d, x in zip(dst, bufs):
+                    d.writestr(it.filename, b"".join(x))
+        finally:
+            for d in dst:
+                d.close()
+
+
+def open_full(path, **kw):
+    """整张打开（要改内容、留格式时用），不要自己调 load_workbook。后面拖着成千上万行空格子的先去掉，不然几十 KB 的表也能吃掉一两个 GB。"""
+    import io
+    import zipfile
+    import openpyxl
+    try:
+        with zipfile.ZipFile(path) as z:
+            names = _part_of(z)
+            far = lambda p: max([int(n) for n in re.findall(rb"<(?:\w+:)?row\b[^>]*?\sr=[\"'](\d+)", z.read(p)[-60000:])] or [0]) > 5000
+            fat = any(z.getinfo(p).file_size > 5_000_000 or far(p) for p in names.values())
+        if fat:
+            buf = io.BytesIO()
+            _thin(path, [(buf, {n: (1 << 30, ()) for n in names})])
+            buf.seek(0)
+            return openpyxl.load_workbook(buf, **kw)
+    except (ValueError, KeyError, zipfile.BadZipFile):                    # 写法特别的不瘦身，照常打开
+        pass
+    return openpyxl.load_workbook(path, **kw)
+
+
+def _plan_rows(read, specs, wants):
+    """每一份在每张表里要留哪些行：{份名: {表名: (留哪些行, 数据几行)}}，和要多带的行（合并单元格第一行的字要用）。
+    read 是分析时已经读出来的 {表名: (每行的值, 每行归谁, 合并单元格)}，不用再读一遍原表。"""
+    out, more = {n: {} for n in wants}, {n: {} for n in wants}
+    for sheet, frm, col in specs:
+        rows, eff, merges = read[sheet]
+        for name, wanted in wants.items():
+            keep, _ = out[name][sheet] = _keep_rows(rows, eff, col, wanted, frm)
+            more[name][sheet] = {m[0] for m in merges if any(r in keep for r in range(m[0], m[2] + 1))}
+    return out, more
+
+
+def _make_group(path, out, keep, split_specs, wanted, vmap, fills=None, ready=None):
+    """生成某一份的文件。ready：{表名: (留哪些行, 数据几行)}，已经算好的就不再算。返回 (文件, 本省行数, 去掉的对象, 复核结果)。"""
+    fills, ready = fills or {}, ready or {}
+    wb = open_full(path, data_only=True)
     for ws in list(wb.worksheets):
         if ws.title not in keep or ws.sheet_state != "visible":
             wb.remove(ws)
@@ -866,7 +1343,7 @@ def _make_group(path, out, keep, split_specs, wanted, vmap, fills=None):
     split_names = {sh for sh, _, _ in split_specs if sh in keep}
     for sheet, data_row, col in split_specs:
         if sheet in keep:
-            kept_total += _filter_rows(wb[sheet], data_row, col, wanted, vmap, fills.get(sheet, True), count_data_only=True)
+            kept_total += _filter_rows(wb[sheet], data_row, col, wanted, vmap, fills.get(sheet, True), count_data_only=True, ready=ready.get(sheet))
     removed = _strip_risky(wb, split_names)
     wb.active = 0
     for ws in wb.worksheets:
@@ -883,8 +1360,65 @@ def _make_group(path, out, keep, split_specs, wanted, vmap, fills=None):
     return out, kept_total, removed, ver
 
 
+BIG = 400_000              # 大过这么多字节的表：放到单独的低优先级进程里拆，拆完就把内存还给电脑
+AT_ONCE = 8                # 瘦身时一次写几份
+
+
 def split_excel(path, groups_cfg, out_dir, only=None, opts=None):
     """按省区拆分。返回 by_group / notes / other_groups / check（拆分检查数据）。"""
+    return osutil.aside(_split_excel, path, groups_cfg, out_dir, only, opts, when=os.path.getsize(path) > BIG)
+
+
+def _make_all(path, jobs, out_dir, read):
+    """逐份生成。一次只有一份在内存里，而且只装它自己的行：表再大，占的内存也就是最大的那一份。"""
+    outs, held = {}, {}
+    specs = jobs[0][1][3] if jobs else []
+    taught = [x for x in specs if x[0] in jobs[0][1][5].links]              # 靠学来的对应关系拆的表：留哪些行在分析时就定了（有冲突的已经剔掉）
+    if taught:
+        held = _plan_rows(read, taught, {n: a[4] for n, a in jobs})[0]
+    if len(jobs) > 1 and os.path.getsize(path) > BIG // 4:
+        tmp = tempfile.mkdtemp(prefix=".瘦身", dir=out_dir)
+        try:
+            ready, more = _plan_rows(read, specs, {n: a[4] for n, a in jobs})
+            for i in range(0, len(jobs), AT_ONCE):
+                part = [(n, a, os.path.join(tmp, f"{i + k}{os.path.splitext(path)[1]}")) for k, (n, a) in enumerate(jobs[i:i + AT_ONCE])]
+                frm = {sh: r for sh, r, _ in specs}
+                _thin(path, [(f, {sh: (frm[sh], ready[n][sh][0] | more[n][sh]) if sh in frm else (1 << 30, ()) for sh in a[2]}) for n, a, f in part])
+                for n, a, f in part:
+                    outs[n] = _make_group(f, *a[1:], ready=ready[n])
+                    os.remove(f)
+        except Exception as e:                                           # 少见的文件结构：退回一份一份整张读的老办法，慢一点但照样能拆
+            from . import engine
+            engine.log(f"拆表换成老办法 {os.path.basename(path)}：{type(e).__name__} {e}")
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+    for n, a in jobs:
+        if n not in outs:
+            outs[n] = _make_group(*a, ready=held.get(n))
+    return outs
+
+
+def _col_letter(c):
+    from openpyxl.utils import get_column_letter
+    return get_column_letter(c)
+
+
+def via_words(s):
+    """靠对应关系拆的表，说清楚怎么认的、哪些没把握。"""
+    v, who = s["via"], s["via"]["who"] or "归谁"
+    out = [f"工作表「{s['sheet']}」没写{who}，按「{v['by']}」找到对应的人来拆（对应关系来自「{'」「'.join(v['from'])}」）。"]
+    say = lambda d: "、".join(f"{k}（{'、'.join(p)}）" for k, p in list(d.items())[:5]) + (f" 等 {len(d)} 个" if len(d) > 5 else "")
+    if v["multi"]:
+        out.append(f"工作表「{s['sheet']}」里这些对应好几位，没有发给任何人，请指定归谁：{say(v['multi'])}。")
+    if v["clash"]:
+        out.append(f"工作表「{s['sheet']}」里这些行写着另一位，和对应关系不一致，没有发给任何人：{say(v['clash'])}。")
+    left = sorted((k for k in s["unknown"] if k not in v["multi"] and k not in v["clash"]), key=lambda k: norm_prov(k) is None)
+    if left:
+        out.append(f"工作表「{s['sheet']}」里这些没找到归谁，没有发给任何人：{'、'.join(left[:8])}{f' 等 {len(left)} 个' if len(left) > 8 else ''}。")
+    return out
+
+
+def _split_excel(path, groups_cfg, out_dir, only=None, opts=None):
     os.makedirs(out_dir, exist_ok=True)
     opts = opts or {}
     vmap = opts.get("value_map") or {}
@@ -898,7 +1432,9 @@ def split_excel(path, groups_cfg, out_dir, only=None, opts=None):
     vmap = matcher
     tmap = {t["name"]: {t["name"]} for t in groups_cfg}
     mine = set(tmap)
-    plan = analyze_workbook(path, opts, mine, matcher, prefer=opts.get("prefer_cols"))
+    read = {}
+    plan = analyze_workbook(path, opts, mine, matcher, prefer=opts.get("prefer_cols"), read=read)
+    matcher.links = {s["sheet"]: s["link"] for s in plan if s.get("link")}
     # 这次是按哪类对象拆的（地区/分组 还是 个人）：只列出这一类，别把几十个人都列成「0 行」
     active = {matcher.kind(k) for s in plan if not s.get("hidden") and s.get("mode") == "split"
               for k, n in s.get("counts", {}).items() if k in mine and n} or {"group"}
@@ -921,10 +1457,10 @@ def split_excel(path, groups_cfg, out_dir, only=None, opts=None):
         sheets.append({"sheet": s["sheet"], "hidden": False, "mode": s["mode"], "col": s["col"], "auto_col": s["auto_col"],
                        "col_name": s["col_name"], "headers": s["headers"], "header_row": s["header_row"],
                        "total": s["total"], "mine": per, "other": other, "ignored": s["counts"].get(IGNORE, 0),
-                       "unknown": s["unknown"], "blank": s["blank"], "summary": s.get("summary", 0),
+                       "unknown": s["unknown"], "unknown_at": s.get("unknown_at") or {}, "blank": s["blank"], "summary": s.get("summary", 0),
                        "anomalies": s.get("anomalies", []), "hidden_rows": s.get("hidden_rows", 0),
                        "filled": s.get("filled", 0), "merged": s.get("merged", 0), "nolabel": s.get("nolabel", 0), "fill_down": s.get("fill_down", True),
-                       "uncomputed": s.get("uncomputed", 0), "horizontal": s.get("horizontal", False)})
+                       "uncomputed": s.get("uncomputed", 0), "horizontal": s.get("horizontal", False), "via": s.get("via"), "people": s.get("people")})
     result["check"] = {"file": base, "sheets": sheets, "unknown": unknown_all}
 
     split_sheets = [s for s in plan if not s.get("hidden") and s["mode"] == "split" and s["col"]]
@@ -937,6 +1473,10 @@ def split_excel(path, groups_cfg, out_dir, only=None, opts=None):
             result["notes"].append(f"{base}：隐藏表「{s['sheet']}」已删除（常含不该给别人看的数据）。")
         elif s["mode"] == "drop" and not s["col"]:
             result["notes"].append(f"{base}：工作表「{s['sheet']}」找不到拆分列，默认不附，请在「拆分检查」里确认。")
+        elif s.get("via") and s["mode"] == "split":
+            result["notes"] += [f"{base}：{x}" for x in via_words(s)]
+        elif s.get("named"):
+            result["notes"].append(f"{base}：工作表「{s['sheet']}」的 {s['named']}写着名字（没有列名），按它拆。")
         elif s["mode"] == "split" and s["unknown"]:
             n = sum(s["unknown"].values())
             result["notes"].append(f"{base}：工作表「{s['sheet']}」有 {n} 行认不出归谁，暂不发给任何人，请在「拆分检查」里处理。")
@@ -965,21 +1505,7 @@ def split_excel(path, groups_cfg, out_dir, only=None, opts=None):
         used.add(safe.lower())
         out = os.path.join(out_dir, f"{stem}-{safe}{os.path.splitext(path)[1]}")
         jobs.append((pname, (path, out, keep, specs, wanted, vmap, fills)))
-    # 大文件：各省同时拆（多进程），小文件直接顺序拆
-    big = os.path.getsize(path) > 1_500_000 and len(jobs) > 1
-    outs = {}
-    if big:
-        try:
-            from concurrent.futures import ProcessPoolExecutor
-            with ProcessPoolExecutor(max_workers=min(4, len(jobs))) as pool:
-                futs = {pname: pool.submit(_make_group, *args) for pname, args in jobs}
-                for pname, fu in futs.items():
-                    outs[pname] = fu.result()
-        except Exception:
-            outs = {}   # 并行不可用时，退回逐个省拆分
-    for pname, args in jobs:
-        if pname not in outs:
-            outs[pname] = _make_group(*args)
+    outs = _make_all(path, jobs, out_dir, read)
     removed_all = set()
     for pname, (f, n, removed, ver) in outs.items():
         removed_all |= set(removed)

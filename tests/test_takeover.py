@@ -1,4 +1,5 @@
 """新版下载到另一个文件夹：旧版关得掉，设置和数据接着用；不误关别的程序。"""
+import sandbox  # noqa: F401  一定放第一行，见 sandbox.py
 import json
 import os
 import shutil

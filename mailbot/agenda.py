@@ -13,7 +13,7 @@ import re
 import threading
 import time
 
-from . import engine, llm, mail
+from . import engine, llm, mail, reason
 from .analyzer import strip_quoted
 
 SYS_EVENT = re.compile(r"^\s*\[(待办|已完成|已删除)\]")
@@ -218,7 +218,7 @@ def _load(d0, d1, today):
     except Exception as e:
         engine.log(f"读取日历失败：{e}")
         old = next((c for c in _cache if c["d0"] <= d0 and c["d1"] >= d1), None)
-        data, err = (old["data"] if old else []), "读取 Outlook 日历失败：" + str(e)[:120]
+        data, err = (old["data"] if old else []), "读取 Outlook 日历失败：" + reason.why(e)
     hit = {"d0": f0, "d1": f1, "time": time.time(), "data": data, "error": err}
     _put(hit)
     return hit

@@ -1,4 +1,5 @@
 """自动发送：默认关；两个开关都要本人打开；改了收件人、AI 认出来的、拆得有疑问的、超过上限的都不发。"""
+import sandbox  # noqa: F401  一定放第一行，见 sandbox.py
 import datetime as dt
 import json
 import os
@@ -213,10 +214,10 @@ yes=true;await ruSendOn({checked:true});if(!sent)throw Error('允许后该打开
                 "items": [{"group": g, "skip": "", "selected": True, "files": [f(g + ".xlsx")]} for g in ("a", "b")]}
         items = [{"group": g, "files": [g + ".xlsx"]} for g in ("a", "b")]
         out = {"drafts": [{"group": g, "files": [g + ".xlsx"]} for g in ("a", "b")], "skipped": [], "warnings": []}
-        D = lambda prep=None, o=None, ai=False: forward._doubt(dict(base, **(prep or {})), items, dict(out, **(o or {})), ai)
+        D = lambda prep=None, o=None, ai=None: forward._doubt(dict(base, checks=[], **(prep or {})), items, dict(out, **(o or {})), ai)[0]
         self.assertEqual(D(), "")
         one = lambda **k: {"items": [base["items"][0], dict(base["items"][1], files=[f("b.xlsx", **k)])]}
-        for x in (D(ai=True), D({"recommend": "whole"}), D({"held": ["图.png"]}), D({"needs_review": True}), D({"restrict": {"role": "经理"}}),
+        for x in (D(ai=[]), D({"recommend": "whole"}), D({"held": ["图.png"]}), D({"needs_review": True}), D({"restrict": {"role": "经理"}}),
                   D(one(warn="里面还有a的数据")), D(one(how="文档，整份附给每一份")), D(o={"warnings": ["正文提到了别人"]}), D(o={"skipped": ["b：没有收件人"]}),
                   D(o={"error": "失败"}), D(o={"drafts": out["drafts"][:1]}), D(o={"drafts": [out["drafts"][0], {"group": "b", "files": []}]})):
             self.assertTrue(x)

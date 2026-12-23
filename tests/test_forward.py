@@ -1,4 +1,5 @@
 """转发：表格样式不能变；默认不带原邮件；每条自动化可以单独设带不带、设模板；拆分不带出别人的数据。"""
+import sandbox  # noqa: F401  一定放第一行，见 sandbox.py
 import datetime as dt
 import json
 import os

@@ -20,7 +20,7 @@ import urllib.error
 import urllib.request
 from urllib.parse import urlparse
 
-from . import engine, osutil, plugins, tables
+from . import engine, osutil, plugins, tables, reason
 
 VIAS = ("url", "mcp", "file")
 MAX_BYTES, MAX_ROWS, MAX_COLS = 20 * 1024 * 1024, 2000, 60
@@ -46,7 +46,7 @@ def _open(url, token="", data=None, headers=None, timeout=30):
     except urllib.error.HTTPError as e:
         raise ValueError({401: "访问令牌不对或已过期（401）", 403: "没有访问权限（403）", 404: "地址不存在（404）"}.get(e.code, f"对方返回错误 {e.code}"))
     except Exception as e:
-        raise ValueError(f"连不上这个地址：{str(getattr(e, 'reason', e))[:80]}")
+        raise ValueError(f"连不上这个地址：{reason.why(e)}")
 
 
 def _from_url(b):
@@ -379,7 +379,7 @@ def refresh(b):
         store(b["id"], data)
         boards.snapshot(b)
     except Exception as e:
-        msg = "文件不在原来的位置了" if isinstance(e, FileNotFoundError) else str(e)[:160]
+        msg = reason.why(e)
         old = cached(b["id"]) or {"data": None}
         if old.get("error") != msg:
             engine.log(f"同步看板「{b.get('name')}」失败：{msg}")
@@ -418,5 +418,5 @@ def loop():
                 if hasattr(m, "publish"):
                     m.publish()
         except Exception as e:
-            engine.log(f"自动同步出错：{e}")
+            engine.log(f"自动同步出错：{str(e) or type(e).__name__}")
         time.sleep(60)

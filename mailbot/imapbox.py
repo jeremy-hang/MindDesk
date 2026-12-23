@@ -32,7 +32,7 @@ from email.message import EmailMessage
 from email.utils import formataddr, formatdate, getaddresses, make_msgid, parsedate_to_datetime
 from html.parser import HTMLParser
 
-from . import osutil
+from . import osutil, reason
 from .osutil import notify  # noqa: F401  统一接口的一部分
 from .outlook import SafetyViolation
 
@@ -228,7 +228,7 @@ class _Session:
             if et and issubclass(et, (OSError, imaplib.IMAP4.error)):
                 _drop(self.x)
                 if not issubclass(et, MailError):
-                    raise MailError(f"和邮箱的连接中断了，请稍后再试（{str(e)[:80]}）") from e
+                    raise MailError(f"和邮箱的连接中断了，请稍后再试（{reason.why(e, 80)}）") from e
         finally:
             self.x["lock"].release()
 
@@ -1141,7 +1141,7 @@ def _smtp_send(m, rcpt, msg):
     except smtplib.SMTPRecipientsRefused as e:
         raise MailError("收件人被邮箱拒绝：" + "、".join(e.recipients))
     except smtplib.SMTPException as e:
-        raise MailError(f"发送没有成功：{str(e)[:160]}")
+        raise MailError(f"发送没有成功：{reason.why(e)}")
     finally:
         try:
             s.quit()

@@ -1754,6 +1754,19 @@ def list_contacts(ns):
     return out
 
 
+@_com(20, bulk=True)
+def find_person(ns, name):
+    """公司通讯录里叫这个名字的人。重名或没有时 Outlook 认不出来，返回空的。"""
+    r = _try(lambda: ns.CreateRecipient(name))
+    if r is None or not _try(lambda: r.Resolve(), False):
+        return []
+    e, u = _addr(r), _try(lambda: r.AddressEntry.GetExchangeUser())
+    if "@" not in e or e.startswith("/"):
+        return []
+    get = lambda f: _ctl(_try(f, "") or "").strip() if u is not None else ""
+    return [{"name": _ctl(_try(lambda: r.Name, "") or "").strip() or name, "email": e.lower(), "title": get(lambda: u.JobTitle), "department": get(lambda: u.Department)}]
+
+
 # ---------------- 日历 ----------------
 def _cal(ns):
     return _store(ns).GetDefaultFolder(F_CALENDAR)

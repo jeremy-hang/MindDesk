@@ -1,4 +1,5 @@
 """更改数据位置（place.py）：搬得完整、出错不丢、换得回来、硬盘没插时不从头开始。"""
+import sandbox  # noqa: F401  一定放第一行，见 sandbox.py
 import os
 import sqlite3
 import sys

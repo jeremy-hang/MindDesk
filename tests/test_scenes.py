@@ -1,4 +1,5 @@
 """场景包：每个岗位的虚构邮件都要分对、认对日子；别人给的包不能改动安全设置。"""
+import sandbox  # noqa: F401  一定放第一行，见 sandbox.py
 import datetime as dt
 import json
 import os

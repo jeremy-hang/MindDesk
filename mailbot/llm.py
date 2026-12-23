@@ -17,6 +17,7 @@ class LLMError(Exception):
     def __init__(self, msg, again=False, code=0):
         super().__init__(msg)
         self.again, self.code = again, code
+        self.text = ""                   # AI 没按格式回、只写了一段话时，这里是它写的话
 
 
 def ready(ai: dict) -> bool:
@@ -218,7 +219,9 @@ def parse_json(raw: str) -> dict:
     txt = re.sub(r"^```(?:json)?\s*|\s*```$", "", txt)
     start = txt.find("{")
     if start < 0:
-        raise LLMError("AI 返回的内容格式不对，请再试一次")
+        e = LLMError("AI 返回的内容格式不对，请再试一次")
+        e.text = txt
+        raise e
     depth, in_str, esc = 0, False, False
     for i in range(start, len(txt)):
         c = txt[i]

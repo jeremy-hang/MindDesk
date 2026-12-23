@@ -80,6 +80,25 @@ def _time_of(txt: str):
     return 18, 0
 
 
+_MIDNIGHT = re.compile(r"(?<!\d)(?:0{1,2}|24)\s*(?:[:：]\s*00|[点时])|零点|零时|午夜|晚上?\s*(?:12|十二)\s*点|midnight", re.I)
+
+
+def ai_time(s, text=""):
+    """AI 写的截止时间，认不出就是 None。只给了日期、或者写成 0 点的，是原文没说几点：按原文里的钟点，也没有就 18:00。
+    不然「周三前反馈」一到周三 0 点就算逾期了。text：原文里说时间的那几个字。"""
+    try:
+        d = dt.datetime.fromisoformat(str(s or "").strip().replace(" ", "T").replace("Z", "")[:16])
+    except ValueError:
+        return None
+    if (d.hour, d.minute) == (0, 0) and not _MIDNIGHT.search(text or ""):
+        h, m = _time_of(_YMD.sub(" ", text or ""))
+        d = d.replace(hour=h, minute=m)
+    return d
+
+
+_YMD = re.compile(r"(?:20\d{2}\s*[年\-/.]\s*)?\d{1,2}\s*[月\-/.]\s*\d{1,2}\s*[日号]?")
+
+
 def _mk(y, mo, d, ref: dt.datetime):
     if y is None:
         y = ref.year

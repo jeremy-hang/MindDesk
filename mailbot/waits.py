@@ -3,6 +3,8 @@
 数据放在 state["waits"]，以原邮件 id 为键：
   {msg_id, subject, created, deadline, status: open|closed,
    people: {邮箱: {name, label, draft_id, replied_at, reply_msg, files: [附件名]}}}
+- 收表（collect 有值）：发出去的是要填的表。要求交表的（need），只回一句话不算交；先回话后交表、重新交一份、
+  同事代交、换了主题但附件名对得上的都认；一份表发给几个人的，有一个人交了就算齐。
 - 转达（拆分分发）和转发生成草稿时自动加入；回复勾选「追踪对方回复」时加入；
 - 扫描到某人对同一主题的回信 -> 打勾，记下他回信里的附件（之后可以合并回收的表）；
 - 草稿有没有真的发出，从邮件的处理记录（actions）里看。
@@ -10,7 +12,7 @@
 import datetime as dt
 import re
 
-from . import engine
+from . import dates, engine
 from .analyzer import clean_subject
 
 def _norm(s):
@@ -67,9 +69,43 @@ def add(st, msg_id, action, cfg=None):
             continue
         p = w["people"].setdefault(e, {"name": names.get(e) or e.split("@")[0], "label": "", "replied_at": None,
                                        "reply_msg": None, "files": []})
+        if action.get("collect"):                 # 一个人可能管好几份
+            p["pieces"] = list(dict.fromkeys((p.get("pieces") or []) + labels))
+            labels = p["pieces"]
         p["label"] = "、".join(labels) if labels else p.get("label", "")
         p["draft_id"] = str(action.get("draft_id") or "")
+        if action.get("subject"):
+            p["subject"] = action["subject"]
         p["asked_at"] = action.get("time") or engine.now().isoformat()
+        labels = action.get("groups") or []
+    if action.get("collect"):
+        c = w.setdefault("collect", {"split": True, "need": False, "pieces": {}})
+        c["need"] = bool(c.get("need") or action["collect"].get("need"))
+        c["pieces"].update(action["collect"].get("pieces") or {})
+
+
+BOUNCE = re.compile(r"^\s*(?:退信|系统退信|投递失败|邮件投递失败|未送达|无法投递|undeliver|delivery (?:status|failure|has failed)|mail delivery (?:failed|failure|subsystem)|failure notice|returned mail)", re.I)
+FILL_RE = re.compile(r"(填|补充|补齐|补全|回传|完善|交回|上报|报送|提交|更新)[^。！!?？\n]{0,20}|please (?:fill|complete|update|return)", re.I)
+ACK = re.compile(r"^\W*(?:[^，。,\n]{0,10}[，,：:]\s*)?(?:收到|好的?|明白|知道了|了解|没问题|稍后|稍等|晚点|明天|今天|尽快|马上|ok\b|got it|noted|will do|sure)", re.I)
+AS_IS = re.compile(r"^\W*(?:[^，。,\n]{0,12}[，,：:\s])?(?:没有?(?:变化|变动|问题|修改|补充|需要(?:填|改)的)|无(?:变化|变动|修改|补充|异议|误)|确认无误|不用改|不需要(?:改|调整|修改)|no changes?\b)", re.I)
+
+
+def tables_in(files):
+    return [f for f in files or [] if str(f).lower().endswith((".xlsx", ".xlsm", ".xls", ".csv"))]
+
+
+def got_in(p, m, by=""):
+    """记下这个人交来的一封（同一个人可以交几次，都留着）。"""
+    p["replied_at"], p["reply_msg"], p["files"] = m["time"], m["id"], list(m.get("attachments") or m.get("files") or [])
+    if tables_in(p["files"]):
+        p["mails"] = [x for x in p.get("mails") or [] if x["id"] != m["id"]] + [{"id": m["id"], "time": m["time"], "files": p["files"], **({"by": by} if by else {})}]
+    if by:
+        p["by"] = by
+    p.pop("bounced", None)
+
+
+def _stem(name):
+    return re.sub(r"\W", "", re.sub(r"\.\w{2,5}$", "", str(name))).lower()
 
 
 def match_replies(st, msgs):
@@ -80,26 +116,52 @@ def match_replies(st, msgs):
     n = 0
     for m in msgs:
         sender = (m.get("sender") or "").lower()
-        if AUTO_REPLY.search(m.get("subject") or ""):         # 对方休假的自动回复，不算回了你
+        subj, sheets = m.get("subject") or "", tables_in(m.get("attachments"))
+        if AUTO_REPLY.search(subj):                           # 对方休假的自动回复，不算回了你
+            continue
+        if BOUNCE.search(subj) or sender.split("@")[0] in ("mailer-daemon", "postmaster"):
+            text = " ".join([subj, str(m.get("body") or m.get("snippet") or "")]).lower()
+            for w in waits:                                   # 没送到：不能一直等下去
+                for e, p in w["people"].items():
+                    if e in text and not p.get("replied_at") and m["time"] >= (p.get("asked_at") or w["created"])[:19]:
+                        p["bounced"] = m["time"]
             continue
         for w in waits:
-            p = w["people"].get(sender)
-            if not p or p.get("replied_at"):
+            c, p = w.get("collect"), w["people"].get(sender)
+            late = m["time"] < ((p or {}).get("asked_at") or w["created"])[:19]
+            if late or p and p.get("replied_at") and not (sheets and m["id"] != p.get("reply_msg")) or not p and not (c and sheets):
                 continue
-            if m["time"] < (p.get("asked_at") or w["created"])[:19]:
+            asked = [x for x in dict.fromkeys([(p or {}).get("subject"), w.get("sent_subject"), w["subject"]]) if x]
+            same = any(same_mail(x, subj, p) for x in asked)
+            named = bool(c) and any(_stem(f) and _stem(f) in _stem(x) for x in sheets for fs in c["pieces"].values() for f in fs)
+            if not p or not same and not named:
+                # 收表时：同事代交的、主题和文件名都改了的，先记下来，打开表比过再认（见 collect.sweep）
+                if c and sheets and (p or same or named or any(same_mail(q.get("subject") or "", subj, q) for q in w["people"].values())):
+                    w.setdefault("maybe", []).append({"id": m["id"], "time": m["time"], "email": sender, "name": m.get("sender_name") or sender, "files": list(m.get("attachments") or [])})
                 continue
-            if any(same_mail(x, m.get("subject"), p) for x in (w.get("sent_subject"), w["subject"])):
-                p["replied_at"] = m["time"]
-                p["reply_msg"] = m["id"]
-                p["files"] = list(m.get("attachments") or [])
+            rec = st["messages"].get(m["id"])
+            if c and c.get("need") and not sheets and not AS_IS.search(str(m.get("body") or m.get("snippet") or "")[:60]):
+                p["said_at"], p["said_msg"] = m["time"], m["id"]        # 回了话，表还没交：接着等；问了问题的照常当新邮件处理
+                from .analyzer import strip_quoted
+                text = strip_quoted(str(m.get("body") or m.get("snippet") or "")).strip()
+                if rec is not None and len(text) <= 60 and ACK.search(text) and not re.search(r"[？?]|怎么|如何|哪[个些里]|是否|能不能|可否|请(?!放心)", text):
+                    rec["reply_to_wait"], rec["ack"] = w["msg_id"], True
+                continue
+            if not p.get("replied_at"):
                 n += 1
-                rec = st["messages"].get(m["id"])
-                if rec is not None:
-                    rec["reply_to_wait"] = w["msg_id"]
+            got_in(p, m)
+            if rec is not None:
+                rec["reply_to_wait"] = w["msg_id"]
     for w in waits:
-        if w["people"] and all(p.get("replied_at") for p in w["people"].values()):
+        if w["people"] and not still(w):
             w["all_replied_at"] = w.get("all_replied_at") or engine.now().isoformat()
     return n
+
+
+def still(w):
+    """还在等谁：没回、也没说不用等的。同一份发给几个人时，有一个人交了，其他人就不用等了。"""
+    done = {x for p in w["people"].values() if p.get("replied_at") for x in p.get("pieces") or []}
+    return [e for e, p in w["people"].items() if not p.get("replied_at") and not p.get("ignored") and not (p.get("pieces") and set(p["pieces"]) <= done)]
 
 
 def _sent_state(st, w, p):
@@ -122,24 +184,27 @@ def view(st=None, include_closed=False):
     for w in (st.get("waits") or {}).values():
         if w.get("status") in ("closed", "ignored") and not include_closed:
             continue
-        people = []
+        people, left = [], set(still(w))
         for e, p in w["people"].items():
             state = _sent_state(st, w, p)
             people.append({"email": e, "name": p.get("name"), "label": p.get("label"), "replied_at": p.get("replied_at"),
                            "ignored": bool(p.get("ignored")),
                            "reply_msg": p.get("reply_msg"), "files": p.get("files") or [],
-                           "sent": state == "sent", "gone": state == "gone", "reminded_at": p.get("reminded_at")})
+                           "sent": state == "sent", "gone": state == "gone", "reminded_at": p.get("reminded_at"),
+                           "said_at": p.get("said_at"), "said_msg": p.get("said_msg"), "bounced": p.get("bounced"), "by": p.get("by"), "times": len(p.get("mails") or []),
+                           "covered": e not in left and not p.get("replied_at") and not p.get("ignored")})
         people.sort(key=lambda x: (bool(x["replied_at"]), x["label"] or "", x["name"] or ""))
         done = sum(1 for p in people if p["replied_at"])
-        waiting = sum(1 for p in people if not p["replied_at"] and p["sent"] and not p["ignored"])
+        waiting = sum(1 for p in people if p["email"] in left and p["sent"])
         dl = w.get("deadline")
         over = bool(dl and dt.datetime.fromisoformat(dl[:19]) < now and waiting)
         out.append({"msg_id": w["msg_id"], "subject": w["subject"], "created": w["created"], "deadline": dl,
                     "overdue": over, "people": people, "replied": done, "total": len(people), "waiting": waiting,
-                    "unsent": sum(1 for p in people if not p["sent"] and not p["replied_at"]),
+                    "unsent": sum(1 for p in people if not p["sent"] and p["email"] in left), "left": len(left),
+                    "collect": bool(w.get("collect")), "need": bool((w.get("collect") or {}).get("need")), "merge_err": w.get("merge_err"),
                     "status": w.get("status", "open"), "merged": w.get("merged"), "kind": w.get("kind", "tool"),
                     "sent_id": w.get("sent_id"), "reason": w.get("reason", "")})
-    out.sort(key=lambda x: (x["replied"] >= x["total"], not x["overdue"], x["deadline"] or "9", x["created"]))
+    out.sort(key=lambda x: (not x["left"], not x["overdue"], x["deadline"] or "9", x["created"]))
     return out
 
 
@@ -149,8 +214,10 @@ def remind_preview(msg_id):
     w = (st.get("waits") or {}).get(str(msg_id))
     if not w:
         raise ValueError("找不到这条等待记录")
-    left = [(e, p) for e, p in w["people"].items() if not p.get("replied_at") and not p.get("ignored")
-            and _sent_state(st, w, p) == "sent"]
+    left = [(e, w["people"][e]) for e in still(w) if _sent_state(st, w, w["people"][e]) == "sent"]
+    if left and all(p.get("bounced") for _, p in left):
+        raise ValueError("给 " + "、".join(p.get("name") or e for e, p in left) + " 的邮件没有送到，先在「联系人」里检查一下邮箱")
+    left = [x for x in left if not x[1].get("bounced")]
     if not left:
         raise ValueError("没有需要催办的人（都已回复，或者草稿还没发出）")
     names = "、".join(p.get("name") or e for e, p in left)
@@ -159,7 +226,8 @@ def remind_preview(msg_id):
     if w.get("deadline"):
         d = dt.datetime.fromisoformat(w["deadline"])
         dl = f"截止时间是{d.month}月{d.day}日，"
-    body = f"{names}，你好：\n关于《{subj}》，还没有收到你的反馈。{dl}麻烦尽快回复，有问题随时沟通。\n谢谢！"
+    need = (w.get("collect") or {}).get("need")
+    body = f"{names}，你好：\n关于《{subj}》，还没有收到你" + (f"填好的表。{dl}麻烦填好后直接回复这封邮件，把表带上" if need else f"的反馈。{dl}麻烦尽快回复") + "，有问题随时沟通。\n谢谢！"
     return {"to": [e for e, _ in left], "subject": f"催办：{subj}", "body": body}
 
 
@@ -200,7 +268,7 @@ def late(st):
     raw = st.get("waits") or {}
     out = []
     for w in view(st):
-        left = [p for p in w["people"] if not p["replied_at"] and p["sent"] and not p["ignored"]]
+        left = [p for p in w["people"] if not p["replied_at"] and p["sent"] and not p["ignored"] and not p["covered"]]
         if w["status"] == "open" and w["overdue"] and (raw.get(str(w["msg_id"])) or {}).get("late_ack") != w["deadline"] and any((p["reminded_at"] or "") < recent for p in left):
             out.append(w)
     return out
@@ -242,7 +310,7 @@ def mark_replied(msg_id, email, replied=True):
             return False
         p["replied_at"] = engine.now().isoformat()[:19] if replied else None
         if not replied:
-            p["reply_msg"], p["files"] = None, []
+            p["reply_msg"], p["files"], p["mails"] = None, [], []
         engine.save_state(st)
     return True
 
@@ -292,12 +360,8 @@ def needs_reply(subject, body, ref=None, cfg=None):
             if isinstance(j.get("track"), bool):
                 track = j["track"] and bool(strong or dl or (j.get("deadline") or "null") != "null")
                 reason = "AI：" + str(j.get("reason") or "")[:20] if track else ""
-                d = j.get("deadline")
-                if track and d and d != "null":
-                    try:
-                        dl = dt.datetime.fromisoformat(str(d).strip()[:16].replace(" ", "T"))
-                    except ValueError:
-                        pass
+                if track:
+                    dl = dates.ai_time(j.get("deadline")) or dl
     except Exception as e:
         engine.log(f"AI 判断是否等回复失败，用规则结果：{e}")
     return track, (dl.isoformat() if (track and dl) else None), reason
@@ -325,6 +389,11 @@ def _link_new_mail(st, m, tos):
     for w in (st.get("waits") or {}).values():
         if w.get("kind") == "new" and not w.get("sent_id") and any(p.get("draft_id") == did for p in (w.get("people") or {}).values()):
             w["sent_id"] = m["id"]
+            for p in w["people"].values():
+                if p.get("draft_id") == did:
+                    p["subject"] = m["subject"]
+            if len({p.get("draft_id") for p in w["people"].values()}) > 1:
+                continue                               # 每人一封、主题各不一样的：各记各的
             if _core(w.get("sent_subject")) != _core(m["subject"]):
                 w["draft_subject"] = w.get("sent_subject")
                 w["subject"] = w["sent_subject"] = m["subject"]

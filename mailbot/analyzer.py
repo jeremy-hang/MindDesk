@@ -14,8 +14,8 @@
 import datetime as dt
 import re
 
-from . import plugins, scenes
-from .dates import find_deadline, asof_dates
+from . import plugins, scenes, reason
+from .dates import ai_time, find_deadline, asof_dates
 
 CAT_LABEL = scenes.LABEL
 
@@ -31,7 +31,7 @@ ACTION_WORDS = ["请反馈", "请提交", "请填写", "请确认", "请回复",
 
 FORWARD_WORDS = ["拆分", "拆分给", "拆分到", "拆分版", "下发", "转达", "传达", "分发", "请通知", "转发给", "各省区"]
 # 「通知各部门」「同步给各门店」「提醒到各班级」：后面是什么单位都算，不限定某个行业的叫法；「各位老师」是称呼，不算
-FORWARD_RE = re.compile(r"(?:(?:通知|提醒|告知)(?:到|给)?|(?:同步|给)(?:到|给|至))(?:各(?!位|种|项|类|自|方面|个)[一-鿿]{1,2}|各个[一-鿿]{1,2}|省区)")
+FORWARD_RE = re.compile(r"(?:(?:通知|提醒|告知)(?:到|给)?|(?:同步|给)(?:到|给|至)|(?:转|发|分)(?:到|给|至))(?:各(?!位|种|项|类|自|方面|个)[一-鿿]{1,2}|各个[一-鿿]{1,2}|省区)")
 
 MEETING_WORDS = ["会议邀请", "评审会", "例会", "会议通知", "培训通知", "邀请您参加", "参会", "腾讯会议",
                  "会议号", "线上会议", "Teams"]
@@ -304,12 +304,8 @@ def analyze_ai(msg: dict, cfg: dict, base: dict) -> dict:
     res["category"] = cat
     res["priority"] = int(j.get("priority") or base["priority"])
     res["summary"] = j.get("summary") or base["summary"]
-    dl = None
-    if j.get("deadline"):
-        try:
-            dl = dt.datetime.fromisoformat(j["deadline"].strip().replace(" ", "T")[:16]).isoformat()
-        except Exception:
-            dl = None
+    dl = ai_time(j.get("deadline"), j.get("deadline_text"))
+    dl = dl and dl.isoformat()
     ref = dt.datetime.fromisoformat(msg["time"])
     if dl and dt.datetime.fromisoformat(dl).date() in asof_dates(msg.get("subject", "") + "\n" + strip_quoted(msg.get("body", "")), ref):
         dl, j["deadline_text"] = None, ""                # AI 把统计日期当成了期限
@@ -389,5 +385,5 @@ def analyze(msg: dict, cfg: dict) -> dict:
             return analyze_ai(msg, cfg, base)
         except Exception as e:
             base["ai_failed"] = True
-            base["reason"] += f"（AI 调用失败，已用规则：{str(e)[:60]}）"
+            base["reason"] += f"（AI 调用失败，已用规则：{reason.why(e)}）"
     return base
