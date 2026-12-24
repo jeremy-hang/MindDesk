@@ -11,7 +11,7 @@ import os
 import re
 import uuid
 
-from . import contacts, dates, engine, llm, mail, markup, osutil, memory, recall, splitrules, tables, writer, reason
+from . import contacts, dates, engine, llm, mail, markup, osutil, memory, recall, splitrules, tables, writer, reason, signs
 
 EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
 UP_DIR = os.path.join(engine.DATA, "outgoing")
@@ -321,6 +321,7 @@ def save(draft):
     if not body.strip() and not (draft.get("mode") == "each" and pcs_on and all((p.get("body") or "").strip() for p in pcs_on)):
         raise ValueError("正文是空的")
     sig = mail.signature_html(box.get("signature_name"), box) or ""
+    own = lambda t: signs.ready(t, sig, box, cfg)           # 正文里已经带了签名的，不再重复
     fid = lambda f: f.get("id") if isinstance(f, dict) else f
     split_id = draft.get("split_file") if draft.get("mode") == "each" else None
     # 拆分分发：要拆分的那张总表绝不能当共同附件发给每个人
@@ -360,7 +361,7 @@ def save(draft):
     out, err = [], ""
     for jb in jobs:
         try:
-            did = mail.create_draft(jb.get("subject") or subject, engine.text_to_html(jb["body"], draft.get("look")) + sig, jb["to"], jb["cc"], jb["files"],
+            did = mail.create_draft(jb.get("subject") or subject, engine.text_to_html(own(jb["body"]), draft.get("look")) + sig, jb["to"], jb["cc"], jb["files"],
                                        account=box["account"])
         except Exception as e:
             err = f"「{jb['target'] or '、'.join(jb['to'])}」生成失败：{reason.why(e)}"

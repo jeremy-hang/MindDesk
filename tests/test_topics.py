@@ -1,8 +1,11 @@
 """分情况处理的自动化、照以前的做法学、对话里读附件、写了一半不丢。"""
 import sandbox  # noqa: F401  一定放第一行，见 sandbox.py
+import contextlib
 import datetime as dt
+import glob
 import json
 import os
+import pathlib
 import re
 import sys
 import tempfile
@@ -10,8 +13,9 @@ import unittest
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from mailbot import asks, attach, autorules, compose, defaults, engine, forward, library, llm, mail, outlook, topics, ways, web, writer  # noqa: E402
+from mailbot import accounts, asks, attach, autorules, compose, defaults, engine, forward, library, llm, mail, outlook, signs, topics, ways, web, writer  # noqa: E402
 
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 NOW = dt.datetime.now().isoformat(timespec="seconds")
 cp = lambda x: json.loads(json.dumps(x))
 
@@ -55,10 +59,202 @@ class 底子(unittest.TestCase):
         return next(r for r in self.cfg["auto_rules"] if r["id"] == i)
 
 
+class 自动发(底子):
+    """看懂内容再处理的，也能自动发送：拿得准的直接发，有一点疑问就留在草稿箱、写明原因。"""
+
+    def setUp(self):
+        super().setUp()
+        self.cfg.update(allow_send_after_confirm=True, allow_auto_send=True)
+        self.box, self.sent = {}, []
+        def create(i, items, ok=True):
+            out = []
+            for x in items:
+                d = str(100 + len(self.box))
+                self.box[d] = {"to": x["to"], "cc": x["cc"], "subject": "s"}
+                out += [{"group": g, "draft_id": d, "to": x["to"], "files": x["files"]} for g in x["groups"]]
+            return {"drafts": out, "skipped": [], "warnings": []}
+        more = [mock.patch.object(forward, "prepare", lambda i: {"whole": {"subject": "转发：事", "body": "正文", "files": [{"name": f} for f in self.files]}, "deadline": ""}),
+                mock.patch.object(forward, "create", create), mock.patch.object(mail, "get_recipients", lambda i: (self.had, []), create=True),
+                mock.patch.object(mail, "draft_info", lambda d: self.box[d], create=True), mock.patch.object(mail, "for_draft", lambda d: contextlib.nullcontext(), create=True),
+                mock.patch.object(mail, "send_confirmed_draft", lambda d: self.sent.append(d), create=True), mock.patch.object(engine, "mark_draft_sent", lambda *a, **k: None)]
+        self.files, self.had = [], []
+        for p in more:
+            p.start()
+            self.addCleanup(p.stop)
+
+    def go(self, only, hit, sender="su@x.com", sure=True, **kw):
+        r = self.rule(only=only, **kw)
+        autorules.set_send(r["id"], True, autorules._now_to(r))
+        self.st["messages"]["a"] = msg("a", "事", sender=sender)
+        r = next(x for x in self.cfg["auto_rules"] if x["id"] == r["id"])
+        engine.auto_forward_one("a", dict(r, hit=hit, sure=sure), "事")
+        return (self.st["messages"]["a"].get("auto_note") or {}).get("text", "")
+
+    ONE = [{"name": "报价", "when": "讲报价的", "to": ["赵小明"]}]
+
+    def test_拿得准的直接发出(self):
+        self.assertEqual((self.go(self.ONE, ["报价"]), self.sent), ("", ["100"]))
+        self.assertIn("发出 1 封", self.st["notices"][-1]["text"])
+
+    def test_有疑问的留在草稿箱_写明原因(self):
+        for word, kw in (("拿不准", {"sure": False}), ("不是你们公司的", {"sender": "who@evil.cn"})):
+            self.st.pop("notices", None)
+            self.assertIn(word, self.go(self.ONE, ["报价"], **kw))
+            self.assertIn(word, self.st["notices"][-1]["text"])
+        self.files = ["总表.xlsx"]                                                   # 同一份附件整份发给几个分组：可能带着别人的数据
+        self.assertIn("别的分组", self.go(["研发部", "客服部"], ["研发部", "客服部"]))
+        self.assertEqual(self.sent, [])
+
+    def test_外面的人_在联系人里或者学过的才算信得过(self):
+        self.cfg["directory"].append({"name": "客户", "email": "a@out.cn"})
+        ok = lambda s, r={}: topics.known_sender(self.cfg, r, {"sender": s})
+        self.assertEqual([ok("new@x.com"), ok("a@out.cn"), ok("b@out.cn"), ok(""), ok("b@out.cn", {"learn": [{"email": "b@out.cn"}]}), ok("b@out.cn", {"cases": {"x": {"from": "b@out.cn"}}})], [True, True, False, False, True, True])
+        with mock.patch.object(accounts, "mine", lambda c: {"me@qq.com"}):             # 公共邮箱后缀一样不算同公司
+            self.assertFalse(ok("stranger@qq.com"))
+
+    def test_已经收到的人去掉_还能发(self):
+        self.had = ["wang@x.com"]
+        self.go([{"name": "报价", "when": "x", "to": ["赵小明", "王二"]}], ["报价"])
+        self.assertEqual((self.sent, self.box["100"]["to"]), (["100"], ["zhao@x.com"]))
+
+    def test_几个分组合写的一封只发一次(self):
+        self.go(["研发部", {"name": "也给李一", "when": "x", "to": ["li@x.com"]}], ["研发部", "也给李一"])
+        self.assertEqual(self.sent, ["100"])
+
+    def test_多出来的人不发_特殊要求点了名的可以(self):
+        want = {"to": ["zhao@x.com"], "cc": []}
+        t, s = {"action": "to_group"}, {"action": "split"}
+        info = {"to": ["zhao@x.com"], "cc": ["li@x.com"]}
+        self.assertEqual([autorules.fits(t, info, want), autorules.fits(t, info, want, ["li@x.com"]), autorules.fits(s, info, want, ["li@x.com"]), autorules.fits(t, {"to": [], "cc": []}, want)], [False, True, False, False])
+
+    def test_回复是AI现写的_不自动发(self):
+        with mock.patch.object(asks, "reply", lambda *a: {"to": ["su@x.com"], "cc": [], "subject": "回复", "body": "收到"}), mock.patch.object(compose, "save", lambda i, d: {"draft_id": "r1"}):
+            why = self.go([dict(self.ONE[0], also=["reply"])], ["报价"])
+        self.assertEqual(self.sent, ["100"])
+        self.assertIn("回复是 AI 现写的", why)
+
+    def test_没开自动发送的照旧只写草稿(self):
+        r = self.rule(only=self.ONE)
+        self.st["messages"]["a"] = msg("a", "事", sender="su@x.com")
+        engine.auto_forward_one("a", dict(r, hit=["报价"], sure=True), "事")
+        self.assertEqual((self.sent, len(self.box)), ([], 1))
+
+    def test_AI没说有没有把握_按没把握算(self):
+        r = self.rule(only=self.ONE)
+        self.said = [{"hits": [{"i": 0, "rule": "R0", "cases": ["报价"]}]}, {"hits": [{"i": 0, "rule": "R0", "cases": ["报价"], "sure": True}]}]
+        m = [msg("a", "报价", "请看一下这次的报价，" * 9)]
+        self.assertEqual([topics.match(self.cfg, m)[0]["a"][0]["sure"] for _ in "12"], [False, True])
+
+
+class 转达不替人加后果(unittest.TestCase):
+    """真发生过：原邮件只说「本周内反馈」，AI 写成「逾期视为不再保留」。能自动发送以后，这种话会直接发到别人手里。"""
+
+    def test_原文没说的后果去掉_说了的留着(self):
+        f = writer.no_threat
+        self.assertEqual(f("请核对，于本周内反馈给我，逾期视为不再保留。\n附件请查收。", "请核对，本周内反馈"), "请核对，于本周内反馈给我。\n附件请查收。")
+        self.assertEqual(f("请于周五前用完，否则清零。", "到期没用完的话，否则清零"), "请于周五前用完，否则清零。")
+        for x in ("", "请查收，谢谢！", "一共 3 项：\n\n1. 甲；\n2. 乙"):
+            self.assertEqual(f(x, ""), x)
+
+
+class AI没说清是哪种情况(底子):
+    """真发生过：AI 说符合这条、情况却留空，程序不声不响就丢了，用户只看到「没有自动处理」。"""
+
+    def hit(self, only, *cases, **kw):
+        r, n = self.rule(only=only, **kw), len(self.asked)
+        self.said = [{"hits": [{"i": 0, "rule": "R0", "cases": c, "sure": True}]} for c in cases]
+        got = topics.match(self.cfg, [msg("a", "事", "这次的报价请大家看一下，" * 9)], [r])[0].get("a")
+        return got and got[2], len(self.asked) - n
+
+    ONE = [{"name": "报价", "when": "讲报价的", "to": ["赵小明"]}]
+    TWO = ONE + [{"name": "合同", "when": "讲合同的", "to": ["王二"]}]
+
+    def test_只有一种情况_留空也算(self):
+        self.assertEqual(self.hit(self.ONE, []), (["报价"], 1))
+
+    def test_几种情况_再问一次_还说不清就不处理(self):
+        self.assertEqual(self.hit(self.TWO, [], ["合同"]), (["合同"], 2))
+        self.assertEqual(self.hit(self.TWO, [], []), (None, 2))
+        self.assertEqual(self.hit(["研发部"], [], []), (None, 2))                       # 只有分组名字的：可能是没点名，不能替它认
+
+    def test_名字写得不完全一样也认_编出来的不认(self):
+        for x in ("情况「报价」", "报价。", " 报价 "):
+            self.assertEqual(self.hit(self.TWO, [x]), (["报价"], 1), x)
+        self.assertEqual(self.hit(self.ONE, ["别的事"], ["别的事"]), (None, 2))
+
+
+class 说自动发送(底子):
+    def test_说法认得准(self):
+        f, only = autorules.said_send, autorules.only_send
+        for t in ("设置为自动发送", "改成自动发送吧", "不用我确认，直接发出去", "不用确认直接发送", "Set this to auto-send"):
+            self.assertEqual((f(t), only(t)), (True, True), t)
+        for t in ("不要自动发送", "先放草稿箱", "关掉自动发送"):
+            self.assertEqual((f(t), only(t)), (False, False), t)
+        for t in ("自动转发给对应的人", "讲报价的直接发给李工", "每封都转给王二"):
+            self.assertIsNone(f(t), t)
+        self.assertEqual((f("再抄送王二，并自动发送"), only("再抄送王二，并自动发送")), (True, None))
+        self.assertEqual((f("报价的转给王二", True), f("自动发给各组", True)), (None, True))      # AI 说要，也得他自己提到过
+
+    def test_只说了自动发送_不问AI_别的不动(self):
+        self.assertEqual(autorules.ai_draft("设置为自动发送", base={"by": "cases", "cases": []}), {"only_send": True})
+        self.assertEqual(self.asked, [])
+        self.said = {"by": "cases", "cases": [{"name": "报价", "when": "讲报价", "do": "forward", "to": ["赵小明"]}]}
+        self.assertEqual(autorules.ai_draft("讲报价的转给赵小明，不用确认直接发送")["send"], True)
+        self.assertIsNone(autorules.ai_draft("讲报价的转给赵小明")["send"])
+
+
+class 学到的要有出处(unittest.TestCase):
+    SRC = [{"n": 1, "subject": "额度清单", "text": "请在本周提报需找回额度的名单", "sent": "拆分给 2 份 请核对后反馈名单，同时抄送我"},
+           {"n": 2, "subject": "额度提醒", "text": "请及时使用剩余额度，否则清零", "sent": ""}, {"n": 3, "subject": "额度提醒", "text": "请尽快用完剩余额度或续签", "sent": ""}]
+
+    def go(self, *a):
+        return [(x["text"], x["n"], x["of"]) for x in ways.proven([dict(zip(("text", "kind", "proof"), (t, k, [{"n": n, "quote": q} for n, q in p]))) for t, k, p in a], self.SRC)]
+
+    def test_一封这样不能说成都是(self):
+        self.assertEqual(self.go(("这几封都要提报需找回额度的名单", "about", [(1, "提报需找回额度的名单")])), [("要提报需找回额度的名单", 1, 3)])
+        self.assertEqual(self.go(("都在讲剩余额度", "about", [(2, "剩余额度"), (3, "剩余额度"), (1, "剩余额度")])), [("讲剩余额度", 2, 3)])      # 第 1 封里没有这句：不算
+
+    def test_对不上原文的_讲签名的不要(self):
+        self.assertEqual(self.go(("要交周报", "about", [(1, "每周五交周报")]), ("没有依据", "about", []), ("结尾署名并附联系方式", "do", [(1, "同时抄送我")]), ("编号不对", "about", [(9, "剩余额度")])), [])
+
+    def test_怎么处理只看处理过的(self):
+        self.assertEqual(self.go(("都请对方反馈时抄送你", "do", [(1, "同时抄送我")]), ("都让人续签", "do", [(3, "剩余额度或续签")])), [("都请对方反馈时抄送你", 1, 1)])
+        self.assertEqual([ways.proven(x, self.SRC) for x in (None, "x", ["一句话"], [{"text": "a", "proof": "b"}])], [[], [], [], []])
+        self.assertEqual(ways.shown(["结尾署名某某", "要求本周反馈"]), [{"text": "要求本周反馈"}])
+
+
+class 签名只出现一次(unittest.TestCase):
+    SIG = "Ming Wang | 王小明\n产品部\nT：13800001111\nE：wxm@corp.test"
+
+    def test_正文里已经有的去掉(self):
+        cut = lambda b, **k: signs.cut(b, self.SIG, "王小明", **k)
+        body = "李一，你好：\n请查收。\n谢谢！"
+        for tail in ("\n" + self.SIG, "\n\n王小明\n产品部\n电话：138 0000 1111", "\nMing Wang | 王小明\n产品部", "\n--\n王小明\nwxm@corp.test\n\n"):
+            self.assertEqual(cut(body + tail), body, tail)
+        for keep in (body, body + "\n王小明", "你好：\n有事打我电话 13800001111", "你好：\n请转给\n产品部", self.SIG, ""):      # 你自己写的一个名字、正文里提到电话部门的，不动
+            self.assertEqual(cut(keep), keep)
+        self.assertEqual(cut(body + "\n王小明", bare=True), body)
+        self.assertEqual(signs.cut(body + "\n王小明", "", "王小明", bare=True), body + "\n王小明")                # 没设签名：不会另外加，就留着
+
+    def test_每个写草稿的地方都过一遍(self):
+        for f, n in (("compose.py", 1), ("forward.py", 1), ("newmail.py", 1)):
+            with open(os.path.join(ROOT, "mailbot", f), encoding="utf-8") as fh:
+                s = fh.read()
+            self.assertEqual((s.count("mail.signature_html("), s.count("signs.ready(")), (n, n), f)
+        used = [f for f in glob.glob(os.path.join(ROOT, "mailbot", "*.py")) if "mail.signature_html(" in pathlib.Path(f).read_text(encoding="utf-8")]
+        self.assertEqual(len(used), 3)                                                          # 新加了写草稿的地方，也要去重
+
+    def test_给AI看以前的邮件_不带签名(self):
+        c = {"my_name": "王小明", "signature_name": "标准", "account": "none@x"}
+        self.assertEqual(signs.strip("你好：\n请查收。\nMing Wang | 王小明\n产品部\nT：1", c), "你好：\n请查收。")
+        self.assertEqual(signs.strip("你好：\n王小明那份请查收。\n谢谢", c), "你好：\n王小明那份请查收。\n谢谢")
+
+
 class 分情况(底子):
     def test_不管谁发来的_讲到哪个分组就给哪个分组(self):
         r = self.rule()
         self.said = {"hits": [{"i": 0, "rule": "R0", "cases": ["研发部", "编的部门"], "why": "研发排期"}, {"i": 1, "rule": "R0", "cases": []}, {"i": 9, "rule": "R0", "cases": ["研发部"]}]}
+        self.said = [self.said, {"hits": []}]                                          # 没写情况的会单独再问一次
         hits, miss = topics.match(self.cfg, [msg("a", "排期"), msg("b", "午饭", sender="x@y.cn")])
         self.assertEqual({k: v[2] for k, v in hits.items()}, {"a": ["研发部"]})         # 编出来的名字、没点名的、序号不对的都不算
         self.assertEqual((miss, hits["a"][0]["id"]), ([], r["id"]))
@@ -102,12 +298,24 @@ class 分情况(底子):
         self.assertEqual([(x["to"], x["groups"]) for x in made], [(["wang@x.com"], ["客服部", "也给王二"])])
         self.assertIn("已经收到", d["note"])
 
-    def test_永远不能自动发送(self):
-        r = self.rule()
+    def test_自动发送_要核对过收件人才打得开_改了内容自动关(self):
+        r = self.rule(only=["研发部", {"name": "报价", "when": "讲报价的", "to": ["赵小明"]}, {"name": "记一下", "when": "x", "do": "todo"}])
+        cur = lambda: next(x for x in self.cfg["auto_rules"] if x["id"] == r["id"])
+        seen = {"研发部": {"to": ["li@x.com"], "cc": []}, "报价": {"to": ["zhao@x.com"], "cc": []}}
+        with self.assertRaisesRegex(ValueError, "允许自动发送"):
+            autorules.set_send(r["id"], True, seen)
         self.cfg.update(allow_send_after_confirm=True, allow_auto_send=True)
-        with self.assertRaises(ValueError):
-            autorules.set_send(r["id"], True, {})
-        self.assertFalse(autorules.sends(self.cfg, r))
+        for bad in ({}, dict(seen, 报价={"to": ["hong@x.com"], "cc": []})):
+            with self.assertRaisesRegex(ValueError, "收件人刚刚变了"):
+                autorules.set_send(r["id"], True, bad)
+        autorules.set_send(r["id"], True, seen)
+        self.assertTrue(autorules.sends(self.cfg, cur()) and autorules.view()["items"][0]["send"])
+        self.assertTrue(autorules.follow(self.cfg, {"研发部": "产研部"}) and autorules.sends(self.cfg, cur()))      # 分组改名不影响
+        n = autorules.edit(r["id"], only=[{"name": "报价", "when": "讲什么都算", "to": ["赵小明"]}])
+        self.assertTrue(n["send_off"] and not n["send"])
+        t = self.rule(only=[{"name": "记一下", "when": "x", "do": "todo"}])
+        with self.assertRaisesRegex(ValueError, "没有要自动发的"):
+            autorules.set_send(t["id"], True, {})
 
     def test_保存时说清楚缺什么(self):
         for only, word in (([{"name": "新情况", "when": "x"}], "新情况"), ([{"name": "a", "to": ["赵"]}], "赵小明"), (["空组"], "空组")):
@@ -126,7 +334,7 @@ class 分情况(底子):
         self.assertEqual((len(self.cfg["auto_rules"]), r["about"], r["quote"], r["cases"]["研发部"]["when"], r["route"]["客服部"]["to"]), (1, "项目", True, "排期", ["zhao@x.com"]))
         autorules.migrate()
         v = autorules.view()["items"][0]
-        self.assertTrue(v["topic"] and v["example"] and v["block"])
+        self.assertTrue(v["topic"] and v["example"] and v["mails"] and not v["block"])
         g = autorules.detail(n)["plan"]["groups"]
         self.assertEqual([x["to_e"] for x in g], [["li@x.com"], ["zhao@x.com"]])
 
@@ -677,7 +885,7 @@ class 学到了什么(底子):
         self.st["messages"]["p"] = msg("p", "报销")
         x = self.rule(only=[{"name": "报销", "when": "讲报销的", "do": "forward", "to": ["李一"]}], learn_ids=["p"], found=["每周一封", "x" * 300, "", "3", "4", "5", "6"])
         self.assertTrue(x["found"][0] == "每周一封" and len(x["found"]) <= 5 and max(map(len, x["found"])) <= 100)
-        self.assertEqual(autorules.view()["items"][0]["found"], x["found"])
+        self.assertEqual(autorules.view()["items"][0]["found"], ways.shown(x["found"]))
 
 
 class 撤销(底子):

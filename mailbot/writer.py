@@ -2,7 +2,7 @@
 以后要改「写信时 AI 能参考什么」，只改这里。"""
 import re
 
-from . import boards, engine, llm, memory, plugins, markup, recall
+from . import boards, engine, llm, memory, plugins, markup, recall, signs
 
 
 def model(cfg, where):
@@ -108,9 +108,31 @@ def _ask(ai, system, context, hello, history, chat=True, **kw):
 
 
 def unsign(body, cfg):
-    """AI 在最后写了他的名字：签名另外会加，不重复。"""
+    """AI 在最后写了他的签名或名字：签名另外会加，不重复。没设签名的不会另外加，就留着。"""
+    sig = signs.known(cfg)
+    if not sig:
+        return body or ""
+    body = signs.cut(body, sig, cfg.get("my_name"), bare=True)
     n = re.escape((cfg.get("my_name") or "").strip())
     return re.sub(rf"\n+[ \t　]*(?:此致[，,\s]*|祝好[！!，,\s]*)?{n}[ \t]*$", "", (body or "").rstrip()) if n else body or ""
+
+
+_RESULT = ("视为", "视同", "否则", "作废", "清零", "取消资格", "不予", "不再", "扣除", "扣款", "扣罚", "罚款", "处罚", "追责", "问责", "通报", "考核", "影响绩效", "后果", "责任自负", "默认同意", "过期不候", "逾期不")
+
+
+def no_threat(text, source):
+    """替人转达时，原文没说的后果不能自己加（比如「逾期视为放弃」）：说到这些、原文里又没有的，去掉那半句。整段只剩这一句时不动，留给人看。"""
+    src = str(source or "")
+    out = []
+    for line in str(text or "").split("\n"):
+        keep = "".join(x for x in re.findall(r"[^，,；;。！!？?]*[，,；;。！!？?]?", line) if x and not any(w in x and w not in src for w in _RESULT))
+        if keep != line and keep.strip():
+            end = re.search(r"[。！!？?]\s*$", line)
+            keep = re.sub(r"[，,；;]\s*$", end[0] if end else "", keep)
+        if keep.strip() or not line.strip():
+            out.append(keep)
+    new = "\n".join(out)
+    return new if new.strip() else str(text or "")
 
 
 def tidy(body):

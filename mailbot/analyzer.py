@@ -239,7 +239,7 @@ PROMPT = """你是{my_name}（负责的分组：{groups}）的邮件助理。请
 JSON 格式：
 {{"category":"todo|forward|meeting|fyi|low","tag":"我自己的分类名，没有就空","priority":1|2|3,"summary":"一句话摘要(30字内)",
 "todo_title":"待办标题(无则空)","deadline":"YYYY-MM-DD HH:MM 或空","deadline_text":"原文中的截止表述",
-"groups":["需要转达的分组"],"forward_note":"转达给某一个对接人的正文(2-4句，不写称呼和落款；附件已经替他们拆分好，只说明这是什么、需要他们做什么、截止时间；不要叫他们再拆分；不要包含任何具体地区、分组或人员的名称和数据；不需要则空)",
+"groups":["需要转达的分组"],"forward_note":"转达给某一个对接人的正文(2-4句，不写称呼和落款；附件已经替他们拆分好，只说明这是什么、需要他们做什么、截止时间，都照原文；原文没写的后果、奖惩、条件不要自己加，比如「逾期视为放弃」；不要叫他们再拆分；不要包含任何具体地区、分组或人员的名称和数据；不需要则空)",
 "reason":"一句话说明你为什么这样分类",
 "digest":"给资料库的两三句概要（80字内，写清是什么事、要求什么、结论是什么；low 类可空）",
 "facts":["关键事实，含具体数字、日期、负责人、型号、客户名，最多5条，每条30字内；没有就空数组"],
@@ -321,7 +321,8 @@ def analyze_ai(msg: dict, cfg: dict, base: dict) -> dict:
     if cat == "forward":
         names = [p["name"] for p in cfg["groups"]]
         provs = [p for p in (j.get("groups") or []) if p in names] or names
-        res["forward"] = {"groups": provs, "note": j.get("forward_note") or (base.get("forward") or {}).get("note", "")}
+        from .writer import no_threat
+        res["forward"] = {"groups": provs, "note": no_threat(j.get("forward_note"), f"{msg.get('subject', '')}\n{msg.get('body', '')}") or (base.get("forward") or {}).get("note", "")}
     else:
         res["forward"] = None
     # 顺带写好的资料库卡片内容（概要 / 关键事实 / 主题）

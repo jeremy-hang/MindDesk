@@ -10,7 +10,7 @@ import re
 import threading
 import time
 
-from . import engine
+from . import engine, signs
 from .analyzer import clean_subject
 
 DAYS = 400
@@ -200,6 +200,45 @@ def facts(items):
     return out
 
 
+_SIGN = re.compile(r"署名|签名|落款|联系方式|联系电话|signature|sign-off", re.I)          # 签名系统会加，不用学、也不用列出来
+_ALL = re.compile(r"^(?:这|那)?(?:几|些|\d+|[一二三四五六七八九十两]+)?(?:封|每封|每一封)?(?:邮件|信)?(?:里|中)?(?:都|全都|全部|均)(?:是|在)?|^每一?封(?:邮件|信)?(?:都|均)?(?:是|在)?")
+_bare = lambda t: re.sub(r"[\W_]+", "", str(t or "")).lower()
+
+
+def proven(found, src):
+    """AI 说从例子里看出来的规律，一条条对原文：要给出是哪几封、原话是什么，对得上才留下，并且写明是几封里的几封。
+    只有一封这样、却说成「这几封都是」的，去掉「都」，照实写来自哪一封。src：[{"n", "subject", "text", "sent"}]，sent 是他当时发出去的和做法。"""
+    out, seen = [], set()
+    by, handled = {x["n"]: x for x in src}, [x["n"] for x in src if _bare(x["sent"])]
+    for f in found if isinstance(found, list) else []:
+        text = " ".join(str(f.get("text") or "").split())[:80] if isinstance(f, dict) else ""
+        if not text or _SIGN.search(text) or _bare(text) in seen:
+            continue
+        did, ns, quote = f.get("kind") == "do", [], ""
+        for p in f.get("proof") or [] if isinstance(f.get("proof"), list) else []:
+            try:
+                x = by[int(re.sub(r"\D", "", str(p.get("n"))))]
+            except (KeyError, ValueError, AttributeError):
+                continue
+            q = _bare(p.get("quote"))
+            if len(q) >= 4 and q in _bare(x["sent"] if did else x["subject"] + x["text"]) and x["n"] not in ns:
+                ns.append(x["n"])
+                quote = quote or " ".join(str(p["quote"]).split())[:60]
+        if not ns:
+            continue
+        of = handled if did else list(by)
+        if len(ns) < len(of):
+            text = _ALL.sub("", text).lstrip("，, ") or text
+        seen.add(_bare(text))
+        out.append({"text": text, "kind": "do" if did else "about", "n": len(ns), "of": len(of), "subject": by[ns[0]]["subject"][:40], "quote": quote})
+    return out[:4]
+
+
+def shown(found):
+    """存着的规律，给人看的：以前版本存的没有出处，讲签名的不列。"""
+    return [f if isinstance(f, dict) else {"text": str(f)} for f in found or [] if not _SIGN.search(f.get("text", "") if isinstance(f, dict) else str(f))]
+
+
 def as_mail(i):
     """收到的某一封，写成和看板里的邮件一样的样子（看板里已经清掉的从资料库里取）。自己发出的、找不到的返回空。"""
     from . import library
@@ -351,6 +390,8 @@ def full(msg_id):
     except Exception:
         body = (m or {}).get("snippet") or (card or {}).get("body") or ""
     x = next(iter(pick([i])), None) or {}
+    if x.get("mine"):
+        body = signs.strip(body, engine.load_config())                        # 签名不用学，写的时候系统会加
     src, did, to = m or card, x.get("did") or [], []
     if x.get("mine"):
         try:
@@ -367,7 +408,7 @@ def full(msg_id):
             me = accounts.mine(engine.load_config())
             rc = library.get(o) or {}
             sent.append({"to": [e for e in dict.fromkeys(e.lower() for es in mail.get_recipients(o) for e in es) if e not in me], "subject": rc.get("subject") or "",
-                         "body": strip_quoted(mail.read_body(o, 4000))[:600]})
+                         "body": signs.strip(strip_quoted(mail.read_body(o, 4000)), engine.load_config())[:600]})
         except Exception as e:
             engine.log(f"读当时发出的邮件失败 {o}：{e}")
     return {"id": i, "sent": sent, "subject": src["subject"], "time": src["time"], "sender": x.get("sender") or engine.cn_name((m or {}).get("sender_name") or (card or {}).get("sender") or "") or "",

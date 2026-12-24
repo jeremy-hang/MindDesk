@@ -13,7 +13,7 @@ import traceback
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 
-from . import accounts, mail, osutil, reason
+from . import accounts, mail, osutil, reason, signs
 from .analyzer import CAT_LABEL, SELF_SUBJECTS, analyze, clean_subject, forward_title, is_self_mail, strip_quoted
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -687,10 +687,7 @@ def refresh_style(force=False):
             for m in batch:
                 body = strip_quoted(m.get("body", ""))
                 body = re.sub(r"\n{2,}", "\n", body).strip()
-                # 去掉签名
-                marks = [m for m in [cfg.get("my_name")] + list(cfg.get("signature_markers") or []) if m]
-                if marks:
-                    body = re.split(r"\n\s*(" + "|".join(re.escape(m) + r"\s*$" for m in marks) + ")", body, flags=re.M)[0].strip()
+                body = signs.strip(body, cfg).strip()                  # 签名不用学，写的时候系统会加
                 if 25 <= len(body) <= 600 and not m["subject"].startswith(SELF_SUBJECTS + ("自动回复",)):
                     samples.append({"subject": m["subject"][:40], "to": m["to"][:2], "body": body})
             if len(samples) >= 12:
@@ -1509,7 +1506,10 @@ def auto_forward_one(mid, rule, subj):
             try:
                 if r.get("doubt", "没有核对过"):
                     raise ValueError(r.get("doubt") or "没有核对过")
-                sent, left = compose.send_auto(mid, rid, [{"draft_id": d["draft_id"], "group": "" if whole else d["group"]} for d in r["drafts"]])
+                one = {}                                       # 几个分组合写的一封，只发一次
+                for d in r["drafts"]:
+                    one.setdefault(d["draft_id"], []).append(d)
+                sent, left = compose.send_auto(mid, rid, [{"draft_id": i, "group": "" if whole else "、".join(d["group"] for d in ds), **({"key": ds[0]["key"]} if "key" in ds[0] else {})} for i, ds in one.items()], r.get("extra") or ())
                 note = left[0][1] if left else ""
             except Exception as e:
                 note = reason.why(e)
@@ -1521,16 +1521,17 @@ def auto_forward_one(mid, rule, subj):
         go = {"mid": mid, "tab": "split"}
         miss = r.get("missed") or {}
         less = f"。还有 {len(miss)} 份没写草稿：" + "；".join(f"{g}，{w}" for g, w in list(miss.items())[:3]) if miss and n else ""
-        if by_topic:
+        more = f"。{r['note']}" if by_topic and r.get("note") else ""
+        if by_topic and not sent and not note:
             gs, extra = "、".join(dict.fromkeys(d["group"] for d in r["drafts"])), f"。{r['note']}" if r.get("note") else ""
             notices.safe("confirm" if n else "remind" if r.get("hold") else "system", f"「{_cs(subj)[:30]}」符合{gs or '、'.join(rule['hit'])}，" + (f"写好了 {n} 封草稿，检查后再发送{extra}" if n else f"没有写草稿{extra}"),
                          go, key=f"fwd:{mid}", popup=bool(n or r.get("hold")))
         elif sent and not left:
-            notices.safe("system", f"{why}，已把「{_cs(subj)[:30]}」" + (f"转发给 {names[:40]}" if whole else f"拆成 {len(sent)} 份发出：{names[:80]}") + less, go, key=f"fwd:{mid}", popup=True)
+            notices.safe("system", f"{why}，已把「{_cs(subj)[:30]}」" + (f"转发给 {names[:40]}" if whole else f"发出 {len(sent)} 封：{names[:80]}" if by_topic else f"拆成 {len(sent)} 份发出：{names[:80]}") + less + more, go, key=f"fwd:{mid}", popup=True)
         elif sent:
-            notices.safe("confirm", f"「{_cs(subj)[:30]}」已自动发出 {len(sent)} 份，还有 {len(left)} 份等你确认：{'、'.join(g for g, _ in left)[:40]}，{note}{less}", go, key=f"fwd:{mid}", popup=True)
+            notices.safe("confirm", f"「{_cs(subj)[:30]}」已自动发出 {len(sent)} 份，还有 {len(left)} 份等你确认：{'、'.join(g for g, _ in left)[:40]}，{note}{less}{more}", go, key=f"fwd:{mid}", popup=True)
         elif note:
-            notices.safe("confirm", f"「{_cs(subj)[:30]}」没有自动发出，草稿在草稿箱：{note}" + (f"（{autorules.at(r['where'][0])}）" if r.get("where") else "") + less, go, key=f"fwd:{mid}", popup=True)
+            notices.safe("confirm", f"「{_cs(subj)[:30]}」没有自动发出，草稿在草稿箱：{note}" + (f"（{autorules.at(r['where'][0])}）" if r.get("where") else "") + less + more, go, key=f"fwd:{mid}", popup=True)
         elif n and rule and rule.get("action") == "forward_to":
             notices.safe("confirm", f"{why}写好了「{_cs(subj)[:30]}」的转发草稿，检查后再发送", {"mid": mid, "tab": "split"}, key=f"fwd:{mid}", popup=True)
         elif n:

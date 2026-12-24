@@ -11,7 +11,7 @@ import secrets
 import threading
 import time
 
-from . import accounts, attach, boards, contacts, engine, llm, mail, memory, plugins, quote, writer, reason
+from . import accounts, attach, boards, contacts, engine, llm, mail, memory, plugins, quote, writer, reason, signs
 from .analyzer import clean_subject, history_of, real_attachments, strip_quoted
 
 EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
@@ -244,7 +244,7 @@ def turn(email_id, history, draft, auto=False):
     action = d.get("action") if d.get("action") in ("reply", "reply_all", "forward") else cur_action
     new = {"action": action, "to": clean(d.get("to")), "cc": clean(d.get("cc")),
            "subject": _subject(d.get("subject"), draft, action, cur_action, m["subject"], last),
-           "body": writer.tidy(d.get("body")),
+           "body": writer.unsign(writer.tidy(d.get("body")), cfg),
            "attach_original": bool(d.get("attach_original")) if action == "forward" else False,
            "quote": with_quote(draft, action), "tables": (draft or {}).get("tables", True)}
     if action == cur_action and not new["to"] and (draft or {}).get("to"):
@@ -297,6 +297,7 @@ def save(email_id, draft):
         files = mail.save_attachments(email_id, os.path.join(engine.DATA, "attachments", str(email_id), "原件"))
         files = [f for f in files if os.path.basename(f) in real_attachments([os.path.basename(f)])]
     sig = mail.signature_html(box.get("signature_name"), box) or ""
+    draft = dict(draft, body=signs.ready(draft.get("body", ""), sig, box, cfg))       # 正文里已经带了签名的，不再重复
     if with_quote(draft, draft.get("action")):
         quoted, inline = quote.build(email_id, m, body)
         body_html = engine.text_to_html(quote.plain(draft.get("body", ""))) + sig + quoted
@@ -387,22 +388,27 @@ def send_confirm_batch(items):
     return res
 
 
-def send_auto(msg_id, rule_id, drafts):
+def send_auto(msg_id, rule_id, drafts, extra=()):
     """自动发送：你打开了总开关、又给这一条自动化单独打开「直接发出」以后，扫描时才会走到这里。发之前全部重新核对一遍。
-    drafts: [{"draft_id", "group"}]，整封转发的 group 是空。返回 (发出的几份, [(没发的那份, 原因)])。"""
+    drafts: [{"draft_id", "group", "key"?}]，整封转发的 group 是空；key 是你核对收件人时那一份的名字，和 group 不一样才写。
+    extra：你在「特殊要求」里点了名、这次加上的人。返回 (发出的几份, [(没发的那份, 原因)])。"""
     from . import autorules
     sent, left = [], []
     with _SEND_LOCK:
-        ok = autorules.claim_send(rule_id, msg_id, [d["group"] for d in drafts])     # 不符合就抛出原因，一封都不发
+        key = lambda d: d["key"] if "key" in d else d["group"]
+        ok = autorules.claim_send(rule_id, msg_id, [key(d) for d in drafts])         # 不符合就抛出原因，一封都不发
         for i, d in enumerate(drafts):
-            g, did = d["group"], d["draft_id"]
-            want = ok.get(g)
+            g, did, k = d["group"], d["draft_id"], key(d)
+            want = ok.get(k)
+            if k is None:
+                left.append((g, "给发件人的回复是 AI 现写的，你看过再发"))
+                continue
             if not want:
                 left.append((g, "这一份是新出现的，你还没核对过收件人。在「自动化」里重新打开一次自动发送就会带上它"))
                 continue
             cfg = engine.load_config()                                               # 发到一半你关了开关，剩下的就不发
             rule = next((r for r in cfg.get("auto_rules") or [] if r["id"] == rule_id), None)
-            if not rule or not rule.get("on", True) or not autorules.sends(cfg, rule) or (rule.get("send_to") or {}).get(g) != want:
+            if not rule or not rule.get("on", True) or not autorules.sends(cfg, rule) or (rule.get("send_to") or {}).get(k) != want:
                 left += [(x["group"], "直接发出已关闭") for x in drafts[i:]]
                 break
             try:
@@ -413,7 +419,7 @@ def send_auto(msg_id, rule_id, drafts):
             if _already_sent(did):
                 left.append((g, "已经发送过了"))
                 continue
-            if autorules._low(info.get("to")) != want["to"] or autorules._low(info.get("cc")) != want["cc"]:
+            if not autorules.fits(rule, info, want, extra):
                 left.append((g, f"草稿的收件人是 {'、'.join(autorules._low(info.get('to'))) or '空的'}，和你核对过的 {'、'.join(want['to'])} 不一样"
                              if autorules._low(info.get("to")) != want["to"] else "草稿的抄送和你核对过的不一样"))
                 continue
