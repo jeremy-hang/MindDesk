@@ -812,8 +812,13 @@ def analyze_workbook(path, opts=None, mine=None, matcher=None, prefer=None, read
                         a["cells"] += 1
                         if rn not in a["rows"] and len(a["rows"]) < 8:
                             a["rows"].append(rn)
+                v = vals[col - 1] if col - 1 < len(vals) else None
+                k = "" if v is None else str(v).strip()
+                if p and k and p != k and len(k) <= 60 and how not in ("fill", "merge", "summary", "header") and (k in s.setdefault("said", {}) or len(s["said"]) < 80):
+                    x = s["said"].setdefault(k, {"to": p, "n": 0, "rows": []})      # 写法和对象名字不一样的，记下归了谁：界面上能看、能改
+                    x["n"] += 1
+                    x["rows"] += [rn] if len(x["rows"]) < 8 else []
                 if p is None:
-                    v = vals[col - 1] if col - 1 < len(vals) else None
                     if how in ("summary",) or (v not in (None, "") and SUMMARY_RE.search(str(v).strip())):
                         s["summary"] = s.get("summary", 0) + 1
                     elif how == "nolabel":
@@ -891,7 +896,7 @@ def look(path, targets, sheet=None, col=None, vals=None):
     return sh, c, sh.get("headers") or [], data_row, counts, also, [{"sheet": x["sheet"], "col": x.get("col"), "headers": x.get("headers", [])} for x in plan]
 
 
-SPLIT_VERSION = "2026-12-23.5"   # 拆分逻辑有改动就改这个号，旧的拆分缓存自动失效
+SPLIT_VERSION = "2026-12-24.1"   # 拆分逻辑有改动就改这个号，旧的拆分缓存自动失效
 
 
 def _remap_ranges(ranges, rowmap, keep_from):
@@ -1457,7 +1462,7 @@ def _split_excel(path, groups_cfg, out_dir, only=None, opts=None):
         sheets.append({"sheet": s["sheet"], "hidden": False, "mode": s["mode"], "col": s["col"], "auto_col": s["auto_col"],
                        "col_name": s["col_name"], "headers": s["headers"], "header_row": s["header_row"],
                        "total": s["total"], "mine": per, "other": other, "ignored": s["counts"].get(IGNORE, 0),
-                       "unknown": s["unknown"], "unknown_at": s.get("unknown_at") or {}, "blank": s["blank"], "summary": s.get("summary", 0),
+                       "unknown": s["unknown"], "unknown_at": s.get("unknown_at") or {}, "said": s.get("said") or {}, "blank": s["blank"], "summary": s.get("summary", 0),
                        "anomalies": s.get("anomalies", []), "hidden_rows": s.get("hidden_rows", 0),
                        "filled": s.get("filled", 0), "merged": s.get("merged", 0), "nolabel": s.get("nolabel", 0), "fill_down": s.get("fill_down", True),
                        "uncomputed": s.get("uncomputed", 0), "horizontal": s.get("horizontal", False), "via": s.get("via"), "people": s.get("people")})

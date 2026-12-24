@@ -267,6 +267,9 @@ def demo(scene="pm"):
     demobox.arrive()
     engine.scan(full=True)
     _demo_ready(pack["demo"]["mails"])
+    if os.environ.get("MINDDESK_WITH_STDIN"):          # 自动检查启动的：那边结束了（哪怕是被强行中断），这里跟着退出
+        import threading
+        threading.Thread(target=lambda: (sys.stdin.buffer.read(), os._exit(0)), daemon=True).start()
     url = f"http://127.0.0.1:{port}"
     print(f"演示已打开：{url}  （关掉这个窗口就结束，不会碰你的邮箱和数据）", flush=True)
     if not os.environ.get("MINDDESK_NO_OPEN"):

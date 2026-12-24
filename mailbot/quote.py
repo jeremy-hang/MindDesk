@@ -17,6 +17,15 @@ KEEP = "mdKeepBlock"          # 转达时放进正文的原文、表格：改草
 _IMG = re.compile(r"(?is)<img\b[^>]*?\bsrc\s*=\s*[\"']?cid:([^\"'\s>]+)[^>]*>")
 
 
+def unshell(raw):
+    """去掉网页外壳（html、head、body 这些），里面的内容和样式一个字不少。
+    Outlook 的签名自带一整套外壳，拼在正文后面就成了「正文 + <html><body>签名」：只认 body 里面的，会把前面的正文丢掉。"""
+    raw = re.sub(r"(?is)<!doctype[^>]*>|<title\b.*?</title\s*>", "", raw or "")
+    raw = re.sub(r"(?is)<head\b[^>]*>(.*?)(?:</head\s*>|(?=<body\b))", lambda m: "".join(re.findall(r"(?is)<style\b.*?</style\s*>", m[1])), raw)
+    raw = re.sub(r"(?is)<body\b[^>]*?\sstyle\s*=\s*(\"[^\"]*\"|'[^']*')[^>]*>(.*?)(?=</body|<body\b|\Z)", r"<div style=\1>\2</div>", raw)
+    return re.sub(r"(?is)</?(html|body|meta|link|base)\b[^>]*>", "", raw).strip()
+
+
 def _clean(raw):
     """(样式, 正文, 整页默认的字体等)：去掉脚本、事件、VML 和整页设置。"""
     raw = re.sub(r"(?is)<(script|iframe|object|embed|form|title)\b.*?</\1\s*>", "", raw or "")
@@ -25,9 +34,8 @@ def _clean(raw):
     page = re.search(r"(?is)<body\b[^>]*?\sstyle\s*=\s*(?:\"([^\"]*)\"|'([^']*)')", raw)
     base = {k: v for w, _, p, d in keepstyle.rules(css) if len(p) == 1 and p[0][0] in ("body", "html", "*") and not p[0][1] and not p[0][2] for k, v in d}
     base.update(keepstyle._decls((page[1] or page[2] or "") if page else ""))
-    raw = re.sub(r"(?is)<style\b.*?</style\s*>|<head\b.*?</head\s*>", "", raw)
-    m = re.search(r"(?is)<body\b[^>]*>(.*)", raw)
-    body = re.sub(r"(?is)</?(html|body|meta|link|base)\b[^>]*>|<!doctype[^>]*>", "", m.group(1) if m else raw)
+    raw = re.sub(r"(?is)<style\b.*?</style\s*>|<head\b.*?(?:</head\s*>|(?=<body\b))", "", raw)
+    body = re.sub(r"(?is)</?(html|body|meta|link|base)\b[^>]*>|<!doctype[^>]*>", "", raw)      # 不能只取 body 里面的，见 unshell
     body = re.sub(r"(?is)(<[a-z][^>]*?)\s+on[a-z]+\s*=\s*(\"[^\"]*\"|'[^']*'|[^\s>]+)", r"\1", body)
     body = re.sub(r"(?is)(href\s*=\s*[\"']?)\s*javascript:[^\"'\s>]*", r"\1#", body)
     css = re.sub(r"(?s)/\*.*?\*/", "", css)

@@ -14,6 +14,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 HOME = os.path.realpath(tempfile.mkdtemp(prefix="minddesk-check-"))
 atexit.register(shutil.rmtree, HOME, True)
 os.makedirs(os.path.join(HOME, "data"))
+tempfile.tempdir = os.path.join(HOME, "tmp")          # 各份检查随手建的临时文件夹也放这里面，结束时一起清掉，不在电脑上越积越多
+os.makedirs(tempfile.tempdir)
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 

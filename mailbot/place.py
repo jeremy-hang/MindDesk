@@ -11,7 +11,7 @@ import sqlite3
 import subprocess
 import time
 
-from . import engine, osutil
+from . import engine, osutil, reason
 
 SUB = "MindDesk-data"                              # 选的文件夹里有别的东西时，在里面建这个
 LOGS = ("run.log", "run.log.1", "web.log", "launchd.log", "crash.log")
@@ -224,7 +224,7 @@ def copy(dst, say=lambda pct: None, home=None):
             os.remove(os.path.join(dst, "config.json"))
         if made and os.path.isdir(dst) and not os.listdir(dst):
             os.rmdir(dst)
-        raise ValueError(f"没有搬成功，仍然用原来的位置：{e}") from e
+        raise ValueError(f"没有搬成功，仍然用原来的位置：{reason.why(e)}") from e
 
 
 def switch(path, mode, say=lambda pct: None):

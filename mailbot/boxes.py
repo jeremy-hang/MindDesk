@@ -25,6 +25,10 @@ def draft_text(draft_id):
         return {"body": _body(html), "context": ctx[:4000], "keep": len(blocks)}
     ctx = full[len(body):].strip() if full.startswith(body) else full.replace(body, "", 1).strip()
     rich = markup.cut_quote(markup.from_html(html)[0])[0] if html else ""
+    flat = lambda t: re.sub(r"[\W_]+", "", t)
+    if markup.is_rich(rich) and flat(body)[:60] not in flat(markup.plain(rich)):      # 按格式读出来的缺了开头：宁可不要格式，不能丢字
+        engine.log(f"草稿 {draft_id} 按格式读出来的正文不全，改用纯文字")
+        rich = ""
     return {"body": rich if markup.is_rich(rich) else body, "context": ctx[:4000], "keep": 0}
 
 

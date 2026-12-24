@@ -41,6 +41,8 @@ def _known(e):
         return "找不到服务器的地址，请检查网络，或者地址是不是写错了"
     if isinstance(e, (socket.timeout, TimeoutError)):
         return "对方没有回应，或者网速太慢，过一会再试"
+    if type(e).__name__ == "TimeoutExpired":                # 叫别的程序（Outlook）做事，它一直没回话
+        return "等了很久没有回应，可能正忙或者弹着窗口。看一眼再试"
     if isinstance(e, ConnectionRefusedError):
         return "连接被拒绝，对方的服务可能没有开"
     if isinstance(e, (ConnectionError, http.client.HTTPException, ssl.SSLError)):

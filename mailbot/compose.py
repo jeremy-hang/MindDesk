@@ -328,7 +328,12 @@ _SEND_LOCK = threading.Lock()
 TOKEN_TTL = 600          # 确认框可能要逐封核对，给 10 分钟
 
 
+_OUT = set()             # 已经发出去、但处理记录没写进去的：不能再发第二次
+
+
 def _already_sent(draft_id):
+    if str(draft_id) in _OUT:
+        return True
     st = engine.load_state()
     nm = (st.get("new_mails") or {}).get(str(draft_id))
     if nm and nm.get("sent"):
@@ -336,6 +341,21 @@ def _already_sent(draft_id):
     mid = (st.get("draft_index") or {}).get(str(draft_id))
     rec = st["messages"].get(mid or "") or {}
     return any(str(a.get("draft_id")) == str(draft_id) and a.get("state") == "sent" for a in rec.get("actions", []))
+
+
+def _went(draft_id, info, bad, via="system"):
+    """信已经发出去了。记录写不进去（磁盘满、文件被占着）只能记一笔，不能说成没发出，不然会再发一遍；有人被邮箱拒收的要说出来。返回邮件编号。"""
+    mid = None
+    try:
+        mid = engine.mark_draft_sent(draft_id, via=via)
+    except Exception as e:
+        _OUT.add(str(draft_id))
+        engine.log(f"邮件已发出，但处理记录没写进去（草稿 {draft_id}）：{e}")
+    info["refused"] = [str(x) for x in bad] if isinstance(bad, (list, tuple)) else []
+    if info["refused"]:
+        from . import notices
+        notices.safe("remind", f"《{(info.get('subject') or '')[:40]}》已发出，但这些人的邮箱拒收，没有收到：{'、'.join(info['refused'])[:120]}。请核对地址", {"mid": mid} if mid else {}, key=f"refused:{draft_id}", popup=True)
+    return mid
 
 
 def send_prepare(draft_id):
@@ -351,7 +371,20 @@ def send_prepare(draft_id):
         del _TOKENS[k]
     tok = secrets.token_hex(16)
     _TOKENS[tok] = {"draft_id": str(draft_id), "exp": now + TOKEN_TTL, "seen": _fingerprint(info)}
-    return {"token": tok, "from": _from(draft_id, cfg), **info}
+    return {"token": tok, "from": _from(draft_id, cfg), **_says(draft_id, cfg), **info}
+
+
+def _says(draft_id, cfg):
+    """发之前给你看一眼正文开头；除了签名什么都没写的，标出来。读不到就不说，不耽误发。"""
+    try:
+        text = mail.read_body(str(draft_id), 6000)
+        box = accounts.owner(draft_id, cfg) or cfg if accounts.many(cfg) else cfg
+        if signs.blank(text, mail.signature_html(box.get("signature_name"), box), cfg.get("my_name") or ""):
+            return {"blank": True, "say": ""}
+        return {"blank": False, "say": re.sub(r"\s+", " ", text).strip()[:60]}
+    except Exception as e:
+        engine.log(f"发送前没读到草稿正文（编号 {draft_id}）：{reason.why(e)}")
+        return {"blank": False, "say": ""}
 
 
 def _from(draft_id, cfg):
@@ -384,7 +417,10 @@ def send_confirm_batch(items):
             info = send_confirm(it["draft_id"], it["token"])
             res.append({"ok": True, **info})
         except Exception as e:
-            res.append({"ok": False, "draft_id": it.get("draft_id"), "error": str(e)})
+            res.append({"ok": False, "draft_id": it.get("draft_id"), "error": reason.why(e)})
+    for x in res:                                       # 都发完了才问要不要把待办标完成
+        if x["ok"]:
+            x["left"] = engine.drafts_left(x.get("msg_id"))
     return res
 
 
@@ -423,15 +459,19 @@ def send_auto(msg_id, rule_id, drafts, extra=()):
                 left.append((g, f"草稿的收件人是 {'、'.join(autorules._low(info.get('to'))) or '空的'}，和你核对过的 {'、'.join(want['to'])} 不一样"
                              if autorules._low(info.get("to")) != want["to"] else "草稿的抄送和你核对过的不一样"))
                 continue
+            if _says(did, cfg)["blank"]:
+                left.append((g, "草稿里没有正文，只有签名"))
+                continue
             try:
                 with mail.for_draft(did):
-                    mail.send_confirmed_draft(did)
+                    bad = mail.send_confirmed_draft(did)
             except Exception as e:                                                   # 可能已经发出去了：不能说「没发」，后面的也先停下
                 engine.log(f"自动发送出错 {rule_id} {g}：{e}")
-                left.append((g, f"发送时出错（{reason.why(e, 120)}），不确定发出去没有，请先看「已发送」"))
+                why = reason.why(e, 120)
+                left.append((g, why if "不确定" in why else f"发送时出错（{why}），不确定发出去没有，请先看「已发送」"))
                 left += [(x["group"], f"前一份（{g or '整封'}）发送时出错，先停下，没有发") for x in drafts[i + 1:]]
                 break
-            engine.mark_draft_sent(did, via="auto")
+            _went(did, info, bad, "auto")
             sent.append(g)
             engine.log(f"【自动发送】{info.get('subject')} -> {want['to']} 抄送 {want['cc']}（自动化 {rule_id}）")
     return sent, left
@@ -452,7 +492,7 @@ def send_confirm(draft_id, token):
         if _fingerprint(info) != t["seen"]:
             raise ValueError("草稿在确认之后被改过（收件人、抄送或主题变了），已停止发送，请重新点「发送」核对")
         with mail.for_draft(draft_id):
-            mail.send_confirmed_draft(draft_id)
-        info["msg_id"] = engine.mark_draft_sent(draft_id)
+            bad = mail.send_confirmed_draft(draft_id)
+        info["msg_id"] = _went(draft_id, info, bad)
     engine.log(f"【你确认后已发送】{info.get('subject')} -> {info.get('to')} 抄送 {info.get('cc')}")
     return info

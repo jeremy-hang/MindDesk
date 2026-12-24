@@ -27,7 +27,7 @@ class 没自动发要说清楚(unittest.TestCase):
 
         def make(subject, html, to, cc=None, files=None, **k):
             i = str(len(self.made) + 1)
-            self.made[i] = {"subject": subject, "to": list(to), "cc": list(cc or []), "files": list(files or [])}
+            self.made[i] = {"subject": subject, "to": list(to), "cc": list(cc or []), "files": list(files or []), "html": html}
             return i
 
         def ask(*a, **k):

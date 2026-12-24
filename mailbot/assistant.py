@@ -11,7 +11,7 @@ import json
 import os
 import re
 
-from . import boards, dates, engine, llm, mail, memory, plugins, tables
+from . import boards, dates, engine, llm, mail, memory, plugins, reason, tables
 from .analyzer import CAT_LABEL, history_of, real_attachments, strip_quoted
 from .briefing import KIND_LABEL, due_label, eff_deadline, fmt_dl
 
@@ -443,7 +443,7 @@ def chat(history):
                 own = {"remember": _remember, "add_progress_note": _note}.get(c["name"])
                 res = own(c["arguments"], said, actions) if own else run_tool(c["name"], c["arguments"], cfg, actions)
             except Exception as e:
-                res = {"error": str(e)}
+                res = {"error": reason.why(e)}
             steps.append({"tool": c["name"], "args": c["arguments"]})
             msgs.append({"role": "tool", "tool_call_id": c["id"], "content": json.dumps(res, ensure_ascii=False)[:6000]})
 

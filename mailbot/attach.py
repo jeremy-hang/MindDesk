@@ -159,7 +159,7 @@ def upload(name, data_b64):
         raise
     except Exception as e:
         engine.log(f"读取上传的附件失败 {info['name']}：{e}")
-        raise ValueError(f"读不出这个文件的内容：{e}")
+        raise ValueError(f"读不出这个文件的内容：{reason.of_file(path, e)}")
     text = (text or "").strip()
     if not text:
         raise ValueError("这个文件里没有读到文字" + ("（图片太模糊或者没有字）" if kind.startswith("图片") else ""))

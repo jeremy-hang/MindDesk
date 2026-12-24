@@ -1149,7 +1149,7 @@ def ai_draft(text, learn_ids=None, base=None, before=""):
         cases, about = [{"name": about or "按分组转发", "when": f"讲{about}的" if about else "", "do": "each"}], ""
     if topic and len(cases) == 1 and re.search(r"拆", said) and not re.search(r"(不|别|无需)[用要再]?拆", said) and not cases[0].get("to") and cases[0].get("do") in ("each", "forward", "", None):
         cases[0]["do"] = "split"                                  # 明明说了拆分，AI 却写成整封转发：以他说的为准
-    (named_, not_), more_ = said_groups(said, group), sorted(said_add(said, group))
+    (_, not_), more_ = said_groups(said, group), sorted(said_add(said, group))
     lost_ = []
     was_ = [b for b in (base or {}).get("cases") or [] if isinstance(b, dict) and b.get("do") in topics.DO] if not before else []
     for c in cases[:30] if topic else []:

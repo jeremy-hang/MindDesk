@@ -667,6 +667,10 @@ class 经典版Outlook(unittest.TestCase):
         outwin.update_draft(i, "改过", "<p>新</p>")
         self.assertEqual((d.Subject, d.HTMLBody), ("改过", "<p>新</p>"))
         self.assertEqual(outwin.drafts_exist([i, "999"]), {i: True, "999": False})
+        self.assertEqual((outwin.draft_files(i), outwin.swap_files(i, ["总表.xlsx"], [att])), (["总表.xlsx"], None))
+        for _ in range(2):                                                      # 不能删：只标作废，标两次也只有一个
+            self.assertFalse(outwin.retire_draft(i, "【已作废，请删除】"))
+        self.assertEqual((d.Subject, len(d.Attachments.xs)), ("【已作废，请删除】改过", 2))
         self.assertEqual(self.box.sent, [])
         d.Sent = True
         self.assertFalse(outwin.drafts_exist([i])[i])

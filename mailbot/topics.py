@@ -14,7 +14,7 @@ import re
 import threading
 from concurrent.futures import ThreadPoolExecutor
 
-from . import asks, engine, llm
+from . import asks, engine, llm, reason
 from .analyzer import is_self_mail, real_attachments, strip_quoted
 
 BATCH = 8                                      # 一次请 AI 看几封
@@ -464,12 +464,12 @@ def try_out(rule, n=16, ids=None):
                 except Exception as e:
                     if type(e).__name__ == "Blocked":
                         raise
-                    d = note.append(f"回复没写成：{e}"[:80])
+                    d = note.append(f"回复没写成：{reason.why(e, 70)}")
                 d and x["go"].append({"name": "回复发件人", "to": nm(d["to"]), "cc": nm(d["cc"]), "files": [], "how": DO["reply"], "subject": d["subject"], "body": d["body"]})
         except Exception as e:
             if type(e).__name__ == "Blocked":
                 raise
-            note.append(f"没试成：{e}"[:80])
+            note.append(f"没试成：{reason.why(e, 70)}")
         x["hold"] = bool(special["hold"])
         x["note"] = "；".join(note + _note(special))
     with ThreadPoolExecutor(TRY_SPLIT) as ex_:                      # 有特殊要求的每封要再问一次 AI：几封一起，不用排队等

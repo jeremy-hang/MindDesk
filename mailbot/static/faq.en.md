@@ -146,5 +146,13 @@ With keyword automations, AI guesses are never sent. With content automations, n
 Anything doubtful is kept as a draft. Open the automation: the drafts waiting for you are at the top, with the reason, file, sheet and row numbers. Click "Show these rows" to open the table with those rows highlighted.
 If it looks right, click Send. An owner guessed by AI only counts as approved after you send that part yourself. The same case will not stop again. For outside senders, add them to your contacts and their mail will be handled directly.
 
+### A sheet was split the wrong way. How do I fix it?
+Open the email and type what you want in "Tell AI what to change", such as "put contractors under Design". You can also pick a team right after the notice. Drafts already written are updated, and similar sheets follow your choice from then on. Nothing is sent automatically.
+
+With Outlook, MindDesk never deletes mail, so it writes a new draft and renames the old one to "【已作废，请删除】…" (void, please delete). Delete that one yourself.
+
+### Can it write meeting minutes for me?
+It can write them up, but it can't record yet. Paste the transcript from your meeting app into Calendar → the meeting → Minutes, then choose "Turn into minutes". The transcript is sent to the AI model you set up.
+
 ### Will my signature appear twice?
 No. The signature is added once at the end. If the text already ends with the same signature, that copy is removed first.

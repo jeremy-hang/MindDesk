@@ -52,9 +52,9 @@ class 演示(unittest.TestCase):
     def setUpClass(cls):
         cls.tmp = tempfile.mkdtemp(prefix="minddesk-demo-")
         cls.home, cls.port = os.path.join(cls.tmp, "demo"), free_port()
-        env = dict(os.environ, MINDDESK_DEMO_HOME=cls.home, MINDDESK_PORT=str(cls.port), MINDDESK_NO_OPEN="1", PYTHONUTF8="1")
+        env = dict(os.environ, MINDDESK_DEMO_HOME=cls.home, MINDDESK_PORT=str(cls.port), MINDDESK_NO_OPEN="1", MINDDESK_WITH_STDIN="1", PYTHONUTF8="1")
         cls.out = open(os.path.join(cls.tmp, "out.txt"), "w+b")
-        cls.p = subprocess.Popen([sys.executable, os.path.join(ROOT, "run.py"), "demo", "pm"], env=env, stdout=cls.out, stderr=cls.out)
+        cls.p = subprocess.Popen([sys.executable, os.path.join(ROOT, "run.py"), "demo", "pm"], env=env, stdin=subprocess.PIPE, stdout=cls.out, stderr=cls.out)
         for _ in range(80):
             time.sleep(0.25)
             try:
@@ -68,7 +68,7 @@ class 演示(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
-        cls.p.terminate()
+        cls.p.stdin.close()                         # 检查被强行中断时也是这样断开的：演示要自己退出，不能一直留在电脑上
         cls.p.wait(10)
         cls.out.close()
         shutil.rmtree(cls.tmp, ignore_errors=True)

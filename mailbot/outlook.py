@@ -696,7 +696,10 @@ def send_confirmed_draft(draft_id: str):
     if not (caller.function in ("send_confirm", "send_auto") and caller.filename.endswith("compose.py")):
         raise SafetyViolation("安全红线拦截：发送只能由「你在界面上确认」或「你打开了直接发出的那条自动化」触发")
     script = f'tell application "Microsoft Outlook" to send (outgoing message id {int(draft_id)})'
-    p = subprocess.run(["osascript", "-"], input=script, capture_output=True, text=True, timeout=120)
+    try:
+        p = subprocess.run(["osascript", "-"], input=script, capture_output=True, text=True, timeout=120)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError("Outlook 太久没有回应，不确定发出去没有。先到「已发送」和「发件箱」里看一下，没有再重发")
     if p.returncode != 0:
         raise RuntimeError("发送失败：" + p.stderr.strip())
 
@@ -779,6 +782,27 @@ end tell'''
 def update_draft(draft_id, subject, html):
     """改写一封草稿的主题和正文（不发送）。"""
     _osa(_UPDATE.replace("__ID__", str(int(draft_id))).replace("__SUBJ__", _q(subject)).replace("__HTML__", _q(html)), timeout=120)
+
+
+def swap_files(draft_id, old, new):
+    """返回 None：Outlook 里不删除、不移除任何东西是安全红线，所以草稿里的附件换不了：由 forward 另写一封新的，旧的那封标成作废。"""
+    return None
+
+
+def draft_files(draft_id):
+    """这封草稿现在有哪些附件（只读）。"""
+    return [x for x in _osa(f'''tell application "Microsoft Outlook" to set left_ to name of every attachment of (outgoing message id {int(draft_id)})
+set text item delimiters to linefeed
+return left_ as text''', timeout=60).replace("\r", "\n").split("\n") if x.strip()]
+
+
+def retire_draft(draft_id, mark):
+    """这封草稿已经有新的代替：不能删，只把标题改成作废的样子，由你自己删。返回 False（还在草稿箱里）。"""
+    _osa(f'''tell application "Microsoft Outlook"
+  set m to outgoing message id {int(draft_id)}
+  if subject of m does not start with {_q(mark)} then set subject of m to {_q(mark)} & subject of m
+end tell''', timeout=60)
+    return False
 
 
 def set_event_subject(event_id: str, subject: str):

@@ -847,7 +847,7 @@ def _move(path, mode):
             place.switch(path, mode, lambda n: RESTART.update(wait=f"正在搬数据 {n}%"))
         except Exception as e:
             engine.log(f"换数据位置失败：{e}")
-            RESTART.update(state="cancelled", error=str(e))
+            RESTART.update(state="cancelled", error=reason.why(e))
             return
         _relaunch()
 
@@ -1796,11 +1796,12 @@ def _p_ai_mode(body):
 
 @route("/api/forward/preview")
 def _p_forward_preview(body):
-    r = forward.prepare(body["msg_id"], body.get("groups") or None, body.get("split_opts") or None)
     # 已经拆好放进草稿箱的（自动化或你之前生成的）：页面直接显示这些草稿，免得再生成一份重复的
     rec = engine.load_state()["messages"].get(str(body["msg_id"])) or {}
+    drafted = any(a.get("type") == "relay" and a.get("state") == "draft" for a in rec.get("actions") or [])
+    r = forward.prepare(body["msg_id"], body.get("groups") or None, body.get("split_opts") or (forward._keep_opts(rec) if drafted else None) or None)
     r["drafts"] = [{"id": str(a["draft_id"]), "provs": a.get("groups") or [], "to": a.get("to") or [], "files": a.get("files") or [], "sent": a.get("state") == "sent", "time": a.get("time")}
-                   for a in rec.get("actions") or [] if a.get("type") in ("forward", "relay") and a.get("draft_id") and a.get("state") in ("draft", "sent")]
+                   for a in rec.get("actions") or [] if a.get("type") in ("forward", "relay") and a.get("draft_id") and a.get("state") in ("draft", "sent") and not a.get("empty")]
     return {"result": r}
 
 
@@ -1819,6 +1820,17 @@ def _p_forward_chat(body):
     return {"result": forward.chat(body["msg_id"], body.get("history") or [], body.get("snapshot") or {})}
 
 
+@route("/api/forward/drafted")
+def _p_forward_drafted(body):
+    return {"result": forward.drafted(body["msg_id"])}
+
+
+@route("/api/forward/owner")
+def _p_forward_owner(body):
+    back = body.get("back")
+    return {"result": forward.assign(body["msg_id"], body.get("value") or "", (back or body).get("group") or "", back.get("keep") if back else "new")}
+
+
 @route("/api/forward/ai_body")
 def _p_forward_ai_body(body):
     return {"result": forward.ai_body(body["msg_id"], body["group"], body.get("current", ""), body.get("instruction", ""))}
@@ -1827,6 +1839,8 @@ def _p_forward_ai_body(body):
 @route("/api/forward/create")
 def _p_forward_create(body):
     r = forward.create(body["msg_id"], body["items"])
+    if r["drafts"] and body.get("replace"):               # 在写好的草稿上接着改的：新的换掉旧的
+        r["swept"] = forward.retire(body["msg_id"], [d["draft_id"] for d in r["drafts"]], [d["group"] for d in r["drafts"]] if r.get("error") else None)
     if r["drafts"]:                                       # 自己重新拆过了：以前自动处理没成的原因不再显示
         from . import autorules
         autorules.noted(body["msg_id"], "")
@@ -1835,8 +1849,7 @@ def _p_forward_create(body):
 
 @route("/api/forward/dismiss")
 def _p_forward_dismiss(body):
-    engine.dismiss_forward(body["todo_id"])
-    return {}
+    return {"undo": engine.dismiss_forward(body["todo_id"])}
 
 
 @route("/api/box/draft_text")
@@ -2041,7 +2054,9 @@ def _tidy(path, body):
 
 def _oops(path, e):
     """出错时给用户看的话。程序自己写的提示原样给；别的多半是程序的问题：说人话，位置记进日志，方便查。"""
-    s = f"请求缺少参数 {e}，请刷新页面后重试" if isinstance(e, KeyError) else reason.why(e, 600)
+    s = reason.why(e, 600)
+    if isinstance(e, KeyError):                    # 接口这一层取不到的是页面没给；再往里取不到的，是那封邮件、那一项已经没了
+        s = f"请求缺少参数 {e}，请刷新页面后重试" if traceback.extract_tb(e.__traceback__)[-1].filename.endswith("web.py") else "找不到这一项，可能已经被清理或改过。请刷新页面后重试"
     if isinstance(e, (TypeError, AttributeError, IndexError)) or type(e) in (ValueError, AssertionError) and not reason.CN.search(str(e)):
         s = f"这一步没有做成，请刷新页面后重试；一直这样，请到「关于」里反馈（{type(e).__name__}：{str(e)[:120]}）"
     at = [f"{os.path.basename(f.filename)}:{f.lineno}" for f in traceback.extract_tb(e.__traceback__) if "mailbot" in f.filename]
@@ -2233,7 +2248,7 @@ class H(BaseHTTPRequestHandler):
                 found = outlook.list_accounts() if want == "outlook" else []
                 err = "" if found or want != "outlook" else "Outlook 里没有找到邮箱账号：请先打开 Outlook 并登录邮箱"
             except Exception as e:
-                found, err = [], f"读取 Outlook 失败：{e}（请确认 Outlook 已打开）"
+                found, err = [], f"读取 Outlook 失败：{reason.why(e)}（请确认 Outlook 已打开）"
             signs = []
             if found:
                 try:
@@ -2378,6 +2393,10 @@ class H(BaseHTTPRequestHandler):
                 if act == "prep":
                     from . import plan as _pl
                     return self._send(200, {"ok": True, "result": _pl.you_all(agenda.prep(key, bool(body.get("force"))))})
+                if act == "tidy":
+                    return self._send(200, {"ok": True, "result": agenda.tidy_notes(key, str(body.get("notes") or ""))})
+                if act == "raw":
+                    return self._send(200, {"ok": True, "result": agenda.raw_notes(key)})
                 if act == "notes":
                     if "notes" in body:
                         return self._send(200, {"ok": True, "time": agenda.save_notes(key, body["notes"], body.get("subject") or "",

@@ -1,10 +1,12 @@
 """拆分分发（按地区、部门、人名……任意一列）：预览（拆分附件 + 默认正文）-> 你修改确认 -> 生成草稿（只存草稿箱）。"""
+import copy
 import datetime as dt
 import hashlib
 import json
 import os
 import re
 import shutil
+import threading
 
 from . import accounts, engine, llm, mail, osutil, memory, quote, splitrules, tables, writer, reason, signs
 from .analyzer import clean_subject, real_attachments, strip_quoted
@@ -776,7 +778,7 @@ def prepare(msg_id, groups=None, split_opts=None, rec=None):
 
     _PREPS.pop(msg_id, None)
     _PREPS[msg_id] = {"allowed": allowed, "time": engine.now().isoformat(), "original": original, "work": work_files,
-                      "own": {"keys": own_keys, "names": list(new_objs)}, "learn": todo if ai_by else [],
+                      "own": {"keys": own_keys, "names": list(new_objs)}, "learn": todo if ai_by else [], "opts": split_opts,
                       "drop": {k: v for c in checks for k, v in [(file_key(c["file"]), {sh["sheet"]: sh.get("total") or 0 for sh in c["sheets"] if _left_out(sh)})] if v}}
     while len(_PREPS) > PREPS_MAX:   # 只留最近准备过的几封；被挤掉的在生成草稿时会重新准备
         _PREPS.pop(next(iter(_PREPS)))
@@ -788,6 +790,7 @@ def prepare(msg_id, groups=None, split_opts=None, rec=None):
         "recommend": rec_mode, "recommend_why": why,
         "checks": checks, "split_opts": split_opts, "ai_say": ai_by.get("say") or "", "file_targets": files_own, "by_file": bool(by_file), "restrict": limit,
         "targets": [p for p, t in prov_cfg.items() if t.get("contacts") and p not in new_objs],
+        "owners": spoken(checks, memory, ai_by.get("map") or {}),
         "needs_review": bool(review_files) or any(sh.get("unknown") or _left_out(sh)
                             for c in checks for sh in c["sheets"]),
         "new_objects": list(new_objs), "named": subj_hits,
@@ -1117,7 +1120,7 @@ def create(msg_id, items, ok=True):
         leaks = leak_check(it.get("body", "") + it.get("subject", ""), p, prov_cfg, [x.get("group") for x in items])
         if leaks:
             out["warnings"].append(f"{p}：正文提到了 {'、'.join(leaks)}，请确认")
-        body_html = engine.text_to_html(own(it)) + (sig or "")
+        body_html = it["html"] if not ok and it.get("html") else engine.text_to_html(own(it)) + (sig or "")      # html：照抄原来那封的，签名已经在里面
         try:
             did = mail.create_draft(it.get("subject") or "", body_html, to, _emails(it.get("cc")), paths, account=box["account"], ref=(msg_id, "forward"))
         except Exception as e:
@@ -1165,6 +1168,7 @@ def _learn_created(prep, out, ok, msg_id):
         rec = st["messages"].get(str(msg_id))
         if rec is not None:
             rec.pop("split_learn", None)
+            rec["split_opts"] = prep.get("opts") or {}       # 这几封草稿是怎么拆的：之后只改某个写法归谁，别的照旧
             if not ok and (prep.get("learn") or prep.get("drop")):
                 rec["split_learn"] = {"todo": prep.get("learn") or [], "drop": prep.get("drop") or {}}
             engine.save_state(st)
@@ -1257,7 +1261,7 @@ def _where_ai(msg_id, prep, plan):
                 rows = _rows_with(msg_id, base, sheet, so.get("col") or sh.get("col"), v)
                 if rows:
                     done.add(v)
-                    out.append({"file": base, "sheet": sheet, "rows": rows, "text": f"「{name}」列写着「{v}」，AI 认为" + ("不用发给谁" if t == IGNORE else f"归{t}")})
+                    out.append({"file": base, "sheet": sheet, "rows": rows, "value": v, "to": "" if t == IGNORE else t, "text": f"「{name}」列写着「{v}」，AI 认为" + ("不用发给谁" if t == IGNORE else f"归{t}")})
     return out[:6]
 
 
@@ -1267,10 +1271,352 @@ def _where_review(prep):
     for c in prep["checks"]:
         for sh in c["sheets"]:
             for v, n in (sh.get("unknown") or {}).items():
-                out.append({"file": c["file"], "sheet": sh["sheet"], "rows": (sh.get("unknown_at") or {}).get(v) or [], "text": f"「{sh.get('col_name') or '归谁'}」列写着「{v}」，不知道归谁（{n} 行）"})
+                out.append({"file": c["file"], "sheet": sh["sheet"], "rows": (sh.get("unknown_at") or {}).get(v) or [], "value": v, "to": "", "text": f"「{sh.get('col_name') or '归谁'}」列写着「{v}」，不知道归谁（{n} 行）"})
             if _left_out(sh):
                 out.append({"file": c["file"], "sheet": sh["sheet"], "rows": [], "text": "没找到写着归谁的列，这张表没有附上"})
     return out[:6]
+
+
+def spoken(checks, mem=None, by_ai=None):
+    """表里的写法和对象名字不一样的，各归了谁：[{value, to, n, file, sheet, rows, by}]，没归谁的在前。
+    to：对象名；空的是没发给任何人。by：you 你定的；ai 是 AI 判断的；name 是联系人里的别名、简称认出来的；none 认不出。"""
+    out, mem = {}, mem or {}
+    for c in checks:
+        k = file_key(c["file"])
+        mine = set((mem.get("sure") or {}).get(k) or [])
+        for sh in c["sheets"]:
+            if sh.get("hidden") or sh.get("mode") != "split":
+                continue
+            got = {v: (x["to"], x["n"], x["rows"]) for v, x in (sh.get("said") or {}).items()}
+            got.update({v: ("", n, (sh.get("unknown_at") or {}).get(v) or []) for v, n in (sh.get("unknown") or {}).items()})
+            got.update({v: ("", n, []) for v, n in (sh.get("other") or {}).items() if v not in got and v not in {x["to"] for x in (sh.get("said") or {}).values()}})
+            for v, (to, n, rows) in got.items():
+                if v.upper().startswith("#") and v.upper().rstrip("!?").strip("#/").isalnum() and to == IGNORE:
+                    continue                                  # 公式错误值，本来就不用管
+                o = out.setdefault((c["file"], v), {"value": v, "to": "" if to == IGNORE or to in (sh.get("other") or {}) else to, "n": 0, "file": c["file"], "sheet": sh["sheet"], "rows": rows,
+                                                    "by": "ai" if v in (by_ai or {}) else "you" if v in mine else "none" if to != IGNORE and (not to or to in (sh.get("other") or {})) else "name"})
+                o["n"] += n
+    return sorted(out.values(), key=lambda o: (bool(o["to"]), -o["n"]))[:60]
+
+
+def _keep_opts(rec):
+    """这封现在的草稿是按什么设置拆的。以前的版本没记，就从待认可的归属里还原。"""
+    if rec.get("split_opts") is not None:
+        return copy.deepcopy(rec["split_opts"])
+    names, out, mp = real_attachments(rec.get("attachments") or []), {}, {}
+    for fkey, got, _ in (rec.get("split_learn") or {}).get("todo") or []:
+        for n in names:
+            b = re.sub(r"\.(xls|csv)$", ".xlsx", n, flags=re.I)
+            if file_key(b) == fkey and got:
+                out[b] = {"value_map": dict(got)}
+                mp.update(got)
+    return {**out, "__ai__": {"say": "", "map": mp}} if out else {}
+
+
+def said_owner(text, checks, names):
+    """他这句话是不是在说「表里的某个写法归谁」：([(写法, 对象名或忽略)], 这句话里还说了别的什么)。只认表里真有的写法和现有的对象，听不准就返回空的，交给 AI。"""
+    t = re.sub(r"[\s「」『』“”\"'《》]", "", str(text or ""))
+    vals = {str(o["value"]) for o in spoken(checks) if len(str(o["value"])) >= 2 and str(o["value"]) not in names}
+    out, rest = [], []
+    for part in re.split(r"[，,。；;！!\n]", t):
+        v = next((x for x in sorted(vals, key=len, reverse=True) if re.sub(r"\s", "", x) in part), None)
+        if not v:
+            rest += [part] if part and not re.fullmatch(r"(?:以后|今后|下次)?.{0,4}(?:都|也)?(?:这样|这么拆|照这样|一样)(?:吧|就行)?|谢谢.{0,2}|好的?|麻烦.{0,2}|辛苦.{0,2}", part) else []
+            continue
+        head, tail = part.split(re.sub(r"\s", "", v), 1)
+        g = next((x for x in sorted(names, key=len, reverse=True) if x in tail), None)
+        if g and re.match(r"^.{0,8}?(?:算到|算进|算给|算作|算在|算|归到|归给|归入|归属|归|划到|划给|并到|并入|并进|放到|放进|加到|加进|分到|分给|发给|转给|给|属于|是)$", tail.split(g, 1)[0]) and not re.search(r"不|别", part):
+            out.append((v, g))
+        elif not g and re.search(r"不用发|不发|不要发|别发|忽略|不用管", tail) or not g and re.search(r"^(?:忽略|不发|不要发|别发)$", head):
+            out.append((v, IGNORE))
+        else:
+            rest.append(part)
+    return out, "，".join(rest)
+
+
+def _unsent(msg_id):
+    """这封邮件已经写好、还在草稿箱里没发的：[处理记录]。"""
+    acts = [x for x in (engine.load_state()["messages"].get(str(msg_id)) or {}).get("actions") or [] if x.get("type") in ("relay", "forward") and x.get("draft_id") and x.get("state") == "draft"]
+    live = mail.drafts_exist([x["draft_id"] for x in acts]) if acts else {}
+    return [x for x in acts if live.get(str(x["draft_id"]))]
+
+
+def drafted(msg_id):
+    """拆开的那几封草稿现在写着什么（你在邮箱里改过的也算）：{对象: {to, cc, subject, body, files}}。要接着改时从这里开始，不从默认写法重来。"""
+    from . import boxes
+    cfg, out = engine.load_config(), {}
+    for x in _unsent(msg_id):
+        if x["type"] != "relay" or x.get("empty"):
+            continue                                       # 整封转发的是另外写的，不算
+        d = {"to": x.get("to") or [], "cc": x.get("cc") or [], "subject": x.get("subject") or "", "files": x.get("files") or []}
+        info, t = mail.draft_info(x["draft_id"]), boxes.draft_text(x["draft_id"])
+        d.update(to=info["to"] or d["to"], cc=info["cc"], subject=info["subject"] or d["subject"])
+        if t["keep"]:
+            d["lost"] = True                               # 正文里有表格，变成文字会丢格式：不带过去，页面上说清楚
+        else:
+            d["body"] = signs.strip(t["body"], cfg)
+        for g in x.get("groups") or []:
+            out[g] = d
+    return out
+
+
+VOID = "【已作废，请删除】"
+
+
+def retire(msg_id, keep, only=None):
+    """新的草稿写好了，处理被换掉的旧草稿，免得发错。only：只管这几个对象的。
+    直接连的邮箱：清掉。Outlook：不删除任何邮件是安全红线，只把标题改成「已作废」，由你自己删。
+    返回 {old: [标了作废、要你自己删的对象], left: {没处理成的对象: 原因}}。"""
+    out = {"old": [], "left": {}}
+    for x in _unsent(msg_id):
+        gs = x.get("groups") or []
+        if x["type"] != "relay" or str(x["draft_id"]) in {str(k) for k in keep} or only is not None and not set(gs) & set(only):
+            continue
+        try:
+            more = [n for n in mail.draft_files(x["draft_id"]) if n not in (x.get("files") or []) and not n.lower().endswith(IMG)]
+            if more:
+                raise ValueError("里面有你另外加的附件：" + "、".join(more))
+            if not mail.retire_draft(x["draft_id"], VOID):
+                out["old"] += gs
+        except Exception as e:
+            engine.log(f"旧草稿没有处理成（编号 {x['draft_id']}）：{e}")
+            out["left"].update({g: reason.why(e) for g in gs})
+            continue
+        with engine._lock:
+            st = engine.load_state()
+            for a in st["messages"][str(msg_id)].get("actions") or []:
+                if str(a.get("draft_id")) == str(x["draft_id"]):
+                    a["state"] = "gone"
+            engine.save_state(st)
+    return out
+
+
+_ASSIGN = threading.Lock()
+
+
+def assign(msg_id, value, group, keep="new"):
+    """你说了表里的某个写法归谁：记住，按它重拆，把已经写好、还没发的草稿里的附件换成新的（正文、收件人不动）。
+    group：对象名；IGNORE 不发给谁；空的回到自动判断。keep：new 以后同类的表都这样；撤销时传原来记的（没有就是 None）。
+    返回 {n, now, back, changed: 换了附件的, fail: {没换成的: 原因}, made: 新写的草稿, sent: 已经发出改不了的, empty: 换完没有数据的, none: {没有草稿也没写成的: 原因}, opts}"""
+    with _ASSIGN:
+        return _assign(str(msg_id), str(value).strip(), str(group or "").strip(), keep)
+
+
+def _assign(msg_id, value, group, keep):
+    from . import autorules
+    cfg = engine.load_config()
+    if group and group != IGNORE and group not in targets_of(cfg):
+        raise ValueError(f"联系人里没有「{group}」这个对象，先到联系人里加上")
+    rec = engine.load_state()["messages"].get(msg_id)
+    if not rec:
+        raise ValueError("找不到这封邮件，可能已经被清理")
+    opts = _keep_opts(rec)
+    first = copy.deepcopy(opts)
+    old = prepare(msg_id, None, copy.deepcopy(opts))
+    was = [o for o in old["owners"] if o["value"] == value]
+    if not was:
+        raise ValueError(f"这封邮件的表里没有找到「{value}」")
+    whole = lambda p: [{"group": it["group"], "to": [], "cc": [], "files": [f["name"] for f in it["files"]]} for it in p["items"] if it["files"]]
+    a = _sign(msg_id, whole(old))
+    mem = cfg.get("split_memory") or {}
+    fkeys = list(dict.fromkeys(file_key(o["file"]) for o in was))
+    had = next(((mem.get("by_file") or {}).get(k, {})[value] for k in fkeys if value in (mem.get("by_file") or {}).get(k, {})), None)
+    ((opts.get("__ai__") or {}).get("map") or {}).pop(value, None)
+    for o in was:
+        vm = opts.setdefault(o["file"], {}).setdefault("value_map", {})
+        vm.pop(value, None)
+        if group:
+            vm[value] = group
+    mark = opts.setdefault("__ai__", {"say": "", "map": {}})       # 有这个标记，准备时不会把整份设置都当成你亲口定的记下来；你定的这一项下面单独记
+    if group and not keep:                                          # 撤销，回到 AI 当时的判断：仍算没经你确认
+        mark.setdefault("map", {})[value] = group
+    _remember(fkeys, value, group if keep == "new" else keep)
+    new = prepare(msg_id, None, copy.deepcopy(opts))
+    b = _sign(msg_id, whole(new))
+    if not mark.get("map") and not mark.get("say"):
+        opts.pop("__ai__")
+    now = next((o["to"] for o in new["owners"] if o["value"] == value), group if group != IGNORE else "")
+    out = {"value": value, "n": sum(o["n"] for o in was), "now": now, "back": {"group": was[0]["to"] or (IGNORE if was[0]["by"] in ("ai", "you") else ""), "keep": had},
+           "changed": [], "made": [], "sent": [], "empty": [], "none": {}, "fail": {}, "old": [], "left": {}, "opts": opts}
+    acts = {g: x for x in rec.get("actions") or [] if x.get("type") == "relay" and x.get("draft_id") for g in x.get("groups") or []}
+    live = mail.drafts_exist([x["draft_id"] for x in acts.values() if x.get("state") == "draft"]) if any(x.get("state") == "draft" for x in acts.values()) else {}
+    item = {it["group"]: it for it in new["items"]}
+    write, again, had_draft = [], {}, bool(acts)
+    for g in dict.fromkeys(list(a) + list(b)):
+        if a.get(g) == b.get(g):
+            continue
+        x = acts.get(g)
+        if x and x.get("state") == "sent":
+            out["sent"].append(g)
+        elif x and live.get(str(x["draft_id"])):
+            try:
+                _swap(msg_id, g, x, {f["name"] for it in old["items"] if it["group"] == g for f in it["files"]}, item.get(g), out, again)
+            except Exception as e:                         # 一封没换成，别的照换；这一封说清楚
+                engine.log(f"草稿没有换上新附件（{g}）：{e}")
+                out["fail"][g] = reason.why(e)
+        elif x:
+            out["none"][g] = "原来那封已经不在草稿箱里（发出了或者删掉了）"
+        elif had_draft and g in item and a.get(g):
+            out["none"][g] = "这次本来就没有写这一份"
+        elif had_draft and g in item:
+            write.append(g)
+    if again:
+        _rewrite(msg_id, again, item, out)
+    if write:
+        _write_new(msg_id, rec, new, write, out)
+    with engine._lock:
+        st = engine.load_state()
+        m = st["messages"].get(msg_id)
+        if m is not None and out["fail"]:                   # 有没换成的：先不算改完，再选一次会重新换
+            m["split_opts"] = first
+        elif m is not None:
+            m["split_opts"] = opts
+            p = m.get("split_learn")
+            if p:
+                p["todo"] = [[k, {v: t for v, t in got.items() if v != value}, names] for k, got, names in p.get("todo") or []]
+            n = autorules.note_of(m, st)
+            if n and n.get("text"):
+                left = [w for w in n.get("where") or [] if _said(w) != value]
+                if len(left) < len(n.get("where") or []) or n["text"] in (AI_DIFF, NO_OWNER, UNSURE):
+                    if left:
+                        m["auto_note"] = dict(n, where=left)
+                    elif n["text"] in (AI_DIFF, NO_OWNER, UNSURE):      # 就差这一处：定好了就没有疑问了，除非还有别的
+                        why, at = _still(msg_id, new)
+                        m["auto_note"] = dict(n, text=why, where=at) if why else dict(n, text="", where=[]) if n.get("missed") else None
+            engine.save_state(st)
+    engine.log(f"改了归属：《{rec.get('subject', '')[:30]}》里的「{value}」→ {now or '不发给谁'}")
+    return out
+
+
+def _said(w):
+    """这处疑问说的是哪个写法。以前版本记的没有单独写，从那句话里取。"""
+    m = re.search(r"列写着「(.+?)」", w.get("text") or "")
+    return w.get("value") or (m[1] if m else "")
+
+
+def _still(msg_id, prep):
+    """改完归属以后，还有没有别的疑问：(原因, 在哪)。"""
+    if prep["needs_review"]:
+        return NO_OWNER, _where_review(prep)
+    items = pick(prep)
+    why = _doubt_why(prep, items, {"skipped": [], "warnings": [], "drafts": [{"group": i["group"], "files": i["files"]} for i in items]}, None)
+    if why:
+        return why, []
+    at, _ = _unsure(msg_id, prep)
+    return (UNSURE, at) if at else ("", [])
+
+
+def _remember(fkeys, value, group):
+    """记住（或者忘掉，group 是 None 或空的）这类表里这个写法归谁。"""
+    if group:
+        return _learn_split([[k, {value: group}, []] for k in fkeys])
+    with engine._lock:
+        cfg = engine.load_config()
+        mem = cfg.setdefault("split_memory", {})
+        for k in fkeys:
+            (mem.get("by_file") or {}).get(k, {}).pop(value, None)
+            if value in ((mem.get("sure") or {}).get(k) or []):
+                mem["sure"][k].remove(value)
+        engine.save_config(cfg)
+
+
+def _swap(msg_id, g, act, before, it, out, again):
+    """这一份的草稿还没发：把里面拆出来的附件换成新拆的，别的都不动。"""
+    allowed = _PREPS[msg_id]["allowed"].get(g, {})
+    old = list(act.get("files") or [])
+    want = [f["name"] for f in (it or {}).get("files") or [] if f["name"] in allowed and (f["name"] in old or f["name"] not in before and not f.get("warn"))]
+    paths = [allowed[n] for n in want]
+    gone = [n for n in old if n in before]                     # 只换拆出来的；你自己另外加的附件不碰
+    left = mail.swap_files(act["draft_id"], gone, paths)
+    if left is None:                                           # 这个邮箱不能在原来的草稿上换：等下另写一封
+        again[g] = (act, want)
+        return
+    if any(n not in left for n in want):
+        raise ValueError("换完以后在草稿里没有看到新附件")
+    _as_sent(msg_id, g, paths)
+    with engine._lock:
+        st = engine.load_state()
+        for x in st["messages"][msg_id].get("actions") or []:
+            if str(x.get("draft_id")) == str(act["draft_id"]):
+                x["files"] = want
+                if act.get("track"):
+                    x.update(_kept(msg_id, g, paths, {"track": True, "body": ""}))
+                if not want:
+                    x["empty"] = True
+                else:
+                    x.pop("empty", None)
+        engine.save_state(st)
+    out["changed" if want else "empty"].append(g)
+
+
+def _rewrite(msg_id, again, item, out):
+    """Outlook 的草稿：照原来那封现在的收件人、主题、正文另写一封，附件用新拆的；旧的标成作废。"""
+    now = drafted(msg_id)
+    items = []
+    for g, (act, want) in again.items():
+        d = now.get(g) or {}
+        if not want:
+            continue
+        html = _copy(act["draft_id"])
+        if d.get("lost") and not html:
+            out["fail"][g] = "这封草稿的正文里有表格，没法原样照抄。请点「重新拆分」，看过正文再更新"
+        elif not html and not (d.get("body") or "").strip():
+            out["fail"][g] = "没读到原来那封草稿的正文，没有换，免得写成空的。请点「重新拆分」，看过正文再更新"
+        else:
+            items.append({"html": html, "group": g, "to": d.get("to") or [], "cc": d.get("cc") or [], "subject": d.get("subject") or "", "body": d.get("body") or "", "files": want, "track": bool(act.get("track"))})
+    made = _create_auto(msg_id, items) if items else {"drafts": []}
+    got = [d["group"] for d in made["drafts"]]
+    out["changed"] += got
+    out["fail"].update({i["group"]: made.get("error") or "没有收件人" for i in items if i["group"] not in got})
+    empty = [g for g, (_, want) in again.items() if not want and g not in out["fail"]]
+    r = retire(msg_id, [d["draft_id"] for d in made["drafts"]], got + empty)
+    out["empty"] += empty
+    out["old"] += [g for g in r["old"] if g not in empty]
+    out["left"].update(r["left"])
+
+
+def _copy(draft_id):
+    """原来那封草稿的正文，格式、表格、签名原样照抄。正文里有图片的抄不了，返回空的。"""
+    try:
+        raw, text = mail.read_html(str(draft_id)), mail.read_body(str(draft_id), 20000)
+    except Exception as e:
+        engine.log(f"读取草稿格式失败（编号 {draft_id}）：{reason.why(e)}")
+        return ""
+    html = quote.unshell(raw)
+    flat = lambda t: re.sub(r"[\W_]+", "", t)
+    head = flat(text)[:40]
+    return html if head and "cid:" not in html and head in flat(signs.text_of(html)) else ""      # 和纯文字对得上才算抄全了
+
+
+def _create_auto(msg_id, items):
+    """替你补写草稿：这还不等于你认可了整批的拆法，原来等着你认可的归属要留着。"""
+    learn = (engine.load_state()["messages"].get(msg_id) or {}).get("split_learn")
+    r = create(msg_id, items, ok=False)
+    if learn:
+        with engine._lock:
+            st = engine.load_state()
+            st["messages"][msg_id]["split_learn"] = learn
+            engine.save_state(st)
+    return r
+
+
+def _write_new(msg_id, rec, prep, groups, out):
+    """这一份原来没有草稿、现在有数据了：照这条自动化的写法补一封。"""
+    cfg = engine.load_config()
+    rule = next((r for r in cfg.get("auto_rules") or [] if r["id"] == rec.get("auto_by")), None) or {}
+    from .autorules import apply_route
+    prep = _routed(prep, rule.get("route"))
+    items = [i for i in pick(prep) if i["group"] in groups]
+    if rule.get("action") == "split" and rule.get("route"):
+        items = apply_route(items, rule["route"])
+    if rule.get("tpl"):
+        items = dress(items, msg_id, rule["tpl"], prep)
+    if items:
+        out["made"] += [d["group"] for d in _create_auto(msg_id, items)["drafts"]]
+    for g in groups:
+        if g not in out["made"]:
+            it = next((i for i in prep["items"] if i["group"] == g), {})
+            out["none"][g] = it.get("skip") or next((f["warn"] for f in it.get("files") or [] if f.get("warn")), "") or "没有写成草稿"
 
 
 def _doubt(prep, items, out, ai):
@@ -1450,7 +1796,7 @@ CHAT_SYS = """你是{name}的邮件助理，正在帮他把一封邮件转达（
 - 「这次不抄送 / 不抄送 Leader」「带上抄送人 / 抄送 Leader / 抄送领导」：输出 leader_cc = false / true（指通讯录里设为该分组「抄送」的人，不一定是领导；只说抄送某个人时用 cc_add）
 - 改拆分方式（拆得不对、某张表不要、换一列拆、某个值归谁）：输出 split：
   {{"sheets": [{{"file": "文件名", "sheet": "表名", "mode": "split|all|drop", "col_name": "按哪一列拆（表头名，mode=split 时填）"}}],
-    "value_map": [{{"file": "文件名", "value": "认不出的值", "group": "对象名 或 忽略"}}]}}
+    "value_map": [{{"file": "文件名", "value": "表里的写法", "group": "对象名 或 忽略"}}]}}
   文件名、表名、表头名尽量从下面【拆分检查】里原样选；按人拆就选写着姓名的那一列。只要他说的是怎么拆，就必须输出 split（哪怕不确定选哪一列）
 
 只输出 JSON：
@@ -1465,9 +1811,9 @@ CHAT_SYS = """你是{name}的邮件助理，正在帮他把一封邮件转达（
 
 
 def chat(msg_id, history, snapshot):
+    """他说一句话，改这几份。草稿已经写好的（snapshot 里 drafted），先把草稿里现在的内容读回来再改，读到的放在 seed 里一起返回。"""
     from . import attach, contacts
     cfg = engine.load_config()
-    ai = writer.model(cfg, "右边手动修改")
     st = engine.load_state()
     rec = st["messages"][str(msg_id)]
     tg = targets_of(cfg)
@@ -1477,6 +1823,18 @@ def chat(msg_id, history, snapshot):
     sys = CHAT_SYS.format(pick_rule=splitrules.PICK_RULE, name=cfg.get("my_name", ""), groups=provs, directory=contacts.for_prompt(cfg)) \
         + memory.block(rec["subject"] + " " + next((h.get("content", "") for h in reversed(history) if h.get("role") == "user"), ""))
     chk = snapshot.pop("checks", None) or []
+    last = next((h.get("content", "") for h in reversed(history) if h.get("role") == "user"), "")
+    own, rest = ([], "") if snapshot.pop("owned", None) else said_owner(last, chk, list(tg))                  # 「把某某算到某组里」：听得准的直接办，不用等 AI
+    if own:
+        return {"owner": [{"value": v, "group": g} for v, g in own], "rest": rest, "say": "", "mode": "", "ops": [], "leader_cc": None, "split": None, "pick": None, "rewrite": None}
+    ai, seed = writer.model(cfg, "右边手动修改"), None
+    if snapshot.pop("drafted", None):
+        seed = drafted(msg_id)
+        for g, it in (snapshot.get("items") or {}).items():
+            it["on"] = g in seed
+            it.update({k: v for k, v in (seed.get(g) or {}).items() if k != "files"})
+            if g in seed:
+                (snapshot.get("files") or {})[g] = seed[g]["files"]
     chk_txt = "\n".join(
         f"文件《{c['file']}》：" + "；".join(
             f"表「{sh['sheet']}」{'(隐藏,已删)' if sh.get('hidden') else ''}方式={sh.get('mode')} 按列={sh.get('col_name') or '无'} "
@@ -1559,7 +1917,7 @@ def chat(msg_id, history, snapshot):
     lc = j.get("leader_cc")
     sp = j.get("split") if isinstance(j.get("split"), dict) else None
     return {"say": say, "mode": j.get("mode") if j.get("mode") in ("split", "whole") else "", "ops": ops,
-            "leader_cc": lc if isinstance(lc, bool) else None, "split": sp, "pick": pick, "rewrite": rw}
+            "leader_cc": lc if isinstance(lc, bool) else None, "split": sp, "pick": pick, "rewrite": rw, "seed": seed}
 
 
 PLAN_SYS = """你在帮用户把邮件附件里的表格拆开，分别发给不同的人，每个人只拿到自己的那部分。
@@ -1614,7 +1972,8 @@ def ai_plan(msg_id, say="", split_opts=None):
     if auto_:                                             # 没人要求时：对得上名字的值不许改归属，你以前指定过的也照旧
         mem = cfg.get("split_memory") or {}
         known = {v for d in [mem.get("values") or {}] + [(mem.get("by_file") or {}).get(file_key(b)) or {} for b in work] for v in d}
-        mp = {k: v for k, v in mp.items() if k not in tg and k not in known}
+        rule = Matcher(list(tg.values()))
+        mp = {k: v for k, v in mp.items() if k not in known and rule.resolve(k) not in tg}      # 名字、别名、简称对得上的都算：真发生过别名写着归甲，AI 说不用发，那几行就漏了
     for x in j.get("sheets") or []:
         got = valid.get((x.get("file"), x.get("sheet"))) if isinstance(x, dict) else None
         if not got:

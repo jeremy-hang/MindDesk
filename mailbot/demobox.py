@@ -224,6 +224,23 @@ def update_draft(draft_id, subject, html):
         d["drafts"][str(draft_id)].update(subject=subject, html=html, body=re.sub(r"<[^>]+>", "", html))
 
 
+def draft_files(draft_id):
+    return list(_load()["drafts"][str(draft_id)]["attachments"])
+
+
+def retire_draft(draft_id, mark):
+    with _Box() as d:
+        d["drafts"].pop(str(draft_id), None)
+    return True
+
+
+def swap_files(draft_id, old, new):
+    with _Box() as d:
+        m = d["drafts"][str(draft_id)]
+        m["attachments"] = [n for n in m["attachments"] if n not in set(old)] + [os.path.basename(f) for f in new]
+        return m["attachments"]
+
+
 def list_drafts(account, limit=200):
     return [{k: m[k] for k in ("id", "time", "subject", "to", "cc", "attachments")} for m in sorted(_load()["drafts"].values(), key=lambda m: m["time"], reverse=True)][:limit]
 

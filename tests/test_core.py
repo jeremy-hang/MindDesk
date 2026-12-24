@@ -494,7 +494,7 @@ class 后台写和停在原处(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("node"), "没有安装 node，跳过页面部分")
     def test_拆分结果写回自己那封(self):
-        js = """let view='work',CP=null;const saved=[],post=(p,b)=>saved.push(b.key),fwdSnapshot=()=>({}),aiStart=()=>{},aiEnd=()=>{},openWork=()=>{};
+        js = """let view='work',CP=null;const saved=[],post=(p,b)=>saved.push(b.key),fwdPut=()=>post('',{key:'fwd:'+FP.msg_id}),aiStart=()=>{},aiEnd=()=>{},openWork=()=>{};
         """ + self.part("let FP=null,FI=0", "async function openForward(") + """
         FP={msg_id:'1',sid:1,items:['甲'],v:'旧'};const J=fpJob(),off=fpBusy(J);FP={msg_id:'2',sid:2,items:['乙'],v:'正在看'};FI=3;
         fpIn(J,()=>{FP.v='新'});const a=[FPS.get('1').v,FP.v,FI,FP_BG,saved];
@@ -533,7 +533,7 @@ class 后台写和停在原处(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("node"), "没有安装 node，跳过页面部分")
     def test_拆分草稿读到一半切走_不写进另一封(self):
-        js = """const WB={},FPS=new Map(),FPN=new Map(),done=[];let FP=null,FI=0,FP_SID=0;const renderWork=()=>{},loadPeople=async()=>{},fwdCheckSplit=()=>{},fpInit=()=>{},autoSplit=()=>{},resplit=async()=>{await new Promise(r=>setTimeout(r,wait))};
+        js = """const WB={},FPS=new Map(),FPN=new Map(),done=[];let FP=null,FI=0,FP_SID=0;const renderWork=()=>{},loadPeople=async()=>{},fwdCheckSplit=()=>{},fpInit=()=>{},fwdDiff=()=>null,autoSplit=()=>{},resplit=async()=>{await new Promise(r=>setTimeout(r,wait))};
         let wait=0;const applyFwdEdit=d=>done.push([FP.msg_id,d.v]),post=(p,b)=>new Promise(r=>setTimeout(()=>r({ok:true,result:p.endsWith('preview')?{items:[]}:{time:1,data:{v:b.key.slice(4),splitOpts:{a:1}}}}),wait));
         """ + self.part("async function loadSplit(", "function fwdSnapshot(") + """
         (async()=>{for(const gap of [0,3,7,11,16]){wait=5;WB.mid='甲';const x=loadSplit('甲');await new Promise(r=>setTimeout(r,gap));WB.mid='乙';wait=2;await loadSplit('乙');await x}console.log(JSON.stringify(done.filter(([a,b])=>a!==b).concat([done.length>=5])))})()"""

@@ -1587,6 +1587,27 @@ def update_draft(ns, draft_id, subject, html):
     it.Save()
 
 
+def swap_files(draft_id, old, new):
+    """返回 None：Outlook 里不删除、不移除任何东西是安全红线，所以草稿里的附件换不了：由 forward 另写一封新的，旧的那封标成作废。"""
+    return None
+
+
+@_com(60)
+def draft_files(ns, draft_id):
+    """这封草稿现在有哪些附件（只读），正文里的图片不算。"""
+    return [n for _, n, pic in _atts(_must_draft(ns, draft_id)) if not pic]
+
+
+@_com(60)
+def retire_draft(ns, draft_id, mark):
+    """这封草稿已经有新的代替：不能删，只把标题改成作废的样子，由你自己删。返回 False（还在草稿箱里）。"""
+    it = _must_draft(ns, draft_id)
+    if not str(it.Subject or "").startswith(mark):
+        it.Subject = mark + str(it.Subject or "")
+        it.Save()
+    return False
+
+
 # ---------------- 发送（只有两条路） ----------------
 @_com(120)
 def _submit(ns, draft_id, only=None):

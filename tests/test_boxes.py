@@ -497,6 +497,26 @@ class 真的收发(Base):
         self.assertNotIn(self.s1.user.encode(), self.s2.sent[0][1])
         self.assertIn("\\Answered", next(iter(self.s2.box["INBOX"].values()))[1])
 
+    def test_换草稿附件_正文收件人不变_清掉旧草稿(self):
+        b = self.msg("水电账单")
+        old, new = (os.path.join(self.tmp.name if hasattr(self, "tmp") else tempfile.mkdtemp(), n) for n in ("明细.xlsx", "x"))
+        os.makedirs(new, exist_ok=True)
+        new = os.path.join(new, "明细.xlsx")                                     # 新旧同名：留下的必须是新的
+        for p, t in ((old, b"old"), (new, b"new")):
+            with open(p, "wb") as f:
+                f.write(t)
+        with accounts.using(accounts.of_message(b["id"], engine.load_config())):
+            i = imapbox.create_draft("请核对", "<p>第一段<b>加粗</b></p>", ["tang@test.cn"], ["wu@test.cn"], [old])
+        self.assertEqual(mail.swap_files(i, ["明细.xlsx"], [new]), ["明细.xlsx"])
+        box = self.s1.box["Drafts"] or self.s2.box["Drafts"]
+        self.assertEqual(len(box), 1)
+        m = email.message_from_bytes(next(iter(box.values()))[0], policy=email.policy.default)
+        self.assertEqual([p.get_payload(decode=True) for p in m.iter_attachments()], [b"new"])
+        self.assertIn("<b>加粗</b>", m.get_body(("html",)).get_content())
+        self.assertEqual((m["To"], m["Cc"], mail.draft_info(i)["subject"], mail.draft_files(i)), ("tang@test.cn", "wu@test.cn", "请核对", ["明细.xlsx"]))
+        self.assertTrue(mail.retire_draft(i, "x"))
+        self.assertEqual((len(box), mail.drafts_exist([i])[str(i)]), (0, False))
+
     def test_来回读两个邮箱_不反复登录(self):
         n = self.s1.logins, self.s2.logins
         a, b = self.msg("季度预算"), self.msg("水电账单")

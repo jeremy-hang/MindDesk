@@ -234,13 +234,14 @@ class 签名只出现一次(unittest.TestCase):
         for keep in (body, body + "\n王小明", "你好：\n有事打我电话 13800001111", "你好：\n请转给\n产品部", self.SIG, ""):      # 你自己写的一个名字、正文里提到电话部门的，不动
             self.assertEqual(cut(keep), keep)
         self.assertEqual(cut(body + "\n王小明", bare=True), body)
+        self.assertEqual((signs.ready(self.SIG, self.SIG), signs.ready("王小明", self.SIG)), ("", "王小明"))       # 整封只有签名：后面还会加，不能变成两遍
         self.assertEqual(signs.cut(body + "\n王小明", "", "王小明", bare=True), body + "\n王小明")                # 没设签名：不会另外加，就留着
 
     def test_每个写草稿的地方都过一遍(self):
         for f, n in (("compose.py", 1), ("forward.py", 1), ("newmail.py", 1)):
             with open(os.path.join(ROOT, "mailbot", f), encoding="utf-8") as fh:
                 s = fh.read()
-            self.assertEqual((s.count("mail.signature_html("), s.count("signs.ready(")), (n, n), f)
+            self.assertEqual((s.count("mail.signature_html(") - s.count("signs.blank("), s.count("signs.ready(")), (n, n), f)      # signs.blank：发送前看是不是只有签名，不写草稿
         used = [f for f in glob.glob(os.path.join(ROOT, "mailbot", "*.py")) if "mail.signature_html(" in pathlib.Path(f).read_text(encoding="utf-8")]
         self.assertEqual(len(used), 3)                                                          # 新加了写草稿的地方，也要去重
 

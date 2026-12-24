@@ -1067,16 +1067,58 @@ def _remove_draft(c, uid):
         c.uid("EXPUNGE", str(int(uid)))
 
 
-def update_draft(draft_id, subject, html):
-    """改主题和正文，收件人、附件、引用关系不变。IMAP 不能原地修改：先存新的，确认存好了再移除旧的。"""
+def draft_files(draft_id):
+    """这封草稿现在有哪些附件（只读），正文里的图片不算。看的是草稿原文，不靠服务器给的目录。"""
     r = _draft(draft_id)
     with _Session() as c:
         old = email.message_from_bytes(_raw(c, r), policy=policy.default)
-        cid_of = lambda p: (p.get("Content-ID") or "").strip().strip("<>")
-        pics = [p for p in old.walk() if p.get_content_maintype() == "image" and cid_of(p) and ("cid:" + cid_of(p)) in html]
-        inline = [(cid_of(p), p.get_filename() or "image.png", p.get_payload(decode=True) or b"") for p in pics]
-        files = [(p.get_filename() or "附件", p.get_payload(decode=True) or b"") for p in old.walk()
-                 if not p.is_multipart() and p not in pics and (p.get_filename() or p.get_content_disposition() == "attachment")]
+    part = old.get_body(("html",))
+    return [n for n, _ in _files(old, part.get_content() if part is not None else "")[0]]
+
+
+def _files(m, html):
+    """([(附件名, 内容)], [正文里用到的图片])"""
+    cid_of = lambda p: (p.get("Content-ID") or "").strip().strip("<>")
+    pics = [p for p in m.walk() if p.get_content_maintype() == "image" and cid_of(p) and ("cid:" + cid_of(p)) in html]
+    return ([(p.get_filename() or "附件", p.get_payload(decode=True) or b"") for p in m.walk()
+             if not p.is_multipart() and p not in pics and (p.get_filename() or p.get_content_disposition() == "attachment")],
+            [(cid_of(p), p.get_filename() or "image.png", p.get_payload(decode=True) or b"") for p in pics])
+
+
+def retire_draft(draft_id, mark):
+    """这封本工具自己写的草稿已经有新的代替：从草稿箱里清掉。返回 True。"""
+    r = _draft(draft_id)
+    with _Session() as c:
+        _remove_draft(c, r["uid"])
+    return True
+
+
+def swap_files(draft_id, old, new):
+    """换掉一封草稿里叫这些名字的附件，主题、正文、收件人不变。返回现在的附件名。"""
+    got = []
+    for f in new:
+        with open(f, "rb") as fh:
+            got.append((os.path.basename(f), fh.read()))
+    return _rewrite(draft_id, None, None, (set(old), got))
+
+
+def update_draft(draft_id, subject, html):
+    """改主题和正文，收件人、附件、引用关系不变。"""
+    _rewrite(draft_id, subject, html)
+
+
+def _rewrite(draft_id, subject, html, swap=None):
+    """IMAP 不能原地修改：先存新的，确认存好了再移除旧的。swap：(去掉的附件名, 加上的 [(名字, 内容)])。"""
+    r = _draft(draft_id)
+    with _Session() as c:
+        old = email.message_from_bytes(_raw(c, r), policy=policy.default)
+        if swap:
+            part = old.get_body(("html", "plain"))
+            text = part.get_content() if part is not None else ""
+            subject, html = _hdr(old.get("Subject")), text if part is None or part.get_content_type() == "text/html" else _html.escape(text).replace("\n", "<br>")
+        files, inline = _files(old, html)
+        if swap:
+            files = [f for f in files if f[0] not in swap[0]] + swap[1]
         msg = _build(_me(), subject, html, [a for _, a in _addrs(old, "To")], [a for _, a in _addrs(old, "Cc")], files=files, inline=inline)
         for k in ("In-Reply-To", "References"):
             if old.get(k):
@@ -1091,6 +1133,7 @@ def update_draft(draft_id, subject, html):
             x = next(_records(_uid_fetch_head(c, uid)), None)
             if x:
                 _store(d, "drafts", x)                     # 正文位置等信息按新的更新，编号不变
+    return [n for n, _ in files]
 
 
 def _uid_fetch_head(c, uid):
@@ -1099,6 +1142,9 @@ def _uid_fetch_head(c, uid):
 
 
 # ---------------- 发送（只有两条路） ----------------
+UNSURE = "发送途中连接断了，不确定发出去没有。先到「已发送」里看一下，没有再重发"
+
+
 def send_confirmed_draft(draft_id):
     """发送一封草稿。只能由 compose.send_confirm（你二次确认后）或 compose.send_auto（你单独打开了直接发出的自动化）调用。"""
     import inspect
@@ -1116,7 +1162,7 @@ def send_confirmed_draft(draft_id):
     del msg["Bcc"]
     del msg["Date"]
     msg["Date"] = formatdate(localtime=True)
-    _smtp_send(m, rcpt, msg)
+    bad = _smtp_send(m, rcpt, msg)
     # 到这里邮件已经发出去了：后面的收尾就算失败，也不能报「发送失败」，免得重复发送
     try:
         with _Session() as c:
@@ -1132,16 +1178,20 @@ def send_confirmed_draft(draft_id):
                 c.uid("STORE", str(o["uid"]), "+FLAGS.SILENT", r"(\Answered)" if r["ref_kind"] == "reply" else "($Forwarded)")
     except Exception as e:
         log(f"邮件已发出，但整理草稿箱或已发送时出错：{e}")
+    return bad
 
 
 def _smtp_send(m, rcpt, msg):
+    """发出去，返回被邮箱拒收的收件人（别的人照常收到）。没发出去、不确定发没发出去，都抛出说清楚的错误。"""
     s = _smtp_open(m)
     try:
         bad = s.sendmail(m["account"], rcpt, msg.as_bytes())
     except smtplib.SMTPRecipientsRefused as e:
         raise MailError("收件人被邮箱拒绝：" + "、".join(e.recipients))
-    except smtplib.SMTPException as e:
-        raise MailError(f"发送没有成功：{reason.why(e)}")
+    except (smtplib.SMTPServerDisconnected, OSError) as e:       # 信交到一半断的：服务器可能已经收下了
+        if isinstance(e, smtplib.SMTPException) and not isinstance(e, smtplib.SMTPServerDisconnected):
+            raise MailError(f"发送没有成功：{reason.why(e)}")
+        raise MailError(f"{UNSURE}（{reason.why(e)}）")
     finally:
         try:
             s.quit()
@@ -1150,6 +1200,7 @@ def _smtp_send(m, rcpt, msg):
     if bad:                                                # 部分收件人没收到：要告诉用户，但不能当成全部失败
         from .engine import log
         log("这些收件人被邮箱拒绝，没有发到：" + "、".join(bad))
+    return list(bad)
 
 
 def send_to_self(account, subject, html_body):

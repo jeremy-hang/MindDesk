@@ -12,6 +12,8 @@ import time
 import urllib.error
 import urllib.request
 
+from . import reason
+
 
 class LLMError(Exception):
     def __init__(self, msg, again=False, code=0):
@@ -38,21 +40,40 @@ def _post(url, headers, payload, timeout):
         time.sleep(RETRY_WAIT[i])
 
 
+SAID = {401: "模型的 API Key 不对，或者已经失效。请到「设置 → 大模型」重新填", 402: "模型账户余额不足，请到服务商那里充值，或者换一个模型",
+        403: "这个 API Key 没有权限用这个模型，请到「设置 → 大模型」核对", 413: "这次给模型的内容太长了，请换一个能读更长内容的模型",
+        429: "模型这会儿不接新的请求：可能问得太密，也可能额度用完了。过几分钟再试，一直这样就到服务商那里看一下额度"}
+
+
+def _refused(code, body):
+    """服务商为什么不答：先说人话，再带上它的原话，方便对照。"""
+    try:
+        j = json.loads(body)
+        e = j.get("error") if isinstance(j, dict) else None
+        raw = str((e.get("message") if isinstance(e, dict) else e) or j.get("message") or body)
+    except (ValueError, AttributeError):
+        raw = body
+    raw = " ".join(raw.split())[:300]
+    head = SAID.get(code) or ("模型服务这会儿有故障，不是你这边的问题，过一会再试" if code >= 500 else "模型没有接受这次请求")
+    return f"{head}（返回 {code}{'：' + raw if raw else ''}）"
+
+
 def _post_once(url, headers, payload, timeout):
     req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), headers=headers)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
             return json.loads(r.read().decode("utf-8"))
     except urllib.error.HTTPError as e:
-        body = e.read().decode("utf-8", "ignore")[:300]
+        body = e.read().decode("utf-8", "ignore")[:3000]
         if e.code == 404 and not body.lstrip().startswith("{"):      # 不是模型服务回的，是中间的网关没找到它：常常是服务商临时出问题
             raise LLMError("模型接口返回 404：没有找到模型服务。平时能用的话，多半是服务商临时出问题，过一会再试；一直这样，就到「设置 → 大模型」核对接口地址（一般以 /v1 结尾）", again=True, code=404)
-        raise LLMError(f"模型接口返回 {e.code}：{body}", again=e.code in (429, 500, 502, 503, 504, 529), code=e.code)
+        raise LLMError(_refused(e.code, body), again=e.code in (429, 500, 502, 503, 504, 529), code=e.code)
     except (socket.timeout, TimeoutError):
         raise LLMError("模型太久没有回答（timed out），请稍后再试")
     except (urllib.error.URLError, ConnectionError, http.client.HTTPException, ssl.SSLError) as e:
         why = getattr(e, "reason", None) or e
-        raise LLMError(f"连不上模型接口：{why}", again=not isinstance(why, (socket.timeout, TimeoutError, ssl.SSLCertVerificationError)))
+        slow = isinstance(why, (socket.timeout, TimeoutError))
+        raise LLMError(f"连不上模型接口：{reason.why(why) if isinstance(why, Exception) else why}{'（timed out）' if slow else ''}", again=not slow and not isinstance(why, ssl.SSLCertVerificationError))
     except ValueError:
         raise LLMError("模型接口返回的不是有效数据，可能连接中途断开", again=True)
 
@@ -94,7 +115,7 @@ def chat(ai: dict, messages: list, tools: list = None, max_tokens: int = 2000, t
 
 TOO_LONG = "模型的思考过程太长，回答没有写完。已经自动放宽再试过，还是不够。请到「设置 → 大模型」把这个模型的「回答上限」调大或清空，还不行就换一个模型"
 ROOM = 32000                 # 一次回答最多写多少 token，思考也算在里面。只是上限，用不到不花钱；给小了，爱思考的模型想完就没地方写答案
-_know = {}                   # 试出来的：{(地址, 模型): {"max": 单次上限, "no_effort": 不认「少想一点」, "no_think": 要关掉思考}}，重启后重新试
+_know = {}                   # 试出来的：{(地址, 模型): {"max": 单次上限, "no_effort": 不认「少想一点」, "no_think": 要关掉思考, "cap": 字数上限叫什么, "no_temp": 不许设温度}}，重启后重新试
 
 
 def _limit(e):
@@ -109,13 +130,19 @@ def _fit(ai, url, headers, payload, timeout, want, effort, cut, said, low="low")
     top, know = own or max(want, ROOM), _know.setdefault((url, ai["model"]), {})
 
     def send(n, low):
-        p = dict(payload, max_tokens=n, **({"reasoning_effort": low} if low else {}), **({"thinking": {"type": "disabled"}} if know.get("no_think") else {}))
+        p = dict({k: v for k, v in payload.items() if k != "temperature" or not know.get("no_temp")}, **{know.get("cap", "max_tokens"): n}, **({"reasoning_effort": low} if low else {}), **({"thinking": {"type": "disabled"}} if know.get("no_think") else {}))
         try:
             return _post(url, headers, p, timeout)
         except LLMError as e:
-            if e.code != 400 or "reasoning_content" not in str(e) or know.get("no_think"):
+            s = str(e).lower() if e.code in (400, 422) else ""
+            if "max_completion_tokens" in s and "cap" not in know:
+                know["cap"] = "max_completion_tokens"      # 有的新模型把字数上限换了个名字
+            elif "temperature" in s and "temperature" in p:
+                know["no_temp"] = True             # 有的模型不许设温度，或者只许用它默认的
+            elif "reasoning_content" in s and not know.get("no_think"):
+                know["no_think"] = True            # 要求带上以前每一轮的思考，可是没有：这个模型以后不开思考
+            else:
                 raise
-            know["no_think"] = True            # 要求带上以前每一轮的思考，可是没有：这个模型以后不开思考
             return send(n, low)
 
     def ladder(most, low):

@@ -12,8 +12,6 @@ import json
 import os
 import re
 import shutil
-import socket
-import ssl
 import subprocess
 import sys
 import threading
@@ -391,7 +389,7 @@ def start(tag, after):
             JOB.update(state="done", text="已装好，正在重启")
         except Exception as e:
             engine.log(f"更新没有成功：{type(e).__name__} {e}")
-            JOB.update(state="fail", text="", error=str(e) if isinstance(e, ValueError) else f"没有装上，还是原来的版本（{e}）")
+            JOB.update(state="fail", text="", error=str(e) if isinstance(e, ValueError) else f"没有装上，还是原来的版本。{reason.why(e)}")
         finally:
             _lock.release()
         if JOB["state"] == "done":

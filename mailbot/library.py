@@ -97,9 +97,11 @@ def _row(card):
 
 
 def _put(c, card):
+    had = c.execute("SELECT 1 FROM cards WHERE id=?", (card["id"],)).fetchone()
     c.execute("INSERT OR REPLACE INTO cards(id, time, subject, sender, sender_name, category, priority, summary, digest, facts,"
               " topics, attachments, body, engine, enriched, source, updated, recipients) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", _row(card))
-    c.execute("DELETE FROM cards_fts WHERE id=?", (card["id"],))
+    if had:                             # 按编号删要把整张索引翻一遍，邮件多了很慢：新的就不用删
+        c.execute("DELETE FROM cards_fts WHERE id=?", (card["id"],))
     c.execute("INSERT INTO cards_fts(id, subject, sender_name, summary, facts, topics, body) VALUES(?,?,?,?,?,?,?)",
               (card["id"], card.get("subject", ""),
                card.get("sender_name", "") + (" 发给 " + "、".join(card["recipients"]) if card.get("recipients") else ""),
@@ -296,10 +298,11 @@ def search(q="", days=None, category="", sender="", limit=20, with_body=False):
     def score(r):
         if not terms:
             return 0
-        head = (r["subject"] or "") + (r["summary"] or "") + (r["digest"] or "") + (r["topics"] or "")
+        low = lambda *ks: "".join(r[k] or "" for k in ks).lower()                    # 英文不分大小写，和搜的时候一样
+        head, facts, body, who = low("subject", "summary", "digest", "topics"), low("facts"), low("body"), low("sender_name")
         s = 0.0
-        for t in terms:
-            s += 3 * (t in head) + 2 * (t in (r["facts"] or "")) + 1 * (t in (r["body"] or "")) + 0.5 * (t in (r["sender_name"] or ""))
+        for t in map(str.lower, terms):
+            s += 3 * (t in head) + 2 * (t in facts) + 1 * (t in body) + 0.5 * (t in who)
         try:
             age = (now - dt.datetime.fromisoformat(r["time"][:19])).days
         except ValueError:

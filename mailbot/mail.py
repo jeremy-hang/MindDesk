@@ -166,16 +166,17 @@ def signature_html(name=None, cfg=None):
     if t:
         return ("<div style='font-family:\"PingFang SC\",\"Microsoft YaHei\",微软雅黑,sans-serif;font-size:14px;color:#222;line-height:1.7;margin-top:14px'>"
                 + html.escape(t).replace("\n", "<br>") + "</div>")
+    from .quote import unshell                              # 签名要接在正文后面，不能带着整套网页外壳
     if cfg.get("_box"):
         with using(cfg):
-            return backend().signature_html(name)
-    return backend().signature_html(name)
+            return unshell(backend().signature_html(name))
+    return unshell(backend().signature_html(name))
 
 
 # ---------------- 有几个邮箱时：每个操作送到该去的那个 ----------------
 # 第一个参数是编号：编号在哪个邮箱，就去哪个邮箱
 ONE = {"read_body", "read_html", "get_recipients", "header_people", "save_attachments", "inline_images", "open_message", "message_class", "set_flag", "set_category",
-       "draft_info", "update_draft", "set_event_subject", "set_event_time"}
+       "draft_info", "update_draft", "swap_files", "draft_files", "retire_draft", "set_event_subject", "set_event_time"}
 MANY = {"message_states", "message_flags", "drafts_exist"}               # 第一个参数是一批编号：分到各个邮箱问，再合起来
 ACCOUNT = {"list_drafts", "send_to_self"}                                # 第一个参数是邮箱地址
 ITER = {"iter_new", "iter_folder"}

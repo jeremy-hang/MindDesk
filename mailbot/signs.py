@@ -54,6 +54,13 @@ def cut(body, sig, name="", bare=False):
     return "\n".join(lines[:n]).rstrip()
 
 
+def blank(text, sig_html, name=""):
+    """这封信除了签名，是不是一个字都没写。"""
+    sig, name = _flat(text_of(sig_html)), _flat(name or "")
+    lines = [x.strip().strip("-—_ ") for x in str(text or "").replace("\r", "\n").split("\n")]
+    return all(not x or name and _flat(x) == name or len(sig) >= 2 and _like(re.sub(r"<[^>]*>", "", x).strip() or x, sig) for x in lines)
+
+
 def _key(box):
     return str((box or {}).get("account") or "").lower()
 
@@ -62,7 +69,10 @@ def ready(body, sig_html, box=None, cfg=None):
     """写草稿、马上要加签名时用：正文里已经有同样的签名就先去掉。"""
     t = text_of(sig_html)
     _seen[_key(box)] = t
-    return cut(body, t, (cfg or box or {}).get("my_name") or "")
+    name = (cfg or box or {}).get("my_name") or ""
+    if len([x for x in str(body or "").split("\n") if x.strip()]) > 1 and blank(body, sig_html, name):
+        return ""                              # 整封只有签名：签名后面会加，别变成两遍
+    return cut(body, t, name)
 
 
 def known(cfg):
