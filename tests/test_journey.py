@@ -238,7 +238,8 @@ class Word写的信不丢字(unittest.TestCase):
         for where, got in shown.items():
             for w in ("各位好", "附件请核对", "25日前回复我", "苏晴"):
                 self.assertIn(w, got, where)
-        self.assertNotIn("各位好", imapbox.html_text(self.RAW, old=True))      # 证明这封信确实能抓到老毛病
+        self.assertIn("<![endif]-->", self.RAW)      # 信里真有惹祸的标记。新版 Python 自己修好了解析，所以只认标记，不认「老办法一定出错」
+        self.assertNotIn("<![", markup.bare(self.RAW))
 
     def test_不经过统一清理的不许直接解析(self):
         for f in glob.glob(os.path.join(sandbox.ROOT, "mailbot", "*.py")):
