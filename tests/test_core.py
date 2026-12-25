@@ -1102,8 +1102,8 @@ class 待办和自动规则(unittest.TestCase):
         engine.save_state(st)
         self.assertTrue(next(m for m in autorules.history(r["id"]) if m["id"] == "n1")["ai"])   # 详情里能看到 AI 认出的
         eng = _src("mailbot/engine.py")
-        self.assertIn("autorules.ai_match(cfg, ordered)", eng)                # 扫描时用上
-        self.assertLess(eng.index("autorules.ai_match(cfg, ordered)"), eng.index("for m, res in zip(ordered, results):\n                        if m[\"id\"] in st[\"messages\"]"))   # 在锁外问 AI
+        self.assertIn("autorules.ai_match(cfg, msgs)", eng)                # 扫描时用上
+        self.assertLess(eng.index("autorules.ai_match(cfg, msgs)"), eng.index("for m, res in zip(ordered, results):\n                        if m[\"id\"] in st[\"messages\"]"))   # 在锁外问 AI
 
     def test_用到大模型的地方都经过ai_conf(self):
         """设置里的大模型存成「多个模型 + 当前用哪个」，直接拿 cfg["ai"] 给 llm 永远是没开 AI。"""

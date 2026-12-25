@@ -788,7 +788,7 @@ def _why_not(run):
 
 def _send(r, run):
     """到点直接发出：发之前再核对一遍开关、收件人、当天的上限。发出返回空，没发返回原因。"""
-    from . import autorules, compose as compose_, mail, newmail
+    from . import autorules, compose as compose_, newmail
     why = _why_not(run)
     if why:
         return why
@@ -801,19 +801,21 @@ def _send(r, run):
         st["auto_sent"] = {"day": day, "n": n + 1}
         engine.save_state(st)
     did = newmail.save({"mode": "one", "to": run["to"], "cc": run["cc"], "subject": run["subject"], "body": run["body"], "look": run["look"], "box": r.get("box"), "track": False, "regular": {"id": r["id"], "run": run["id"]}})[0]["draft_id"]
-    with compose_._SEND_LOCK:
-        cfg = engine.load_config()
-        now = next((x for x in _all(cfg) if x["id"] == r["id"]), None)
-        if not now or not now.get("on", True) or not sends(cfg, now):
-            return "直接发出已关闭"
-        me, info = accounts.mine(cfg), mail.draft_info(did)
-        want = lambda k: [e for e in autorules._low(now[k]) if e not in me]
-        if autorules._low(info.get("to")) != want("to") or autorules._low(info.get("cc")) != want("cc"):
-            return "草稿的收件人和设的不一样"
-        with mail.for_draft(did):
-            mail.send_confirmed_draft(did)
-    engine.mark_draft_sent(did, via="auto")
-    engine.log(f"【自动发送】{run['subject']} -> {info.get('to')} 抄送 {info.get('cc')}（定期进展 {r['name']}）")
+    left = compose_.send_auto("", r["id"], [{"group": r["name"], "draft_id": did}], regular=True)[1]
+    return left[0][1] if left else ""
+
+
+def may_send(rid, info):
+    """发出去前的最后一次核对（compose.send_auto 调用）：开关还开着、草稿的收件人和你设的一样。可以发返回空，不行返回原因。"""
+    from . import autorules
+    cfg = engine.load_config()
+    now = next((x for x in _all(cfg) if x["id"] == rid), None)
+    if not now or not now.get("on", True) or not sends(cfg, now):
+        return "直接发出已关闭"
+    me = accounts.mine(cfg)
+    want = lambda k: [e for e in autorules._low(now[k]) if e not in me]
+    if autorules._low(info.get("to")) != want("to") or autorules._low(info.get("cc")) != want("cc"):
+        return "草稿的收件人和设的不一样"
     return ""
 
 

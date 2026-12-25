@@ -11,7 +11,7 @@ import secrets
 import threading
 import time
 
-from . import accounts, attach, boards, contacts, engine, llm, mail, memory, plugins, quote, writer, reason, signs
+from . import accounts, attach, boards, contacts, engine, llm, mail, memory, plugins, quote, writer, reason, sheetfile, signs
 from .analyzer import clean_subject, history_of, real_attachments, strip_quoted
 
 EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
@@ -33,13 +33,16 @@ def _original(email_id):
     return m, body, to, cc
 
 
+SHOW_MAX = 400_000           # 界面里一封信最多显示这么多（整理过的，已经去掉样式）
+
+
 def _html_body(email_id):
     """按原排版显示用的正文（安全整理过的 HTML）；读不到时界面退回纯文本。"""
     from . import mailhtml
     try:
         raw = mail.read_html(email_id)
         r = mailhtml.sanitize(raw)
-        return {"body_html": r["html"][:120000], "quote_html": r["quote"][:120000], "tables": [t for t in quote.tables(email_id, raw) if len(t) < 300000][:20]}
+        return {"body_html": mailhtml.clip(r["html"], SHOW_MAX), "quote_html": mailhtml.clip(r["quote"], SHOW_MAX), "tables": [t for t in quote.tables(email_id, raw) if len(t) < 300000][:20]}
     except Exception as e:
         engine.log(f"读取邮件 HTML 正文失败：{e}")
         return {"body_html": "", "quote_html": "", "tables": []}
@@ -277,7 +280,7 @@ def turn(email_id, history, draft, auto=False):
     # 转给省区对接人 + 附件里可能有多省数据 -> 建议拆分
     prov_people = {c["email"] for p in cfg["groups"] for c in p.get("contacts", [])}
     if action == "forward" and new["attach_original"] and (set(new["to"]) | set(new["cc"])) & prov_people \
-            and any(a.lower().endswith((".xlsx", ".xlsm", ".xls", ".csv")) for a in real_attachments(m.get("attachments", []))):
+            and any(sheetfile.is_table(a) for a in real_attachments(m.get("attachments", []))):
         warnings.append("SPLIT_HINT")
     return {"say": j.get("say", ""), "draft": new, "unresolved": unresolved, "roles": roles, "candidates": candidates, "warnings": warnings}
 
@@ -381,7 +384,9 @@ def _says(draft_id, cfg):
         box = accounts.owner(draft_id, cfg) or cfg if accounts.many(cfg) else cfg
         if signs.blank(text, mail.signature_html(box.get("signature_name"), box), cfg.get("my_name") or ""):
             return {"blank": True, "say": ""}
-        return {"blank": False, "say": re.sub(r"\s+", " ", text).strip()[:60]}
+        mine = strip_quoted(text)                                       # 引用的原邮件里也常有【】，只看自己写的
+        gaps = list(dict.fromkeys(re.findall(r"【[^】\n]{0,30}】|\{[\u4e00-\u9fff]{1,8}\}", mine)))[:4]      # AI 不确定、留给你补的地方
+        return {"blank": False, "say": re.sub(r"\s+", " ", text).strip()[:60], **({"gaps": gaps} if gaps else {})}
     except Exception as e:
         engine.log(f"发送前没读到草稿正文（编号 {draft_id}）：{reason.why(e)}")
         return {"blank": False, "say": ""}
@@ -424,29 +429,30 @@ def send_confirm_batch(items):
     return res
 
 
-def send_auto(msg_id, rule_id, drafts, extra=()):
+def send_auto(msg_id, rule_id, drafts, extra=(), regular=False):
     """自动发送：你打开了总开关、又给这一条自动化单独打开「直接发出」以后，扫描时才会走到这里。发之前全部重新核对一遍。
     drafts: [{"draft_id", "group", "key"?}]，整封转发的 group 是空；key 是你核对收件人时那一份的名字，和 group 不一样才写。
-    extra：你在「特殊要求」里点了名、这次加上的人。返回 (发出的几份, [(没发的那份, 原因)])。"""
-    from . import autorules
+    extra：你在「特殊要求」里点了名、这次加上的人。regular：「到点写邮件」写好的那一封，rule_id 是它的编号，由 regular.may_send 核对。返回 (发出的几份, [(没发的那份, 原因)])。"""
+    from . import autorules, regular as regular_
     sent, left = [], []
     with _SEND_LOCK:
         key = lambda d: d["key"] if "key" in d else d["group"]
-        ok = autorules.claim_send(rule_id, msg_id, [key(d) for d in drafts])         # 不符合就抛出原因，一封都不发
+        ok = {} if regular else autorules.claim_send(rule_id, msg_id, [key(d) for d in drafts])         # 不符合就抛出原因，一封都不发
         for i, d in enumerate(drafts):
             g, did, k = d["group"], d["draft_id"], key(d)
             want = ok.get(k)
-            if k is None:
-                left.append((g, "给发件人的回复是 AI 现写的，你看过再发"))
-                continue
-            if not want:
-                left.append((g, "这一份是新出现的，你还没核对过收件人。在「自动化」里重新打开一次自动发送就会带上它"))
-                continue
             cfg = engine.load_config()                                               # 发到一半你关了开关，剩下的就不发
-            rule = next((r for r in cfg.get("auto_rules") or [] if r["id"] == rule_id), None)
-            if not rule or not rule.get("on", True) or not autorules.sends(cfg, rule) or (rule.get("send_to") or {}).get(k) != want:
-                left += [(x["group"], "直接发出已关闭") for x in drafts[i:]]
-                break
+            if not regular:
+                if k is None:
+                    left.append((g, "给发件人的回复是 AI 现写的，你看过再发"))
+                    continue
+                if not want:
+                    left.append((g, "这一份是新出现的，你还没核对过收件人。在「自动化」里重新打开一次自动发送就会带上它"))
+                    continue
+                rule = next((r for r in cfg.get("auto_rules") or [] if r["id"] == rule_id), None)
+                if not rule or not rule.get("on", True) or not autorules.sends(cfg, rule) or (rule.get("send_to") or {}).get(k) != want:
+                    left += [(x["group"], "直接发出已关闭") for x in drafts[i:]]
+                    break
             try:
                 info = mail.draft_info(did)
             except Exception as e:
@@ -455,7 +461,11 @@ def send_auto(msg_id, rule_id, drafts, extra=()):
             if _already_sent(did):
                 left.append((g, "已经发送过了"))
                 continue
-            if not autorules.fits(rule, info, want, extra):
+            why = regular_.may_send(rule_id, info) if regular else ""
+            if why:
+                left.append((g, why))
+                continue
+            if not regular and not autorules.fits(rule, info, want, extra):
                 left.append((g, f"草稿的收件人是 {'、'.join(autorules._low(info.get('to'))) or '空的'}，和你核对过的 {'、'.join(want['to'])} 不一样"
                              if autorules._low(info.get("to")) != want["to"] else "草稿的抄送和你核对过的不一样"))
                 continue
@@ -473,7 +483,7 @@ def send_auto(msg_id, rule_id, drafts, extra=()):
                 break
             _went(did, info, bad, "auto")
             sent.append(g)
-            engine.log(f"【自动发送】{info.get('subject')} -> {want['to']} 抄送 {want['cc']}（自动化 {rule_id}）")
+            engine.log(f"【自动发送】{info.get('subject')} -> {info.get('to')} 抄送 {info.get('cc')}（{'到点写邮件' if regular else '自动化'} {rule_id}）")
     return sent, left
 
 

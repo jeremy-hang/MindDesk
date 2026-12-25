@@ -106,7 +106,7 @@ def ai_conf(cfg):
     m = next((x for x in models if x.get("id") == ai.get("active")), models[0] if models else None)
     if not m:
         return {"enabled": False}
-    out = dict(m, lang=cfg.get("lang") or "zh")
+    out = dict(m)
     out["enabled"] = bool(ai.get("enabled"))
     out["only_candidates"] = ai.get("only_candidates", True)
     return out
@@ -1217,6 +1217,24 @@ def _check_status(cfg, dry_run):
     return suspected
 
 
+def _which_auto(cfg, msgs, box=None):
+    """这批新邮件各归哪条自动化：({编号: (自动化, 理由)}, {编号: (自动化, 理由, 分组)}, [AI 没回应、下次再问的])。
+    前一个是规则 + AI（关键词没对上、但发件人是某条自动化管的人，让 AI 看是不是同一类）；后一个按内容认，不管谁发来的。
+    和 AI 分类同时跑（见 _scan），所以只能看原邮件，不能用分类的结果。box：收了几个邮箱时，读附件要对着哪个。"""
+    from . import autorules, topics
+    ai_hits, topic_hits, missed = {}, {}, []
+    with accounts.using(box) if box else contextlib.nullcontext():
+        try:
+            ai_hits = autorules.ai_match(cfg, msgs)
+        except Exception as e:
+            log(f"AI 判断自动化失败，只按关键词：{e}")
+        try:
+            topic_hits, missed = topics.match(cfg, [m for m in msgs if m["id"] not in ai_hits and not autorules.match(cfg, m)])
+        except Exception as e:
+            log(f"按内容判断自动化失败：{e}")
+    return ai_hits, topic_hits, missed
+
+
 def _scan(full, progress, dry_run=False, auto=False):
     cfg = load_config()
     if not cfg.get("setup_done") or not cfg.get("account"):
@@ -1266,7 +1284,9 @@ def _scan(full, progress, dry_run=False, auto=False):
                 all_new += ordered
                 if ai_on and ordered:
                     SCAN_STATUS["msg"] = f"AI 正在分类 {len(ordered)} 封邮件……"
-                with ThreadPoolExecutor(max_workers=6 if ai_on else 1) as pool:
+                with ThreadPoolExecutor(max_workers=7 if ai_on else 1) as pool:
+                    # 「符合哪条自动化」和「算哪一类」互不依赖：一起问 AI，不排队，新邮件更快处理完
+                    autos = pool.submit(_which_auto, cfg, ordered, bc if multi else None) if ordered and not first_run and not dry_run else None
                     results = list(pool.map(lambda x: analyze(dict(x, body="") if x.get("unreadable") else x, bc), ordered))
                 # 每封新邮件写一张资料库卡片（长期保存，不随邮件记录清理）
                 if not dry_run:
@@ -1275,42 +1295,30 @@ def _scan(full, progress, dry_run=False, auto=False):
                         library.add([library.card_from(m, r) for m, r in zip(ordered, results) if not is_self_mail(m, cfg)])
                     except Exception as e:
                         log(f"写资料库失败：{e}")
-                # 规则 + AI：关键词没对上、但发件人是某条自动化管的人，让 AI 看是不是同一类；认出来就按那条自动化的分类处理
-                ai_hits = {}
-                if ai_on and ordered and not first_run and not dry_run:
-                    try:
-                        from . import autorules, learn
-                        ai_hits = autorules.ai_match(cfg, ordered)
-                        for m, res in zip(ordered, results):
+                ai_hits, topic_hits, missed = autos.result() if autos else ({}, {}, [])
+                if ai_hits or topic_hits:
+                    from . import autorules, learn, topics
+                    for m, res in zip(ordered, results):
+                        try:
                             if m["id"] in ai_hits:
                                 r, why = ai_hits[m["id"]]
                                 learn.apply(res, {"category": autorules.ACTIONS[r.get("action", "split")][1], "example": r.get("kw")}, m, cfg)
                                 ev = f"AI 认出是「{r.get('kw')}」这一类" + (f"：{why}" if why else "")
-                                res["evidence"], res["reason"] = [ev] + (res.get("evidence") or [])[1:3], ev
-                    except Exception as e:
-                        log(f"AI 判断自动化失败，只按关键词：{e}")
-                        ai_hits = {}
-                # 按内容认的：不管谁发来的，讲的是哪个分组、哪类事，就归到哪条
-                topic_hits, missed = {}, []
-                if ordered and not first_run and not dry_run:
-                    try:
-                        from . import autorules, learn, topics
-                        left = [m for m in ordered if m["id"] not in ai_hits and not autorules.match(cfg, m)]
-                        topic_hits, missed = topics.match(cfg, left)
-                        for m, res in zip(ordered, results):
-                            if m["id"] in topic_hits:
+                            elif m["id"] in topic_hits:
                                 r, why, gs = topic_hits[m["id"]]
                                 learn.apply(res, {"category": topics.todo(cfg, r, gs)[0], "example": topics.title(r)}, m, cfg)
                                 if res.get("forward"):
                                     res["forward"]["groups"] = topics.groups_of(cfg, r, gs) or res["forward"]["groups"]
                                 ev = f"符合自动化「{topics.title(r)}」" + (f"：{why}" if why else "")
-                                res["evidence"], res["reason"] = [ev] + (res.get("evidence") or [])[1:3], ev
-                        if missed:
-                            from . import notices
-                            notices.safe("remind", f"AI 没有回应，有 {len(missed)} 封新邮件还没按内容判断要不要自动处理，下次同步会再试", {}, key=f"topic:{today}")
-                    except Exception as e:
-                        log(f"按内容判断自动化失败：{e}")
-                        topic_hits = {}
+                            else:
+                                continue
+                            res["evidence"], res["reason"] = [ev] + (res.get("evidence") or [])[1:3], ev
+                        except Exception as e:                       # 一封没弄成，不影响别的；这封当没认出来，不自动处理
+                            log(f"按自动化分类失败 {m['id']}：{e}")
+                            ai_hits.pop(m["id"], None), topic_hits.pop(m["id"], None)
+                if missed:
+                    from . import notices
+                    notices.safe("remind", f"AI 没有回应，有 {len(missed)} 封新邮件还没按内容判断要不要自动处理，下次同步会再试", {}, key=f"topic:{today}")
                 with _lock:
                     st = load_state()
                     for m, res in zip(ordered, results):

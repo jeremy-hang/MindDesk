@@ -15,9 +15,9 @@ import time
 import uuid
 from html.parser import HTMLParser
 
-from . import engine, osutil
+from . import engine, osutil, sheetfile
 
-TABLE = (".xlsx", ".xlsm", ".xls", ".csv")
+TABLE = sheetfile.EXT
 HTML = (".html", ".htm")
 IMAGE = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp"}
 EXT = TABLE + HTML + (".json", ".pdf") + tuple(IMAGE)
@@ -160,11 +160,11 @@ def _decode(raw):
 
 
 def _read_html(p):
-    from . import boardshow, sync
+    from . import boardshow, markup, sync
     with open(p, "rb") as f:
         src = _decode(f.read())
     h = _Html()
-    h.feed(src)
+    h.feed(markup.bare(src))
     h.close()
     out = {"headers": [], "rows": [], "metrics": [], "more": False}
     good, found = [t for t in h.tables if len(t) >= 2 and len(t[0]) >= 2], []

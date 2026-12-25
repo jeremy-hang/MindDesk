@@ -58,6 +58,35 @@ class _Query:
         r = sum(p in text for p in ps) / len(ps)
         return r * 0.8 if r >= ENOUGH else 0.0
 
+    def cards(self, c, where=(), args=(), cols="*", order=""):
+        """资料库里可能对得上的卡片。先把一张卡片的字连在一起粗筛一遍，明显没有的不取出来，几万封也不慢；只会多、不会少，准不准由 score 再算。"""
+        tests, names = [(t, self.pairs[t] if len(self.pairs[t]) >= 3 else []) for t in self.terms], {}
+        tests = [(t, ps, sum(k < len(ps) * ENOUGH for k in range(len(ps)))) for t, ps in tests]      # 最后一个：至少要对上几组
+
+        def maybe(text, name):
+            if "\\" in text:                                             # 附件名里有转义过的字，留给后面细看
+                return 1
+            if name not in names:
+                names[name] = engine.cn_name(name or "").lower()
+            text = f"{text.lower()} {names[name]}"
+            for t, ps, need in tests:
+                if t in text:
+                    return 1
+                spare = len(ps) - need                                 # 还能差几组，差多了就不用往下看
+                for p in ps:
+                    if p not in text:
+                        spare -= 1
+                        if spare < 0:
+                            break
+                else:
+                    if ps:
+                        return 1
+            return 0
+        c.create_function("maybe", 2, maybe)
+        full = "||' '||".join(f"ifnull({k},'')" for k in ("subject", "sender", "sender_name", "recipients", "topics", "attachments", "digest", "summary", "facts", "body"))
+        cond = " AND ".join([*where, f"maybe({full}, sender_name)"])
+        return c.execute(f"SELECT {cols} FROM cards WHERE {cond} {order}", list(args)).fetchall()
+
     def score(self, fields):
         """fields：[(文字, 分量)]。返回 (分数, 有几个词对上了)。"""
         total, hit = 0.0, 0
@@ -126,16 +155,13 @@ def _mails(q, st, now):
                 "why": "" if all(q.one(t, head) for t in q.terms) else next((_excerpt(q, x) for x in (extra, gist, body) if any(q.one(t, (x or "").lower()) for t in q.terms if not q.one(t, head))), "")}, subject)
     seen = set()
     try:
-        c = library._conn()
-        try:
-            rows = c.execute("SELECT id,time,subject,sender,sender_name,recipients,category,summary,digest,topics,attachments,body FROM cards").fetchall()
-        finally:
-            c.close()
+        with library.opened() as c:
+            rows = q.cards(c, cols="id,time,subject,sender,sender_name,recipients,category,summary,digest,topics,attachments,body")
+            seen = {str(r[0]) for r in c.execute("SELECT id FROM cards")}
     except Exception as e:
         engine.log(f"搜索时读不了资料库：{e}")
         rows = []
     for r in rows:
-        seen.add(str(r["id"]))
         sent = r["category"] == "sent"
         who = (r["recipients"] or "") if sent else f"{engine.cn_name(r['sender_name'] or '')} {r['sender_name'] or ''} {r['sender'] or ''}"
         look(str(r["id"]), r["time"], r["subject"] or "", who, " ".join([r["topics"] or "", _names(r["attachments"])]),

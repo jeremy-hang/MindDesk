@@ -8,6 +8,7 @@ import html as _html
 import re
 from html.parser import HTMLParser
 
+from . import markup
 from .analyzer import HEADER_NEXT, HEADER_START, QUOTE_MARKERS
 
 VOID = {"br", "hr", "img", "col", "area", "source", "wbr", "input", "meta", "link", "base", "embed"}
@@ -207,7 +208,7 @@ def keep(css, body, base=None):
     if len(body) > MAX:
         return {"html": f'<div style="{box}">{body}</div>' if box else body, "main": body, "tables": []}
     p = _Inline(css)
-    p.feed(body)
+    p.feed(markup.bare(body))
     p.close()
     p._newline()
     end = len(p.out) if p.cut is None else p.cut

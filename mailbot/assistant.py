@@ -153,7 +153,8 @@ def _todo_brief(t, now):
 def _read_attachment(mid, want, keyword, max_rows=60):
     """把附件表格转成文字给 AI 看（只读；附件保存在本机 data/attachments 下）。"""
     import os
-    from .forward import csv_to_xlsx, fmt_cell, xls_to_xlsx
+    from . import sheetfile
+    from .forward import fmt_cell
     mid = str(int(mid))                                  # 邮件 id 只能是数字，防止拼出别的目录
     work = os.path.join(engine.DATA, "attachments", mid)
     orig = os.path.join(work, "原件")
@@ -161,7 +162,7 @@ def _read_attachment(mid, want, keyword, max_rows=60):
     if not names:
         names = [os.path.basename(f) for f in mail.save_attachments(mid, orig)]
     names = real_attachments([n for n in names if not n.startswith(".")])
-    books = [n for n in names if n.lower().endswith((".xlsx", ".xlsm", ".xls", ".csv"))]
+    books = [n for n in names if sheetfile.is_table(n)]
     if want and not any(want in n for n in books) and any(want in n for n in names) or not books:      # 不是表格的：PDF、Word、图片都能读
         if not names:
             return {"error": "这封邮件没有附件"}
@@ -169,10 +170,7 @@ def _read_attachment(mid, want, keyword, max_rows=60):
         return {"attachments": names, "content": attach.MailFiles(mid, names).read([want] if want else None)}
     pick = next((n for n in books if want and want in n), books[0])
     path = os.path.join(orig, pick)
-    if pick.lower().endswith(".xls"):
-        path = xls_to_xlsx(path, os.path.join(work, "转换")) or path
-    elif pick.lower().endswith(".csv"):
-        path = csv_to_xlsx(path, os.path.join(work, "转换")) or path
+    path = sheetfile.as_xlsx(path, os.path.join(work, "转换"))
     from .splitter import hidden_rows
     hid = hidden_rows(path)
     wb = tables.open_book(path)

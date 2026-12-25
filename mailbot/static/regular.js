@@ -65,7 +65,7 @@ function rgFields(w){const el=$('#rg_form'+w);if(!el)return;const f=rgOf(w),k=f.
     <div class="f"><label for="rg_ask${w}">写法要求</label><input id="rg_ask${w}" maxlength="1000" value="${esc(f.ask)}" placeholder="选填。比如：先写结论，控制在一屏以内" ${w==='n'?'oninput':'onchange'}="${set('ask','this.value')}"></div>
     <div class="f"><label>收件人</label><div>${rcpHtml('rg_to'+w)}${f.like.length?`<a class="lnk rgsame" onclick="rgSame('${w}',this)">和照着的那封发给一样的人</a>`:''}</div></div>
     <div class="f"><label>抄送</label>${rcpHtml('rg_cc'+w)}</div>
-    ${b.length>1?`<div class="f"><label>发件邮箱</label><select class="sel" onchange="${set('box','this.value')}">${b.map(x=>`<option value="${x.key}" data-raw ${x.key===f.box||!f.box&&x.main?'selected':''}>${esc(x.account)}</option>`).join('')}</select></div>`:''}</div>
+    ${b.length>1?`<div class="f"><label>发件邮箱</label><select class="sel" onchange="${set('box','this.value')}">${b.map(x=>`<option value="${x.key}" ${x.key===f.box||!f.box&&x.main?'selected':''}>${esc(x.account)}</option>`).join('')}</select></div>`:''}</div>
     ${w==='n'?`<div class="rnb"><span class="mut">到点写好会提醒你，看过再发，不会自己发出去</span><span class="sp"></span><button class="btn" onclick="rgAdd()">保存</button><button class="btn pri" onclick="rgAdd(true)">保存，现在就写一期看看</button></div>`:''}`;
   ['to','cc'].forEach(p=>RCP['rg_'+p+w]={get:()=>rgOf(w)[p],set:l=>{rgEd(w)[p]=l},label:p==='to'?'收件人':'抄送',ph:p==='to'?'输入姓名选人，可以先空着':'不抄送',ext:true,changed:()=>w==='n'?rgKeep():rgSave()});
   mountRecips(el);rgFacts(w);if(RG.pick===w&&w==='e')rgPickDraw(w)}

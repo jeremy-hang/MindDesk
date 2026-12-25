@@ -26,7 +26,7 @@ import time
 import urllib.parse
 import zlib
 
-from . import accounts, osutil
+from . import accounts, markup, osutil
 from .osutil import notify  # noqa: F401  统一接口的一部分（见 mail.py）
 from .outlook import Later, SafetyViolation, _ctl
 
@@ -1711,7 +1711,7 @@ def signature_html(name):
         s = raw.decode({"gb2312": "gb18030", "gbk": "gb18030"}.get(enc.lower(), enc), "replace")
     except LookupError:
         s = raw.decode("utf-8", "replace")
-    s = re.sub(r"(?s)<!--\[if.*?<!\[endif\]-->|<!\[if[^>]*>|<!\[endif\]>", "", s)
+    s = markup.bare(s)
     css = "".join(re.findall(r"(?is)<style\b.*?</style>", s.split("<body", 1)[0]))
     body = re.search(r"(?is)<body[^>]*>(.*?)</body>", s)
 

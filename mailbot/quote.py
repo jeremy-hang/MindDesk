@@ -29,7 +29,7 @@ def unshell(raw):
 def _clean(raw):
     """(样式, 正文, 整页默认的字体等)：去掉脚本、事件、VML 和整页设置。"""
     raw = re.sub(r"(?is)<(script|iframe|object|embed|form|title)\b.*?</\1\s*>", "", raw or "")
-    raw = re.sub(r"(?is)<!--\[if[^\]]*\]>(?:(?!<!\[endif\]).)*<!\[endif\]-->", "", raw)      # 只给旧软件看的部分
+    raw = markup.bare(raw)                                                                  # 注释、只给旧软件看的部分
     css = "\n".join(re.sub(r"<!--|-->", "", x) for x in re.findall(r"(?is)<style\b[^>]*>(.*?)</style\s*>", raw))
     page = re.search(r"(?is)<body\b[^>]*?\sstyle\s*=\s*(?:\"([^\"]*)\"|'([^']*)')", raw)
     base = {k: v for w, _, p, d in keepstyle.rules(css) if len(p) == 1 and p[0][0] in ("body", "html", "*") and not p[0][1] and not p[0][2] for k, v in d}

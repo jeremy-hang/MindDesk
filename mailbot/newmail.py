@@ -11,7 +11,7 @@ import os
 import re
 import uuid
 
-from . import contacts, dates, engine, llm, mail, markup, osutil, memory, recall, splitrules, tables, writer, reason, signs
+from . import contacts, dates, engine, llm, mail, markup, osutil, memory, recall, splitrules, tables, writer, reason, sheetfile, signs
 
 EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
 UP_DIR = os.path.join(engine.DATA, "outgoing")
@@ -276,7 +276,7 @@ def upload(name, data_b64):
     with open(p, "wb") as f:
         f.write(raw)
     return {"id": fid, "name": os.path.basename(p), "size": len(raw),
-            "table": p.lower().endswith((".xlsx", ".xlsm", ".xls", ".csv"))}
+            "table": sheetfile.is_table(p)}
 
 
 def _path(fid):
@@ -290,15 +290,8 @@ def _path(fid):
 
 
 def _table(fid):
-    from .forward import csv_to_xlsx, xls_to_xlsx
     p = _path(fid)
-    low = p.lower()
-    work = os.path.join(UP_DIR, fid, ".转换")
-    if low.endswith(".xls"):
-        return xls_to_xlsx(p, work) or p
-    if low.endswith(".csv"):
-        return csv_to_xlsx(p, work) or p
-    return p
+    return sheetfile.as_xlsx(p, os.path.join(UP_DIR, fid, ".转换")) if sheetfile.is_table(p) else p
 
 
 # ---------------- 存草稿 ----------------

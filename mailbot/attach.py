@@ -11,11 +11,11 @@ import re
 import subprocess
 import zipfile
 
-from . import engine, newmail, osutil, tables, reason
+from . import engine, newmail, osutil, tables, reason, sheetfile
 
 MAX_CHARS = 12000
 IMAGE_EXT = (".png", ".jpg", ".jpeg", ".heic", ".gif", ".bmp", ".tif", ".tiff", ".webp")
-TABLE_EXT = (".xlsx", ".xlsm", ".xls", ".csv")
+TABLE_EXT = sheetfile.EXT
 
 _OCR_JS = r"""
 ObjC.import('Vision');ObjC.import('Foundation');
@@ -119,9 +119,7 @@ def ocr(path):
 
 
 def _as_xlsx(path, work):
-    from .forward import csv_to_xlsx, xls_to_xlsx
-    low = path.lower()
-    return (xls_to_xlsx(path, work) if low.endswith(".xls") else csv_to_xlsx(path, work) if low.endswith(".csv") else path) or path
+    return sheetfile.as_xlsx(path, work)
 
 
 def extract(path, work=None):

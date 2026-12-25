@@ -138,7 +138,7 @@ def analyze_rules(msg: dict, cfg: dict) -> dict:
     meeting = [w for w in MEETING_WORDS + scenes.words("meeting", cfg) if w in text]
 
     # 1) 需要转达：有转达类措辞 + 附件 / 地区信息；或附件文件名按地区命名且直接发给我
-    excel_like = [a for a in atts if a.lower().endswith((".xlsx", ".xlsm", ".xls", ".csv"))]
+    excel_like = [a for a in atts if a.lower().endswith((".xlsx", ".xlsm", ".xls", ".et", ".csv"))]
     tag = scenes.tag_of(text, cfg, subj) or {}
     res["tag"], want = tag.get("name") or "", tag.get("as") or ""
     is_forward = False

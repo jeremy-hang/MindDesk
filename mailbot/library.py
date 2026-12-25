@@ -246,19 +246,10 @@ def get(msg_id):
         c.close()
 
 
-def _terms(q):
-    q = re.sub(r"[，。、；;,.!?！？（）()\"'“”‘’《》【】\[\]]", " ", q or "")
-    out = []
-    for w in q.split():
-        w = w.strip()
-        if len(w) >= 2 and w not in out:
-            out.append(w)
-    return out[:8]
-
-
 def search(q="", days=None, category="", sender="", limit=20, with_body=False):
-    """搜资料库：关键词可以多个（空格隔开），按命中位置打分（主题 / 概要 / 主题标签 > 事实 > 正文），新的稍微优先。"""
-    terms = _terms(q)
+    """搜资料库，AI 助理和找往来用。怎么切词、怎么算对上，和顶部搜索框是同一套（find.py）：口语字会去掉，人名、差一两个字的也认。
+    每个词都对上的排在最前面，只对上一部分的跟在后面；同样对得上的，新的靠前。"""
+    from . import engine, find
     where, args = [], []
     if days:
         where.append("time >= ?")
@@ -269,49 +260,18 @@ def search(q="", days=None, category="", sender="", limit=20, with_body=False):
     if sender:
         where.append("(sender_name LIKE ? OR sender LIKE ?)")
         args += [f"%{sender}%", f"%{sender}%"]
-    c = _conn()
-    try:
-        if terms:
-            ids = set()
-            for t in terms:
-                if len(t) >= 3:
-                    ids |= {r[0] for r in c.execute("SELECT id FROM cards_fts WHERE cards_fts MATCH ?", ('"' + t.replace('"', '') + '"',))}
-                else:                           # trigram 至少要 3 个字，两个字的词用 LIKE
-                    ids |= {r[0] for r in c.execute(
-                        "SELECT id FROM cards_fts WHERE subject LIKE ? OR summary LIKE ? OR topics LIKE ? OR facts LIKE ? OR body LIKE ?",
-                        (f"%{t}%",) * 5)}
-            if not ids:
-                return []
-            ids = list(ids)
-            rows = []
-            for i in range(0, len(ids), 500):
-                part = ids[i:i + 500]
-                sql = f"SELECT * FROM cards WHERE id IN ({','.join('?' * len(part))})" + (" AND " + " AND ".join(where) if where else "")
-                rows += c.execute(sql, part + args).fetchall()
-        else:
-            rows = c.execute("SELECT * FROM cards" + (" WHERE " + " AND ".join(where) if where else "") +
-                             " ORDER BY time DESC LIMIT ?", args + [int(limit)]).fetchall()
-    finally:
-        c.close()
-    now = dt.datetime.now()
-
-    def score(r):
-        if not terms:
-            return 0
-        low = lambda *ks: "".join(r[k] or "" for k in ks).lower()                    # 英文不分大小写，和搜的时候一样
-        head, facts, body, who = low("subject", "summary", "digest", "topics"), low("facts"), low("body"), low("sender_name")
-        s = 0.0
-        for t in map(str.lower, terms):
-            s += 3 * (t in head) + 2 * (t in facts) + 1 * (t in body) + 0.5 * (t in who)
-        try:
-            age = (now - dt.datetime.fromisoformat(r["time"][:19])).days
-        except ValueError:
-            age = 999
-        s += max(0.0, 1.5 - age / 120)                # 新的稍微优先（4 个月内）
-        if r["category"] == "low":
-            s -= 2
-        return s
-    rows = sorted(rows, key=lambda r: (score(r), r["time"]), reverse=True)[:int(limit)]
+    sql = "SELECT * FROM cards" + (" WHERE " + " AND ".join(where) if where else "") + " ORDER BY time DESC"
+    ask = find._Query(q)
+    with opened() as c:
+        rows = ask.cards(c, where, args, order="ORDER BY time DESC") if ask.terms else c.execute(sql + " LIMIT ?", args + [int(limit)]).fetchall()
+    if ask.terms:
+        now, got = dt.datetime.now(), []
+        for r in rows:
+            who = f"{r['recipients'] or ''} {r['sender_name'] or ''}" if r["category"] == "sent" else f"{engine.cn_name(r['sender_name'] or '')} {r['sender_name'] or ''} {r['sender'] or ''}"
+            s, n = ask.score([(r["subject"], 3), (who, 2.5), (f"{r['topics'] or ''} {r['digest'] or ''} {r['summary'] or ''}", 2.5), (f"{r['facts'] or ''} {r['attachments'] or ''}", 2), (r["body"], 1)])
+            if n:
+                got.append((n, s + find._fresh(r["time"], now, 180) - (1 if r["category"] == "low" else 0), r["time"], r))
+        rows = [x[3] for x in sorted(got, key=lambda x: x[:3], reverse=True)[:int(limit)]]
     return [_out(r, with_body) for r in rows]
 
 
@@ -704,6 +664,24 @@ def _fill_box(tag):
             STATUS.update(running=False, msg="")
 
 
+def _wash():
+    """以前收下的正文里混着样式代码（见 outlook.plain），洗掉，只做一次：不然搜索和 AI 读到的是一堆 margin-top。"""
+    from .outlook import plain
+    with opened() as c:
+        if _meta(c, "washed"):
+            return
+        dirty = {i: (body, plain(body)) for i, body in c.execute("SELECT id, body FROM cards WHERE body LIKE '%<%:%;%>%'")}
+        dirty = {i: new for i, (old, new) in dirty.items() if new != old}
+        c.executemany("UPDATE cards SET body=? WHERE id=?", [(t, i) for i, t in dirty.items()])
+        if dirty:                                # 索引按行号改：按邮件编号找，每封都要把整张索引翻一遍
+            at = [(dirty[i], n) for n, i in c.execute("SELECT rowid, id FROM cards_fts").fetchall() if i in dirty]
+            c.executemany("UPDATE cards_fts SET body=? WHERE rowid=?", at)
+        c.executemany("DELETE FROM cards_fts WHERE rowid=?", c.execute("SELECT rowid FROM cards_fts WHERE id NOT IN (SELECT id FROM cards)").fetchall())      # 卡片已经没了、索引还留着的
+        _meta(c, "washed", "1")
+    if dirty:
+        engine.log(f"资料库：清掉了 {len(dirty)} 封邮件正文里混进来的样式代码")
+
+
 def _background():
     """看板后台调用：先补收历史（只做一次），再分批整理。Outlook 没开时不补收。"""
     from . import mail
@@ -711,6 +689,7 @@ def _background():
         return                                   # 已经有一个在跑
     try:
         cfg = engine.load_config()
+        _wash()
         for one in accounts.loop(cfg, "资料库补收"):              # 每个邮箱各补一次，后来加的邮箱也会补
             with one as b:
                 accounts.skip_closed(b)

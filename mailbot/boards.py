@@ -19,10 +19,10 @@ import threading
 import uuid
 from urllib.parse import urlparse
 
-from . import boardshow, charts, engine, plugins, tables, reason
+from . import boardshow, charts, engine, plugins, tables, reason, sheetfile
 
 TYPES = {"metrics": "手动指标", "table": "文件", "sync": "自动同步", "web": "网页"}
-TABLE_EXT = (".xlsx", ".xlsm", ".xls", ".csv")
+TABLE_EXT = sheetfile.EXT
 MAX_BOARDS, MAX_ITEMS, MAX_ROWS, READ_ROWS, MAX_COLS, MAX_FILE = 12, 50, 200, 2000, 60, 20 * 1024 * 1024
 
 _cache = {}
@@ -480,7 +480,7 @@ def _table_metrics(headers, raw):
 
 def _read_table(b):
     """读一张表（只读）。文件没变就用缓存。"""
-    from .forward import csv_to_xlsx, fmt_cell, xls_to_xlsx
+    from .forward import fmt_cell
     path = b["path"]
     st = os.stat(path)
     if st.st_size > MAX_FILE:
@@ -491,8 +491,7 @@ def _read_table(b):
             return _cache[key][1]
     import tempfile
     with tempfile.TemporaryDirectory() as work:          # xls / csv 先转成 xlsx 再读，读完即删
-        low = path.lower()
-        src = csv_to_xlsx(path, work) if low.endswith(".csv") else xls_to_xlsx(path, work) if low.endswith(".xls") else path
+        src = sheetfile.as_xlsx(path, work)
         if not src:
             raise ValueError("读不出这个文件的内容")
         wb = tables.open_book(src)

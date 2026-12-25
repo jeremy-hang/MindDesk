@@ -78,14 +78,6 @@ def _todo_skip(body):
     return {"undo": {"todos": [{"id": t["id"], "prev": prev}], "skips": mids}, "learned": learned}
 
 
-@route("/api/lang")
-def _lang(body):
-    with engine._lock:
-        cfg = engine.load_config()
-        cfg["lang"] = body.get("lang") if re.fullmatch(r"[a-z]{2}", str(body.get("lang"))) else "zh"
-        engine.save_config(cfg)
-
-
 @route("/api/stats")
 def _stats(body):
     return {"result": flow.stats(int(body.get("days") or 30))}
@@ -920,7 +912,7 @@ def api_data():
     tv = lambda lst: [_enrich(_todo_view(t, st, now, warn), t, st, cfg, dp) for t in lst]
     from . import waits
     return {
-        "now": now.isoformat(), "ui_ver": _ui_ver(), "stale": _code_ver() != CODE_VER, "boot": BOOT, "mail_kind": mail.kind(cfg), "has_outlook": any(mail.kind(b) == "outlook" for b in accounts.each(cfg)), "boxes": [{k: b[k] for k in ("key", "account", "name", "main", "on", "error", "kind")} for b in accounts.view(cfg)] if accounts.many(cfg) else [], "ol_hold": mail.held(), "win": osutil.WIN, "lang": cfg.get("lang") or "zh", "labels": scenes.labels(cfg), "tags": [t["name"] for t in scenes.scene(cfg).get("tags") or []], "update": _new_version(), "notices": _unread(), "last_scan": st.get("last_scan"), "stats": d["stats"], "tips": _tips(st, d, now),
+        "now": now.isoformat(), "ui_ver": _ui_ver(), "stale": _code_ver() != CODE_VER, "boot": BOOT, "mail_kind": mail.kind(cfg), "has_outlook": any(mail.kind(b) == "outlook" for b in accounts.each(cfg)), "boxes": [{k: b[k] for k in ("key", "account", "name", "main", "on", "error", "kind")} for b in accounts.view(cfg)] if accounts.many(cfg) else [], "ol_hold": mail.held(), "win": osutil.WIN, "labels": scenes.labels(cfg), "tags": [t["name"] for t in scenes.scene(cfg).get("tags") or []], "update": _new_version(), "notices": _unread(), "last_scan": st.get("last_scan"), "stats": d["stats"], "tips": _tips(st, d, now),
         "alerts": tv(d["alerts"]), "forwards": tv(d["forwards"]), "mine": tv(d["mine"]),
         "approves": tv(d["approves"]), "suspected": tv(d["suspected"]), "snoozed": tv(d["snoozed"]),
         "late": [{k: r.get(k) for k in ("id", "time", "subject", "sender_name", "summary", "category")} for r in engine.late_list(st)],
@@ -1073,7 +1065,7 @@ def _box_out(c, box, days):
 
 
 def api_box_msg(mid):
-    from . import mailhtml
+    from . import compose, mailhtml
     try:
         r = mailhtml.sanitize(mail.read_html(str(int(mid))))
     except Exception:
@@ -1083,7 +1075,7 @@ def api_box_msg(mid):
             raise
         import html
         return {"html": html.escape(old["body"]).replace("\n", "<br>"), "quote": "", "saved": True}
-    return {"html": r["html"][:150000], "quote": r["quote"][:150000]}
+    return {"html": mailhtml.clip(r["html"], compose.SHOW_MAX), "quote": mailhtml.clip(r["quote"], compose.SHOW_MAX)}
 
 
 def _bg(fn, *a, **kw):
@@ -1378,14 +1370,6 @@ def _p_mail_look(body):
         raise ValueError("找不到这封邮件")
     text, look = recall.text_of(c["id"])
     return {"result": {"subject": c["subject"], "time": c["time"], "sender": "我" if c["category"] == "sent" else engine.cn_name(c["sender"]), "to": c["to"], "html": markup.to_html(text, look)}}
-
-
-@route("/api/mail/render")
-def _p_mail_render(body):
-    """正文发出去是什么样子。"""
-    from . import markup
-    look = body.get("look") if isinstance(body.get("look"), dict) else None
-    return {"result": markup.to_html(str(body.get("body") or "")[:100000], markup.clean_style(look))}
 
 
 @route("/api/newmail/upload")
@@ -2142,15 +2126,8 @@ class H(BaseHTTPRequestHandler):
             ext = path.rsplit(".", 1)[1]
             text = plugins.asset(ext)
             return self._send(200, mail.wording(text) if ext == "js" else text, ("text/javascript" if ext == "js" else "text/css") + "; charset=utf-8")
-        if path in ("/static/faq.md", "/static/faq.en.md"):        # 常见问题：应用里和 GitHub 上看的是同一份
+        if path == "/static/faq.md":        # 常见问题：应用里和 GitHub 上看的是同一份
             with open(os.path.join(STATIC, os.path.basename(path)), encoding="utf-8") as f:
-                return self._send(200, f.read(), "text/plain; charset=utf-8")
-        m = re.fullmatch(r"/static/lang/([a-z]{2})\.txt", path)
-        if m:
-            fp = os.path.join(STATIC, "lang", m.group(1) + ".txt")
-            if not os.path.isfile(fp):
-                return self._send(404, {"error": "not found"})
-            with open(fp, encoding="utf-8") as f:
                 return self._send(200, f.read(), "text/plain; charset=utf-8")
         m = re.fullmatch(r"/static/([a-z0-9_-]+)\.(css|js)", path)        # 只放行 static 目录下的样式和脚本，文件名白名单字符，防止 ../ 越界
         if m:

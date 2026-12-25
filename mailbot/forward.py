@@ -6,9 +6,10 @@ import json
 import os
 import re
 import shutil
+import tempfile
 import threading
 
-from . import accounts, engine, llm, mail, osutil, memory, quote, splitrules, tables, writer, reason, signs
+from . import accounts, engine, llm, mail, osutil, memory, quote, splitrules, tables, writer, reason, sheetfile, signs
 from .analyzer import clean_subject, real_attachments, strip_quoted
 from .splitter import ALL_REGIONS, IGNORE, SPLIT_VERSION, SUMMARY_RE, Matcher, column_values, norm_prov, split_excel
 
@@ -27,7 +28,7 @@ PREPS_MAX = 30
 
 IMG = (".png", ".jpg", ".jpeg", ".gif", ".bmp")
 PACKED = (".zip", ".rar", ".7z", ".tar", ".gz", ".tgz")
-HELD_DATA = IMG + (".xls", ".csv", ".et") + PACKED
+HELD_DATA = IMG + PACKED
 
 
 def split_cached(path, provs, out_dir, opts):
@@ -75,10 +76,26 @@ def _save_new(wb, out, path):
     tmp = out + ".tmp.xlsx"                                          # 转到一半关机，也不会留下半截文件被当成转好的
     wb.save(tmp)
     osutil.replace(tmp, out)
+    return _mark(path, out)
+
+
+def _mark(path, out):
     f, want = _src(path, out)
     with open(f, "w", encoding="utf-8") as fh:
         fh.write(want)
     return out
+
+
+_NUM = re.compile(r"^-?(\d+|\d{1,3}(,\d{3})+)(\.\d+)?$")
+
+
+def as_number(v):
+    """文字里写的数字变成真的数字。带前导 0 的编码、超过 15 位的长号码保持文字。"""
+    t = v.strip()
+    if _NUM.match(t) and not (len(t.lstrip("-")) > 1 and t.lstrip("-")[0] == "0" and t.lstrip("-")[1] != ".") and len(t.replace(",", "")) < 16:
+        f = float(t.replace(",", ""))
+        return int(f) if f.is_integer() and "." not in t else f
+    return v
 
 
 def csv_to_xlsx(path, out_dir):
@@ -90,7 +107,7 @@ def csv_to_xlsx(path, out_dir):
     with open(path, "rb") as fh:
         raw = fh.read()
     text = None
-    for enc in ("utf-8-sig", "gb18030"):
+    for enc in ("utf-16",) if raw[:2] in (b"\xff\xfe", b"\xfe\xff") else ("utf-8-sig", "gb18030"):
         try:
             text = raw.decode(enc)
             break
@@ -102,23 +119,12 @@ def csv_to_xlsx(path, out_dir):
         dialect = csv.Sniffer().sniff(text[:4096], delimiters=",\t;|")
     except csv.Error:
         dialect = csv.excel
-    num = re.compile(r"^-?(\d+|\d{1,3}(,\d{3})+)(\.\d+)?$")
-
-    def conv(v):
-        t = v.strip()
-        if num.match(t) and not (len(t) > 1 and t[0] == "0" and t[1] != ".") and len(t.replace(",", "")) < 16:
-            try:
-                f = float(t.replace(",", ""))
-                return int(f) if f.is_integer() and "." not in t else f
-            except ValueError:
-                pass
-        return v
     wb = openpyxl.Workbook()
     ws = wb.active
     ws.title = "Sheet1"
     import io
     for row in csv.reader(io.StringIO(text), dialect):
-        ws.append([conv(v) for v in row])
+        ws.append([as_number(v) for v in row])
     os.makedirs(out_dir, exist_ok=True)
     return _save_new(wb, out, path)
 
@@ -359,10 +365,8 @@ def people_by_role(p, t, role, cfg):
 def _foreign_rows(f, owner, prov_cfg, work, cfg):
     """整份发给某个对象之前，核对表格里有没有别人的数据。返回出现的其他对象名。"""
     t0 = prov_cfg[owner]
-    if f.lower().endswith((".xls", ".csv")):
-        f = (xls_to_xlsx if f.lower().endswith(".xls") else csv_to_xlsx)(f, os.path.join(work, "核对"))
-        if not f:
-            raise ValueError("转换失败")
+    if sheetfile.is_table(f):
+        f = sheetfile.as_xlsx(f, os.path.join(work, "核对"))
     if not f.lower().endswith((".xlsx", ".xlsm")) or not (t0.get("region") or t0.get("kind") == "person"):
         return []                                          # 部门、客户这类分组的文件里有多个地区是正常的
     r = split_cached(f, list(prov_cfg.values()), os.path.join(work, "核对"), {})
@@ -520,6 +524,17 @@ def prepare(msg_id, groups=None, split_opts=None, rec=None):
             add_obj(n, (saved.get("to") or {}).get(n))
         return run() if names else r
 
+    packs = {}                                            # 压缩包：里面的表取出来一起拆，包本身不附
+    for f in [f for f in files if f.lower().endswith(PACKED)]:
+        base = os.path.basename(f)
+        if base in chosen or file_owner(base, prov_cfg)[0]:                         # 整包就是给某个人的，原样给
+            continue
+        got, rest, packs[base] = sheetfile.unzip(f, os.path.join(work, "转换", "包" + hashlib.md5(base.encode()).hexdigest()[:6]))
+        got = [x for x in got if os.path.basename(x) not in {os.path.basename(y) for y in files}]
+        if got:
+            files = [x for x in files if x != f] + got
+            notes.append(f"{base} 是压缩包，已取出里面的 {len(got)} 张表来拆。" + (f"别的 {len(rest)} 个文件没有附上：{'、'.join(rest[:4])}{'等' if len(rest) > 4 else ''}，需要的话请自己加。" if rest else "")
+                         + (f"{packs[base]}。" if packs[base] else ""))
     owners = file_owners([os.path.basename(f) for f in files], prov_cfg)
     owned = [(b, o) for b, (o, _) in owners.items() if o]
     failed = {}                                           # 打不开的文件：为什么
@@ -541,26 +556,19 @@ def prepare(msg_id, groups=None, split_opts=None, rec=None):
             continue
         src = f
         low = base.lower()
-        if low.endswith(".xls"):
-            ready = os.path.join(work, "转换", os.path.splitext(base)[0] + ".xlsx")
+        if sheetfile.is_table(base):                          # 按实际内容认格式：假的 .xls、改错扩展名的、.et、CSV 都转成 .xlsx
             try:
-                conv = ready if os.path.exists(ready) and os.path.getmtime(ready) >= os.path.getmtime(f) else \
-                    xls_to_xlsx(f, os.path.join(work, "转换"))
+                conv = sheetfile.as_xlsx(f, os.path.join(work, "转换"))
             except Exception as e:
                 conv, failed[base] = None, reason.why(e).rstrip("。")
-            if conv:
-                notes.append(f"{base} 是旧版 .xls，已自动转成 .xlsx 再拆分（保留了原来的字体、颜色、边框、合并单元格和列宽）。")
+            if conv and conv != f:
+                notes.append(f"{base} {sheetfile.how(f)}。")
                 f, base, low = conv, os.path.basename(conv), conv.lower()
-        if low.endswith(".csv"):
-            ready = os.path.join(work, "转换", os.path.splitext(base)[0] + ".xlsx")
-            try:
-                conv = ready if os.path.exists(ready) and os.path.getmtime(ready) >= os.path.getmtime(f) else \
-                    csv_to_xlsx(f, os.path.join(work, "转换"))
-            except Exception as e:
-                conv, failed[base] = None, reason.why(e).rstrip("。")
-            if conv:
-                notes.append(f"{base} 是 CSV，已转成 .xlsx 再拆分。")
-                f, base, low = conv, os.path.basename(conv), conv.lower()
+            elif not conv:
+                held.append(base)
+                loose.append((base, src))
+                notes.append(f"{base} 没有拆成，默认不附上。原因：{failed[base]}。")
+                continue
         if low.endswith((".xlsx", ".xlsm")):
             user_opts = split_opts.get(base) or {}
             fkey = file_key(base)
@@ -627,8 +635,8 @@ def prepare(msg_id, groups=None, split_opts=None, rec=None):
         elif low.endswith(HELD_DATA):
             held.append(os.path.basename(src))
             loose.append((os.path.basename(src), src))
-            kind = "图片" if low.endswith(IMG) else "压缩包" if low.endswith(PACKED) else "无法自动拆分的表格"
-            notes.append(f"{base} 没有拆成，默认不附上。原因：{failed[base]}。" if base in failed else f"{base} 是{kind}，可能含有所有人的数据，默认不附上。")
+            kind = "图片" if low.endswith(IMG) else "压缩包" + (f"（{packs[base]}）" if packs.get(base) else "")
+            notes.append(f"{base} 是{kind}，可能含有所有人的数据，默认不附上。")
         elif hit_names:                                   # 文件名里写着好几个对象，或别人负责的地区：不能发给每个人
             held.append(os.path.basename(src))
             loose.append((os.path.basename(src), src))
@@ -914,17 +922,19 @@ def file_preview(msg_id, name, group=None, max_rows=300, max_cols=40, draft=Fals
 
 
 def preview_path(path, name, max_rows=300, max_cols=40, want=()):
-    low = path.lower()
-    if low.endswith(".csv"):
-        import csv
-        with open(path, encoding="utf-8-sig", errors="ignore") as f:
-            rows = [{"r": i + 1, "h": False, "c": r[:max_cols]} for i, r in zip(range(max_rows), csv.reader(f))]
-        return {"name": name, "sheets": [{"name": "Sheet1", "rows": rows, "total": len(rows), "truncated": False, "hcols": []}]}
-    if not low.endswith((".xlsx", ".xlsm")):
+    if not sheetfile.is_table(path):
         return {"name": name, "sheets": [], "unsupported": True}
+    if sheetfile.kind(path) != "xlsx" or not path.lower().endswith(sheetfile.NEW):
+        with tempfile.TemporaryDirectory() as tmp:            # 旧版、CSV、网页导出的：转成新的再看，看完即删
+            new = sheetfile.as_xlsx(path, tmp)
+            if new != path:
+                return preview_path(new, name, max_rows, max_cols, want)
     from .splitter import sheet_meta
-    meta = sheet_meta(path)["sheets"]
-    wb = tables.open_book(path)
+    try:
+        meta = sheet_meta(path)["sheets"]
+        wb = tables.open_book(path)
+    except Exception as e:
+        raise ValueError(reason.of_file(path, e)) from e
     sheets = []
     for ws in wb.worksheets:
         if ws.sheet_state != "visible":

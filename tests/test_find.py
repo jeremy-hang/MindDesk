@@ -98,5 +98,28 @@ class 搜索框界面(unittest.TestCase):
             self.assertIn(n, names)
 
 
+class 粗筛不漏(unittest.TestCase):
+    """几万封邮件时先在资料库里粗筛一遍再细算。粗筛只许多、不许少：结果必须和一张张全看过的一模一样。"""
+
+    def test_和全看一遍的结果一样(self):
+        import random
+        rnd = random.Random(5)
+        words = ["场地", "租赁", "合同", "季度", "返点", "奖励", "项目", "进展", "通报", "Budget", "AI", "v2.5", "2026", "审批"]
+        some = lambda n: "".join(rnd.choice(words) + rnd.choice(["", " ", "，"]) for _ in range(n))
+        cards = [{"id": f"f{i}", "time": T(i % 90), "subject": some(3), "sender": rnd.choice(["su@x.cn", "Wang@X.cn"]), "sender_name": rnd.choice(["苏 晴(苏晴-行政部)", "Wang Er(王二)", "赵小明"]),
+                  "recipients": ["郑七"] if i % 5 == 0 else [], "category": "sent" if i % 5 == 0 else "fyi", "summary": some(2), "facts": [some(1)], "topics": [some(1)],
+                  "attachments": [rnd.choice(['报价"终稿".xlsx', "清单\\\\旧.pdf", "Ａ计划.docx"])], "body": some(12)} for i in range(300)]
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(library, "DB", os.path.join(d, "l.db")), mock.patch.object(library, "_ready", False), mock.patch.object(engine, "load_state", lambda: {}), \
+                mock.patch.object(engine, "load_config", lambda: {}), mock.patch.object(engine, "DATA", d), mock.patch.object(agenda, "_cache", []):
+            library.add(cards)
+            all_ = lambda q, c, where=(), args=(), cols="*", order="": c.execute(f"SELECT {cols} FROM cards {'WHERE ' + ' AND '.join(where) if where else ''} {order}", list(args)).fetchall()
+            for q in ["苏晴 合同", "王二发的季度返点奖励", "budget", "租赁合同审批", "报价终稿", "ａ计划", "v2.5", "场地租赁奖励", "赵小明 项目进展通报", "郑七", "旧.pdf", "没有的东西"]:
+                got = find.find(q)["groups"], library.search(q, limit=50), library.search(q, days=30, category="fyi")
+                with mock.patch.object(find._Query, "cards", all_):
+                    want = find.find(q)["groups"], library.search(q, limit=50), library.search(q, days=30, category="fyi")
+                self.assertEqual(got, want, q)
+                self.assertEqual(bool(got[1]), q != "没有的东西", q)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -105,6 +105,15 @@ def _ctl(s):
     return _CTL.sub("", s or "")
 
 
+# Mac 版 Outlook 把网页转成纯文字时，会把一些标签的样式当成字留在里面：<color: rgb(5, 99, 193); margin-top: 0px;>
+_CSS = re.compile(r"<(?:\s*(?:color|background(?:-color)?|(?:margin|padding|font|line|text|border|letter|word|white|mso)(?:-[a-z-]+)?)\s*:[^<>;\n]*;?)+\s*>", re.I)
+
+
+def plain(s):
+    """Outlook 给的纯文字正文：去掉控制字符和混进来的样式代码。"""
+    return _CSS.sub("", _ctl(s))
+
+
 def _parse(raw):
     msgs = []
     if not raw.strip():
@@ -137,7 +146,7 @@ def _parse(raw):
             "replied": len(fl) > 1 and fl[1] == "true",
             "forwarded": len(fl) > 2 and fl[2] == "true",
             "conversation": conv,
-            "body": _ctl(clean(body).replace("\r", "\n").replace(FS, " ")),
+            "body": plain(clean(body).replace("\r", "\n").replace(FS, " ")),
         })
     return msgs
 
@@ -587,7 +596,7 @@ end tell
 def read_body(msg_id: str, max_len: int = 6000) -> str:
     """读取一封邮件的纯文本正文（只读）。"""
     txt = _osa(f'tell application "Microsoft Outlook" to return plain text content of message id {int(msg_id)}', timeout=60)
-    return txt.replace("\r", "\n")[:max_len]
+    return plain(txt.replace("\r", "\n"))[:max_len]
 
 
 def read_html(msg_id: str) -> str:

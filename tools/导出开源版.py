@@ -11,7 +11,7 @@ import subprocess
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-FILES = ["run.py", "requirements.txt", "README.md", "README.en.md", "CHANGELOG.md", "CONTRIBUTING.md", "LICENSE", "使用说明.md", "启动MindDesk.command", "启动MindDesk.bat", "卸载MindDesk.command", "卸载MindDesk.bat", ".gitignore", ".gitattributes"]
+FILES = ["run.py", "requirements.txt", "README.md", "CHANGELOG.md", "CONTRIBUTING.md", "LICENSE", "使用说明.md", "启动MindDesk.command", "启动MindDesk.bat", "卸载MindDesk.command", "卸载MindDesk.bat", ".gitignore", ".gitattributes"]
 sys.path.insert(0, ROOT)
 from mailbot.engine import CONFIG, STATE  # noqa: E402  数据可能换过位置，不能只看程序文件夹
 

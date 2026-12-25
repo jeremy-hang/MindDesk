@@ -12,7 +12,7 @@
 import datetime as dt
 import re
 
-from . import dates, engine
+from . import dates, engine, sheetfile
 from .analyzer import clean_subject
 
 def _norm(s):
@@ -91,7 +91,7 @@ AS_IS = re.compile(r"^\W*(?:[^，。,\n]{0,12}[，,：:\s])?(?:没有?(?:变化|
 
 
 def tables_in(files):
-    return [f for f in files or [] if str(f).lower().endswith((".xlsx", ".xlsm", ".xls", ".csv"))]
+    return [f for f in files or [] if sheetfile.is_table(f)]
 
 
 def got_in(p, m, by=""):

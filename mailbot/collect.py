@@ -15,22 +15,16 @@ import os
 import re
 import shutil
 
-from . import engine, mail, osutil, reason
+from . import engine, mail, osutil, reason, sheetfile
 from .analyzer import clean_subject
 
 openpyxl = osutil.lazy("openpyxl")
 
-TABLE_EXT = (".xlsx", ".xlsm", ".xls", ".csv")
+TABLE_EXT = sheetfile.EXT
 
 
 def _to_xlsx(path, work):
-    from .forward import csv_to_xlsx, xls_to_xlsx
-    low = path.lower()
-    if low.endswith(".xls"):
-        return xls_to_xlsx(path, os.path.join(work, "转换"))
-    if low.endswith(".csv"):
-        return csv_to_xlsx(path, os.path.join(work, "转换"))
-    return path
+    return sheetfile.as_xlsx(path, os.path.join(work, "转换"))
 
 
 def _copy_cell(src, dst):
@@ -111,7 +105,7 @@ def _master(w, sent):
     import glob
     names = [os.path.splitext(os.path.basename(f))[0] for fs in sent.values() for f in fs]
     best = None
-    for f in sorted(glob.glob(_dir(w["msg_id"], "原件", "*.xls*")) + glob.glob(_dir(w["msg_id"], "转换", "*.xlsx"))):
+    for f in sorted(glob.glob(_dir(w["msg_id"], "原件", "*.xls*")) + glob.glob(_dir(w["msg_id"], "转换", "*.xlsx")) + glob.glob(_dir(w["msg_id"], "转换", "包*", "*.xlsx"))):
         stem = os.path.splitext(os.path.basename(f))[0]
         stem = re.sub(r"\s*-?\s*拆分版\s*", "", stem).strip(" -_") or stem
         n = sum(1 for x in names if x.startswith(stem))

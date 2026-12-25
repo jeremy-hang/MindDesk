@@ -138,11 +138,19 @@ def _tidy(s):
     return s.strip()
 
 
-def sanitize(raw, max_len=200000):
+def clip(s, most):
+    """太长的只显示前面一段：在一行或一段的末尾断开，并写明后面还有，不能悄悄少一截。"""
+    if len(s) <= most:
+        return s
+    ends = [m.end() for m in re.finditer(r"</(?:tr|p|div|li|table)>|<br>", s[:most])]
+    return s[:ends[-1] if ends else s.rfind("<", 0, most)] + '</table><p><b>（这封邮件太长，后面的没有显示，请在邮箱里打开看全文）</b></p>'
+
+
+def sanitize(raw, max_len=markup.TOO_LONG):
     """返回 {"html": 这一封, "quote": 历史邮件（可能为空）}。"""
     p = _San()
     try:
-        p.feed((raw or "")[:max_len])
+        p.feed(markup.bare(raw)[:max_len])
         p.close()
     except Exception:
         pass

@@ -14,8 +14,6 @@
 [![Python](https://img.shields.io/badge/Python-3.9%2B-3776ab)](requirements.txt)
 [![数据不出本机](https://img.shields.io/badge/%E6%95%B0%E6%8D%AE-%E4%B8%8D%E5%87%BA%E6%9C%AC%E6%9C%BA-0891b2)](#安全设计)
 
-中文 | [English](README.en.md)
-
 [开始使用](#开始使用) · [核心能力](#核心能力) · [安全设计](#安全设计) · [使用说明](使用说明.md) · [更新记录](CHANGELOG.md)
 
 </div>
@@ -128,8 +126,7 @@ Claude，以及任何 OpenAI 兼容接口：DeepSeek、通义千问、豆包、K
 ## 技术说明
 
 - 后台是 Python 标准库写的本地服务，页面是原生 JavaScript，不依赖任何前端框架和云服务，依赖只有读写 Excel、PDF 的几个库
-- 界面支持中文和英文，翻译放在一个文本词库里，加一种语言只需要复制一份翻译
-- 场景包、语言、数据来源、邮箱都可以扩展，见 [怎么扩展](docs/扩展.md)
+- 场景包、数据来源、邮箱都可以扩展，见 [怎么扩展](docs/扩展.md)
 - 每次提交都在 Windows 和 macOS 上运行 400 多项自动测试，覆盖识别、拆分、安全边界和隐私检查
 
 ## 参与

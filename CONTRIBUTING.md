@@ -1,6 +1,6 @@
-# 参与开发 / Contributing
+# 参与开发
 
-English issues and pull requests are welcome. Run `python3 run.py check` before you send one, and never include real mail, names or keys.
+提交前先运行 `python3 run.py check`；不要带上真实的邮件、姓名和密钥。
 
 ## 开始
 
@@ -34,4 +34,4 @@ python3 run.py check
 2. 推送 `v1.2.0` 这样的标签，GitHub 会自动检查、打包 Windows 免安装版，并建一个 Release 草稿
 3. 看过草稿没问题再公开
 
-怎么做场景包、语言、数据来源和邮箱接入，看 [docs/扩展.md](docs/扩展.md)。
+怎么做场景包、数据来源和邮箱接入，看 [docs/扩展.md](docs/扩展.md)。

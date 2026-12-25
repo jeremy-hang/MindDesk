@@ -6,7 +6,7 @@ import copy
 # 新加一个由程序写入的配置项，要放进这里；设置页自己编辑的放进 SETTINGS_KEYS。检查会核对两边都没漏。
 SERVER_KEYS = ("directory", "groups", "all_regions", "group_merge", "relay_cc_default", "split_memory",
                "boxes", "boxes_gone", "box_first", "box_name", "setup_done", "allow_send_after_confirm", "allow_auto_send", "learned_rules", "boards", "home", "sent_folder_id", "calendar_id", "account",
-               "mail", "switch_from", "update", "scene", "tpl_by_scene", "lang", "signature_name", "signature_text",
+               "mail", "switch_from", "update", "scene", "tpl_by_scene", "signature_name", "signature_text",
                "auto_rules", "auto_ignored", "regulars", "scene_ai", "autostart", "labels_asked")
 SETTINGS_KEYS = ("ai", "my_role", "reply_templates", "low_priority_subjects", "summary_mail", "meeting_sync")
 
@@ -54,7 +54,6 @@ DEFAULT_CONFIG = {
     "home": {"tips": True, "agenda": True, "list": True, "guide": True, "layout": None},   # 工作台显示哪些卡片、放在哪（看板卡片在各看板里开关；layout 为空用默认排法）
     "boards": [],                 # 数据与应用：使用者自己添加，默认没有（见 boards.py）
     "split_memory": {"values": {}, "cols": {}},
-    "lang": "zh",                 # 界面语言；不是中文时，AI 说话也用这种语言
     "scene": {},                  # 场景包：自己的分类、词语、叫法（见 scenes.py）
     "update": {"repo": "", "auto": True},      # 版本更新（见 update.py）
     "learned_rules": [],          # 从你的修改中学到的「发件人 + 主题规律 → 分类」

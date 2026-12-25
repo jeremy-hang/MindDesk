@@ -80,9 +80,6 @@ def _post_once(url, headers, payload, timeout):
 
 def chat(ai: dict, messages: list, tools: list = None, max_tokens: int = 2000, temperature: float = 0.2, effort: str = None) -> dict:
     """返回 {"content": str, "tool_calls": [{"id", "name", "arguments": dict}]}"""
-    if ai.get("lang") not in (None, "", "zh"):              # 界面不是中文：AI 说给用户听的话也换语言；JSON 的字段名和固定取值不能变
-        messages = [{"role": "system", "content": f"Write everything the user will read in this language: {ai['lang']}. For email text, use the language of the email thread unless the user asks "
-                     "otherwise. Keep JSON keys and the fixed option values exactly as specified below."}] + messages
     base = ai["base_url"].rstrip("/")
     timeout = max(int(ai.get("timeout", 60) or 60), 300)   # 推理型模型想一想再写，常超过 1 分钟；字数给得多，等得也久一点
     if ai.get("api_type") == "anthropic":

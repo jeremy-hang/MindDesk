@@ -260,7 +260,8 @@ class 别的(unittest.TestCase):
         library.add([c("k1", "别的事", "顺带提了一句 budget 的安排"), c("k2", "BUDGET 初稿", "见附件")])
         library.add([c("k2", "BUDGET 终稿", "见附件")])
         self.assertEqual([x["subject"] for x in library.search("budget")], ["BUDGET 终稿", "别的事"])
-        self.assertEqual(library.search("初稿 见附件x"), [])
+        self.assertEqual(library.search("初稿"), [])                                      # 改写以前的标题搜不到了
+        self.assertEqual([x["subject"] for x in library.search("终稿 budget")], ["BUDGET 终稿", "别的事"])      # 每个词都对上的在前，只对上一个的在后
         with library.opened() as db:
             self.assertEqual(db.execute("SELECT COUNT(*) FROM cards_fts WHERE id='k2'").fetchone()[0], 1)
 

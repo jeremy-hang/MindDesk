@@ -64,7 +64,7 @@ class 原因说清楚(unittest.TestCase):
         self.assertIn("是空的", why("空.xlsx", b""))
         self.assertIn("只传了一半", why("半.xlsx", good[:len(good) // 2]))
         self.assertIn("加了密码", why("密.xlsx", ole + "EncryptedPackage".encode("utf-16-le")))
-        self.assertIn("旧版 .xls", why("改名.xlsx", ole))
+        self.assertIn("可能加了密码", why("打不开.xlsx", ole))              # 只是改了扩展名的会自动转，见 sheetfile；到这里的是真打不开
         for n in ("导出.xls", "导出.xlsx"):
             self.assertIn("其实是网页", why(n, b"\xef\xbb\xbf<html><table><tr><td>1</td></tr></table></html>"))
 

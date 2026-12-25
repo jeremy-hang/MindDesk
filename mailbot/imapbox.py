@@ -34,6 +34,7 @@ from html.parser import HTMLParser
 
 from . import osutil, reason
 from .osutil import notify  # noqa: F401  统一接口的一部分
+from .markup import bare
 from .outlook import SafetyViolation
 
 # 名称、IMAP、端口、SMTP、端口、怎么拿密码
@@ -484,9 +485,9 @@ class _Text(HTMLParser):
             self.out.append(re.sub(r"\s+", " ", d))
 
 
-def html_text(h):
+def html_text(h, old=False):
     p = _Text()
-    p.feed(h or "")
+    p.feed((h or "") if old else bare(h))
     p.close()
     t = "".join(p.out).replace("\xa0", " ")
     t = re.sub(r"\n[ \t]+\n", "\n\n", re.sub(r"[ ]+\n", "\n", t))
@@ -520,6 +521,11 @@ def _db(account=None):
         if not c.execute("SELECT 1 FROM sqlite_sequence WHERE name='msgs'").fetchone():
             c.execute("INSERT INTO sqlite_sequence(name, seq) VALUES('msgs', ?)", (base(acc),))
             c.execute("INSERT INTO sqlite_sequence(name, seq) VALUES('events', ?)", (base(acc),))
+        if not c.execute("SELECT 1 FROM meta WHERE k='whole'").fetchone():        # 以前收的 Word 邮件，正文可能少了一大段（见 markup.bare）：按存着的网页格式重新取一遍，只做一次
+            for r in c.execute("SELECT id, body, html FROM msgs WHERE html LIKE '%<![endif]-->%'").fetchall():
+                if r["body"] == html_text(r["html"], old=True):
+                    c.execute("UPDATE msgs SET body=? WHERE id=?", (html_text(r["html"]), r["id"]))
+            c.execute("INSERT INTO meta(k, v) VALUES('whole', '1')")
         c.commit()
         try:
             os.chmod(p, 0o600)

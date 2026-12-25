@@ -166,26 +166,6 @@ class 场景包(unittest.TestCase):
         self.assertEqual(go("新品", "fyi", sender="ad@x.cn")[0], "low")
         self.assertIn("低优先级的发件人", seen["p"])
 
-    def test_英文词库_数字占位对得上(self):
-        p = os.path.join(os.path.dirname(mail.__file__), "static", "lang", "en.txt")
-        with open(p, encoding="utf-8") as f:
-            rows = [x.rstrip("\n").split(" = ", 1) for x in f if " = " in x and not x.startswith("# 界面")]
-        self.assertGreater(len(rows), 400)
-        for k, v in rows:
-            self.assertFalse(set("一二三四五六七八九十") & set(v.replace("【】", "")), v)
-            self.assertLessEqual(v.count("#"), k.count("#"), k)
-            self.assertEqual(v.count("*"), k.count("*"), k)
-        self.assertEqual(len(rows), len({k for k, _ in rows}), [k for k in {k for k, _ in rows} if [x for x, _ in rows].count(k) > 1])
-
-    def test_常见问题_中英文条目对得上(self):
-        d = os.path.join(os.path.dirname(mail.__file__), "static")
-        heads = []
-        for n in ("faq.md", "faq.en.md"):
-            with open(os.path.join(d, n), encoding="utf-8") as f:
-                heads.append([x.split(" ")[0] for x in f if x.startswith("#")])
-        self.assertEqual(*heads)
-        self.assertGreater(heads[0].count("###"), 8)
-
     def test_设置每一块都归了组(self):
         import re
         with open(os.path.join(os.path.dirname(mail.__file__), "static", "app.js"), encoding="utf-8") as f:

@@ -11,7 +11,6 @@ import re
 from html.parser import HTMLParser
 
 FONT = '"PingFang SC","Microsoft YaHei",微软雅黑,sans-serif'
-MARKS = (("**", "b"), ("==", "hl"), ("%%", "red"))
 HOWTO = """正文的格式写法（平常的邮件不用，照以前的格式写、或内容多要分层时才用）：**加粗**；==标黄==；%%标红%%；行首「## 」是小标题；行首每两个空格往里缩一级；
 表格写成 | 列 | 列 |，一行一条，第一行是表头，不要写 |---| 这一行。除此之外不用别的 Markdown 符号；项目符号照原来的样子写（➢ ● 1. 一、 这些）。"""
 
@@ -130,6 +129,17 @@ def plain(text):
 
 
 # ---------------- 邮件 HTML → 文字 ----------------
+TOO_LONG = 5_000_000         # 正文带大表格的邮件，网页格式常有一百多万字符；这里只防极端情况
+_NOTE = re.compile(r"(?is)(<style\b[^>]*>.*?</style\s*>)|<!--(?:-?>|.*?--!?>)|<![^>]*>")
+
+
+def bare(raw):
+    """去掉网页里的注释和 Word 的条件标记，和浏览器的规则一样：<!-- 到 --> 是注释，别的 <!…> 到第一个 > 为止。
+    凡是要解析邮件网页的地方都先过这一步：Python 自带的解析器遇到落单的 <![endif]-->，会一直吞到下一个 ]>，
+    Word 写的信里只要有编号，前面的正文就整段没了。样式表里的注释不动。"""
+    return _NOTE.sub(lambda m: m[1] or "", raw or "")
+
+
 _YELLOW = re.compile(r"yellow|lime|aqua|cyan|turquoise|fuchsia|#(?:ff0|ffff[0-9a-f]{2}|fff2cc|ffe699|ffd966|ffc000|0ff|00ffff|0f0|00ff00)\b", re.I)
 
 
@@ -359,10 +369,10 @@ def _line(l):
 
 def from_html(raw):
     """返回 (正文文字, 样子)。样子：font 字体、size 字号、hl 标色、head_bg 小标题底色、th_bg / th_ink 表头颜色。读不出的就没有。"""
-    raw = re.sub(r"(?is)<!--.*?-->", "", re.sub(r"(?i)<!\[if[^\]]*\]>|<!\[endif\]>", "", raw or ""))
+    raw = bare(raw)
     p = _Read()
     try:
-        p.feed(raw[:600000])
+        p.feed(raw[:TOO_LONG])
         p.close()
         p._flush()
     except Exception:

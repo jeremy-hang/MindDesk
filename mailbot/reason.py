@@ -80,7 +80,7 @@ def of_file(path, e):
     if head.lstrip()[:200].lower().startswith((b"<html", b"<!doctype", b"<table", b"<?xml", b"\xef\xbb\xbf<")):
         return "这个文件其实是网页，只是名字写成了表格（有些系统导出来就是这样）。用 Excel 打开后另存为 .xlsx 再试"
     if head[:4] == b"\xd0\xcf\x11\xe0" and path.lower().endswith((".xlsx", ".xlsm")):
-        return "这个文件其实是旧版 .xls，只是改了扩展名。用 Excel 打开后另存为 .xlsx 再试"
+        return "这个文件打不开：可能加了密码，或者没传完整。用 Excel 打开后另存为 .xlsx 再试"
     if head[:2] == b"PK" and path.lower().endswith((".xlsx", ".xlsm")) and type(e).__name__ == "BadZipFile":
         return "这个文件只传了一半，后面的内容缺了。请重新下载或让对方重发"
     return why(e)
