@@ -70,13 +70,13 @@ with open(engine.POINTER, "w", encoding="utf-8") as _f:
 
 
 def _finish_first(call):
-    """每一项检查做完，先等后台「和上期比」也做完，再收拾现场：不然它会写进下一项的数据，或者在假邮箱撤掉以后去找真的 Outlook。"""
+    """每一项检查做完，先等后台的同步和「和上期比」也做完，再收拾现场：不然它会写进下一项的数据，或者在假邮箱撤掉以后去找真的 Outlook。"""
     def go(self, method):
         try:
             return call(self, method)
         finally:
             for t in threading.enumerate():
-                if t.name == "changes":
+                if t.name in ("changes", "sync"):
                     t.join(30)
     return go
 

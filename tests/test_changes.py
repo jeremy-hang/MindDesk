@@ -55,7 +55,7 @@ class 表格(unittest.TestCase):
     def test_只换了顺序_插了序号列_日期写成文字_都算没变(self):
         new = rows()
         random.Random(3).shuffle(new)
-        new = [[i + 1, f"{r[0]:%Y/%-m/%-d} 0:00:00"] + r[1:] for i, r in enumerate(new)]
+        new = [[i + 1, f"{r[0].year}/{r[0].month}/{r[0].day} 0:00:00"] + r[1:] for i, r in enumerate(new)]
         s = self.one([HEAD] + rows(), [["序号"] + HEAD] + new)
         self.assertEqual((s["n_add"], s["n_del"], s["n"], s["cols"]), (0, 0, 0, []))
 

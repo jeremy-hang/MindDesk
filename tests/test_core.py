@@ -639,6 +639,16 @@ class 后台写和停在原处(unittest.TestCase):
                     bad = [i for i, x in enumerate(f, 1) if re.search(r":%[^{}\"']*[^\x00-\x7f{}\"'][^{}\"']*\}|strftime\([^)]*[^\x00-\x7f]", x)]
                 self.assertEqual(bad, [], n)
 
+    def test_日期格式里不能用去掉前导零的写法(self):
+        """%-m、%-d 只有 Mac 认，Windows 直接报错：写成 f"{d.month}月{d.day}日"。检查脚本也要在 Windows 上跑，一起查"""
+        import re
+        for d in (os.path.join(ROOT, "mailbot"), os.path.join(ROOT, "tests"), os.path.join(ROOT, "tools"), ROOT):
+            for n in os.listdir(d):
+                if n.endswith(".py"):
+                    with open(os.path.join(d, n), encoding="utf-8") as f:
+                        bad = [i for i, x in enumerate(f, 1) if re.search(r"(?::|strftime\([\"'])[^{}\"']*%[-#][a-zA-Z]", x)]
+                    self.assertEqual(bad, [], n)
+
     def test_有新版本会亮小红点_每个版本只弹一次通知(self):
         from mailbot import osutil, update
         cfg, told, n = {"update": {}}, [], []

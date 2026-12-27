@@ -1099,7 +1099,7 @@ def _sync_bg(msg, fn, then=None):
             engine.leave()
         if then:
             _bg(then)
-    threading.Thread(target=run, daemon=True).start()
+    threading.Thread(target=run, daemon=True, name="sync").start()
     return True
 
 

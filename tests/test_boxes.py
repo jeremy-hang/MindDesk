@@ -186,7 +186,9 @@ class Base(unittest.TestCase):
         os.makedirs(d)
         for p in (mock.patch.multiple(engine, HOME=h, DATA=d, CONFIG=os.path.join(h, "config.json"), STATE=os.path.join(d, "state.json"), LOG=os.path.join(d, "run.log")),
                   mock.patch.object(llm, "_post", mock.Mock(side_effect=AssertionError("检查时不允许联网"))), mock.patch("time.sleep"),
-                  mock.patch.object(web, "_library_bg", lambda *a: None), mock.patch.object(web, "_bg", lambda f, *a, **k: None), mock.patch.object(engine, "notify", lambda *a, **k: None, create=True),
+                  mock.patch.object(web, "_library_bg", lambda *a: None), mock.patch.object(web, "_bg", lambda f, *a, **k: None),
+                  mock.patch.object(web, "_sync_bg", lambda *a, **k: True),          # 后台不自己同步：检查里自己调 scan，不然两边抢，慢的电脑上收不到信
+                  mock.patch.object(engine, "notify", lambda *a, **k: None, create=True),
                   mock.patch.object(library, "_conn", library._conn)):
             p.start()
             self.addCleanup(p.stop)
