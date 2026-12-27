@@ -5,7 +5,7 @@
 import html as _html
 import re
 
-from . import engine, mail, mailhtml, markup, waits, writer
+from . import engine, mail, mailhtml, markup, reason, waits, writer
 from .analyzer import strip_quoted
 
 
@@ -32,7 +32,7 @@ def draft_text(draft_id):
     return {"body": rich if markup.is_rich(rich) else body, "context": ctx[:4000], "keep": 0}
 
 
-_HOLD = re.compile(r"\{保留内容(\d+)\}")
+HOLD = re.compile(r"\{保留内容(\d+)\}")
 
 
 def _text(h):
@@ -70,34 +70,70 @@ def refine(history, subject, body, to_names=None, context="", files=None):
     if j.get("answer"):
         return {"reply": j["answer"], "subject": subject, "body": body}
     new = writer.tidy(j.get("body") or body)
-    lost = [x[0] for x in _HOLD.finditer(body) if x[0] not in new]      # AI 漏掉的表格补回来
     return {"reply": str(j.get("reply") or "改好了").strip(),
             "subject": (j.get("subject") or subject).strip(),
-            "body": "\n\n".join([new] + lost)}
+            "body": hold(new, body)}
 
 
-def update_draft(draft_id, subject, body):
-    """把改好的主题和正文写回 Outlook 里的这封草稿（下面引用的历史邮件保留）。不发送。"""
+def hold(new, old):
+    """AI 重写正文时漏掉的表格占位补回来，不能把表格写没了。"""
+    return "\n\n".join([new] + [x[0] for x in HOLD.finditer(old or "") if x[0] not in new])
+
+
+def fill(body, raw):
+    """改好的正文 → HTML：「{保留内容1}」换回草稿原来的表格，字体、字号、标色照原来的。raw：草稿现在的 HTML。"""
+    from . import quote
+    blocks = quote.parts(raw)[1] if HOLD.search(body) else []
+    if any(not 0 < int(n) <= len(blocks) for n in HOLD.findall(body)):
+        raise ValueError("这封草稿刚在邮箱里改过，请重新打开再改")
+    look = markup.from_html(raw)[1]
+    return "".join(blocks[int(x) - 1] if i % 2 else engine.text_to_html(x, look if markup.is_rich(body) else None) if x.strip() else "" for i, x in enumerate(HOLD.split(body)))
+
+
+def update_draft(draft_id, subject, body=None, to=None, cc=None, drop=(), add=()):
+    """把改好的主题、正文、收件人、附件写回草稿箱里的这封草稿（下面引用的历史邮件保留），没给的不动。不发送。
+    add：先上传好的文件编号。返回 {draft_id, files: 现在的附件}。"""
+    from .newmail import _path
     did = str(int(draft_id))
     if not mail.drafts_exist([did]).get(did):
         raise ValueError("这封草稿已经不在草稿箱里了（可能已发出），请刷新列表")
     from . import quote as quote_
-    raw = mail.read_html(did)
-    kept, blocks = quote_.keep(raw), []
-    if _HOLD.search(body):
-        blocks = quote_.parts(raw)[1]
-        if any(not 0 < int(n) <= len(blocks) for n in _HOLD.findall(body)):
-            raise ValueError("这封草稿刚在邮箱里改过，请重新打开再改")
-    look = markup.from_html(raw)[1]                         # 字体、字号、标色照这封草稿原来的
-    html = "".join(blocks[int(x) - 1] if i % 2 else engine.text_to_html(x, look if markup.is_rich(body) else None) if x.strip() else "" for i, x in enumerate(_HOLD.split(body)))
-    quote = "" if kept else mailhtml.sanitize(raw)["quote"]
-    if kept:                                               # 原邮件按原格式保留，表格、图片、字体都不变
-        html += kept
-    elif quote:
-        html += '<br><div style="border-top:1px solid #e1e1e1;padding-top:6px;margin-top:10px">' + quote + "</div>"
-    mail.update_draft(did, subject, html)
+    html = None
+    if body is not None:
+        raw = mail.read_html(did)
+        kept, html = quote_.keep(raw), fill(body, raw)
+        quote = "" if kept else mailhtml.sanitize(raw)["quote"]
+        if kept:                                           # 原邮件按原格式保留，表格、图片、字体都不变
+            html += kept
+        elif quote:
+            html += '<br><div style="border-top:1px solid #e1e1e1;padding-top:6px;margin-top:10px">' + quote + "</div>"
+    files = None
+    if to is None and cc is None and not drop and not add:
+        mail.update_draft(did, subject, html) if html is not None else mail.edit_draft(did, subject)
+    else:
+        try:
+            files = mail.edit_draft(did, subject, html, to, cc, drop, [_path(x) for x in add])
+        except mail.NotInPlace as e:
+            raise ValueError(f"邮箱没有改成（{reason.why(e)}）。请点「在 Outlook 里打开」自己改") from e
+        _same(did, subject, to, cc, files)
     engine.log(f"已修改草稿（未发送）：{subject}")
-    return {"draft_id": did}
+    return {"draft_id": did, "files": files}
+
+
+def _same(did, subject, to, cc, files):
+    """改的是 MindDesk 写的草稿：记录里的收件人、附件跟着改，不然页面上还是旧的，跟进也会等错人。"""
+    with engine._lock:
+        st = engine.load_state()
+        mid = (st.get("draft_index") or {}).get(did)
+        for a in (st["messages"].get(mid or "") or {}).get("actions") or []:
+            if str(a.get("draft_id")) == did:
+                a.update({k: v for k, v in (("subject", subject), ("to", to), ("cc", cc)) if v is not None})
+                a["files"] = [n for n in a.get("files") or [] if n in files]
+                waits.moved(st, mid, a, engine.load_config())
+        nm = (st.get("new_mails") or {}).get(did)
+        if nm:
+            nm.update({k: v for k, v in (("subject", subject), ("to", to)) if v is not None})
+        engine.save_state(st)
 
 
 # ---------------- 已发送：追踪回复 ----------------

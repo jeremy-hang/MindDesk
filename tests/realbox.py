@@ -2,7 +2,7 @@
 
 以前的检查把邮箱换成了简化的假数据，真出过的问题一个都看不见。这里照着真的来：
 - 签名自带一整套 <html><body>；正文是 Word 写的，带条件标记和编号列表；
-- 纯文字正文里混着样式代码；草稿里的附件换不了、草稿删不掉，只能改标题；
+- 纯文字正文里混着样式代码；草稿里的附件、收件人有时不让在原处换（stiff）；删掉的草稿进 trash；
 - 编号不存在就报错；发出去的草稿不再在草稿箱里；附件要真的有那个文件，发出时的内容另存一份。
 检查只看 sent：最后发出去的那封信，收件人会看到什么。
 """
@@ -17,7 +17,7 @@ from unittest import mock
 from mailbot import engine, mail, outlook, quote
 
 ME = "me@test.cn"
-SIGN_TEXT = "林一\n渠道协作组\nT：13800000000\nE：me@test.cn"
+SIGN_TEXT = "林一\n渠道协作组\nT：138-0000-0000\nE：me@test.cn"
 SIGN = ('<html xmlns:o="urn:schemas-microsoft-com:office:office"><head><meta http-equiv="Content-Type" content="text/html; charset=utf-8"><title>标准</title>'
         "<style><!--\np.MsoNormal {margin:0cm; font-size:10.5pt;}\n--></style></head><body lang=\"ZH-CN\" style=\"word-wrap:break-word\"><div class=\"WordSection1\">"
         + "".join(f'<p class="MsoNormal"><span style="font-family:等线">{x}</span></p>' for x in SIGN_TEXT.split("\n")[:-1])
@@ -49,6 +49,7 @@ def seen(raw):
 class Box:
     def __init__(self):
         self.mails, self.drafts, self.sent, self.events, self.n = {}, {}, [], {}, 32000
+        self.trash, self.stiff = [], False
 
     def _id(self):
         self.n += 1
@@ -166,14 +167,20 @@ class Box:
     def draft_files(self, i):
         return [os.path.basename(f) for f in self._draft(i)["files"]]
 
-    def swap_files(self, i, old, new):
-        return None
-
-    def retire_draft(self, i, mark):
+    def edit_draft(self, i, subject=None, html=None, to=None, cc=None, drop=(), add=(), inline=None):
         d = self._draft(i)
-        if not d["subject"].startswith(mark):
-            d["subject"] = mark + d["subject"]
-        return False
+        if self.stiff:                                     # 真的 Outlook 有时不让在原处换附件、收件人
+            raise mail.NotInPlace("Outlook 没有换成")
+        if html is not None and "cid:" in html:
+            html = quote.place_holder(html, {c: os.path.basename(p) for c, p in inline or []})
+        d.update({k: v for k, v in (("subject", subject), ("html", html), ("to", to and [x.lower() for x in to]), ("cc", cc and [x.lower() for x in cc])) if v is not None})
+        d["files"] = [f for f in d["files"] if os.path.basename(f) not in drop] + list(add)
+        d["bytes"] = {**{k: v for k, v in d["bytes"].items() if k not in drop}, **{os.path.basename(f): open(f, "rb").read() for f in add}}
+        return self.draft_files(i)
+
+    def delete_draft(self, i):
+        d = self._draft(i)
+        self.trash.append(self.drafts.pop(d["id"]))
 
     def list_drafts(self, account, limit=200):
         return [{**{k: m[k] for k in ("id", "time", "subject", "to", "cc")}, "attachments": self.draft_files(m["id"])} for m in sorted(self.drafts.values(), key=lambda m: m["time"], reverse=True)][:limit]

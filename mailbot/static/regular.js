@@ -87,7 +87,7 @@ async function rgAdd(now){const f=RF.form;if(!rcpDone('rg_ton','rg_ccn'))return;
   if(now)rgWrite(r.result.id);else toast('已保存，到点写好会提醒你');const d=$('#auDtl');if(d)d.scrollIntoView({block:'nearest'})}
 
 /* ---- 左边的列表 ---- */
-const rgChip=x=>({new:'<span class="chip c-wait">等你看</span>',draft:'<span class="chip c-mode">在草稿箱</span>',sent:'<span class="chip c-ok">已发出</span>'}[x.state]||'');
+const rgChip=x=>({new:'<span class="chip c-wait">等你看</span>',draft:'<span class="chip c-mode">在草稿箱</span>',sent:'<span class="chip c-ok">已发出</span>',skip:'<span class="chip">不发了</span>'}[x.state]||'');
 function rgList(){const l=RG.items||[];if(!l.length)return '';
   return `<div class="panel aulist"><div class="ph"><h2>到点写邮件</h2><span class="n">${l.length}</span></div>${l.map(x=>`<div class="aui ${x.on===false?'off':''} ${RU.sel===RG_ID+x.id?'on':''}" onclick="ruSel('${RG_ID+x.id}')"><div class="aut"><div class="aun"><b>${esc(x.name)}</b>${RG.busy[x.id]?'<span class="chip aij-b">正在写</span>':x.wait?'<span class="chip c-wait">1 期等你看</span>':''}</div>
     <div class="aum"><span>${esc(x.words)}</span><i>›</i><span>${x.to.length?`发给 ${esc(x.to.map(e=>nameOf(e)||e).slice(0,2).join('、'))}${x.to.length>2?` 等 ${x.to.length} 人`:''}`:'写好给你看'}</span></div>
@@ -106,7 +106,7 @@ function rgDetail(){const x=rgCur(),r0=x.runs[0],busy=RG.busy[x.id],old=x.runs.s
    ${x.err?`<div class="warn">上次到点没写成：${esc(x.err.text)}</div>`:''}
    ${busy?`<div class="rgr"><div class="rgr1"><span class="spinner sm"></span><b>正在写这一期</b></div><div class="mut">先看以前的格式，再翻这段时间的邮件，大约一两分钟。可以先去忙别的，写好会告诉你</div></div>`
      :r0?`<div class="rgr ${r0.state==='new'?'hot':''}"><div class="rgr1"><b>${esc(r0.subject)}</b>${rgChip(r0)}</div><p>${esc(r0.gist)}…</p>${warn(r0).map(t=>`<div class="rnw">${esc(t)}</div>`).join('')}<div class="rgr2">${from(r0)}<span class="sp"></span><small>${fmtTime(r0.time)} 写的</small></div>
-       <div class="rgr3"><button class="btn sm ${r0.state==='new'?'pri':''}" onclick="rgOpen('${x.id}','${r0.id}')">${r0.state==='new'?'打开看看，改好再发':r0.state==='draft'?'去草稿箱看':'看这一期'}</button><button class="btn sm" onclick="rgWrite('${x.id}')">${r0.state==='new'?'重新写一版':'现在写下一期'}</button></div></div>`
+       <div class="rgr3"><button class="btn sm ${r0.state==='new'?'pri':''}" onclick="rgOpen('${x.id}','${r0.id}')">${r0.state==='new'?'打开看看，改好再发':r0.state==='draft'?'去草稿箱看':'看这一期'}</button>${r0.state==='new'?`<button class="btn sm" onclick="rgSkip('${x.id}','${r0.id}')">这期不发了</button>`:r0.state==='skip'?`<button class="btn sm" onclick="rgSkip('${x.id}','${r0.id}',false)">恢复</button>`:''}<button class="btn sm" onclick="rgWrite('${x.id}')">${r0.state==='new'?'重新写一版':'现在写下一期'}</button></div></div>`
      :`<div class="rgr"><div class="mut">还没写过。到点会自动写，也可以现在就写一期看看</div><div class="rgr3"><button class="btn sm pri" onclick="rgWrite('${x.id}')">现在写一期</button></div></div>`}
    <div class="rgn"><b>随手记</b><small>想到什么记一句，下一期会写进去。跟 AI 助理说「记到进展里」也行</small>
      <div class="rgni"><input id="rg_note" maxlength="2000" aria-label="随手记一句" placeholder="比如：样机今天到了，下周二开始测" onkeydown="if(event.key==='Enter'&&!event.isComposing)rgNote('${x.id}')"><button class="btn sm" onclick="rgNote('${x.id}')">记下</button></div>
@@ -135,5 +135,6 @@ async function rgOpen(id,run){const x=RG.items&&RG.items.find(y=>y.id===id),r=aw
 /* 「写邮件」里正在改的是定期进展的一期：写明用了哪些资料，能恢复成刚写好的样子 */
 const rgBar=g=>`<div class="rgbar"><div><b>${esc(g.name)}</b>　${(g.from||[]).length?`<details class="rgfr"><summary>用了 ${g.from.length} 封邮件</summary>${g.from.map(m=>`<a class="lnk" onclick="refPeek(${jsArg(m.id)})">${esc(m.who)} ${fmtTime(m.time)}《${esc(m.subject)}》</a>`).join('')}</details>`:''}</div><a class="lnk" onclick="rgShow('${g.id}')">回到这条自动化</a></div>`;
 async function rgReset(){const g=NM.regular,old=nmSnap();await post('/api/edit/put',{key:nmKey(),data:null});NM=null;await rgOpen(g.id,g.run);toastBack('已恢复成刚写好的样子',()=>{NM=Object.assign(nmBlank(),old);renderNewMail();nmSaveSoon()})}
+async function rgSkip(id,run,on=true){if(!await rgPost({op:'skip',id,run,on}))return;rgRedraw();on?toastBack('这期不发了，下一期照常写',()=>rgSkip(id,run,false)):toast('已恢复')}
 async function rgSendOn(id,el){const on=el.checked;el.checked=!on;if(!on){if(await rgPost({op:'send',id,on:false}))toast('已关闭，以后写好先给你看');return rgRedraw()}
   if(!await ruAllow())return;if(await rgPost({op:'send',id,on:true}))toastBack('已打开，下一期写好直接发出',async()=>{await rgPost({op:'send',id,on:false});rgRedraw()});rgRedraw()}

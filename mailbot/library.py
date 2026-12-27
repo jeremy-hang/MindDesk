@@ -11,11 +11,12 @@ import datetime as dt
 import json
 import os
 import re
+import shutil
 import sqlite3
 import threading
 import time
 
-from . import accounts, engine
+from . import accounts, engine, osutil
 
 DB = os.path.join(engine.DATA, "library.db")
 BACKFILL_DAYS = 180          # 第一次补收往前多少天
@@ -31,11 +32,95 @@ def _enrich_cut():
 _lock = threading.RLock()
 _job = threading.Lock()          # 后台补收 / 整理同一时间只跑一个
 _ready = False
+_bad = False                     # 读写时发现文件坏了：下次打开先换回备份
 STATUS = {"running": False, "msg": ""}
 
 
+def broken(e):
+    """是不是文件本身坏了（断电、磁盘满）。正忙、磁盘满这类过一会就好的不算。"""
+    return isinstance(e, sqlite3.DatabaseError) and bool(re.search(r"malformed|not a database", str(e)))
+
+
+def _sound(path):
+    """从头到尾看一遍文件有没有坏。几十兆零点几秒。"""
+    c = None
+    try:
+        c = sqlite3.connect(path, timeout=30)
+        return c.execute("PRAGMA quick_check").fetchone()[0] == "ok"
+    except sqlite3.DatabaseError as e:
+        if broken(e):
+            return False
+        raise
+    finally:
+        if c:
+            c.close()
+
+
+def _rescue():
+    """资料库坏了：坏的另存一份，换回最近一份完好的备份；没有备份就从空的开始。缺的那几天和历史邮件，后台会从邮箱里再补。"""
+    root, bad = os.path.join(engine.DATA, "backup"), f"{DB}.损坏-{engine.now():%m%d-%H%M%S}"
+    osutil.replace(DB, bad)
+    for x in ("-wal", "-shm"):
+        if os.path.exists(DB + x):
+            osutil.replace(DB + x, bad + x)
+    for day in sorted(os.listdir(root) if os.path.isdir(root) else [], reverse=True):
+        p = os.path.join(root, day, "library.db")
+        if re.fullmatch(r"\d{4}-\d\d-\d\d", day) and os.path.exists(p) and engine.mine(os.path.join(root, day)) and _sound(p):
+            shutil.copy2(p, DB + ".tmp")
+            c = sqlite3.connect(DB + ".tmp")
+            try:
+                with c:                                              # 备份之后收的还没有：让后台再对一遍，已有的不会重读
+                    c.execute("DELETE FROM meta WHERE k LIKE 'backfill%'")
+            finally:
+                c.close()
+            osutil.replace(DB + ".tmp", DB)
+            engine.log(f"资料库损坏，已换回 {day} 的备份，之后的邮件会在后台补收；损坏的文件另存为 {os.path.basename(bad)}")
+            return
+    engine.log(f"资料库损坏，也没有可用的备份，会在后台从邮箱重新收；损坏的文件另存为 {os.path.basename(bad)}")
+
+
+def backup(root, day, keep=2):
+    """备份一份到 root/日期/library.db，核对完好才留下，只留最近 keep 份。发现正在用的已经坏了，就换回以前的备份。"""
+    global _bad, _ready
+    if not os.path.exists(DB):
+        return None
+    dst = os.path.join(root, day, "library.db")
+    try:
+        a, b = sqlite3.connect(DB, timeout=30), sqlite3.connect(dst + ".tmp")
+        try:
+            a.backup(b)                                              # 正在写也能备份出完整的一份
+            b.execute("PRAGMA journal_mode=DELETE")
+        finally:
+            a.close()
+            b.close()
+        ok = _sound(dst + ".tmp")
+    except sqlite3.DatabaseError as e:
+        if not broken(e):
+            raise
+        ok = False
+    for x in ("-wal", "-shm") if ok else ("-wal", "-shm", ""):         # 已经是单独一个文件了，旁边的临时文件不留
+        if os.path.exists(dst + ".tmp" + x):
+            os.remove(dst + ".tmp" + x)
+    if not ok:
+        with _lock:
+            _bad, _ready = True, False
+        with opened():
+            return None
+    os.chmod(dst + ".tmp", 0o600)
+    osutil.replace(dst + ".tmp", dst)
+    old = sorted(d for d in os.listdir(root) if re.fullmatch(r"\d{4}-\d\d-\d\d", d) and os.path.exists(os.path.join(root, d, "library.db")))
+    for d in old[:-keep]:
+        os.remove(os.path.join(root, d, "library.db"))
+    return dst
+
+
 def _conn():
-    global _ready
+    global _ready, _bad
+    if not _ready:
+        with _lock:
+            if not _ready and os.path.exists(DB) and (_bad or not _sound(DB)):      # 每次启动看一遍，坏了当场换，不等用到才报错
+                _rescue()
+                _bad = False
     c = sqlite3.connect(DB, timeout=30, check_same_thread=False)
     c.row_factory = sqlite3.Row
     if not _ready:
@@ -146,9 +231,9 @@ def sent_card(msg, cfg, source="scan"):
             "enriched": False, "source": source}
 
 
-def capture_sent(days, source="scan", heads=()):
+def capture_sent(days, source="scan", heads=(), whole=False):
     """把已发送文件夹最近 days 天、资料库里还没有的邮件做成卡片（带正文读取，只读 Outlook）。
-    heads：已经读到的邮件头，用来跳过收录过的，不再重复读正文。"""
+    heads：已经读到的邮件头，用来跳过收录过的，不再重复读正文。whole：这份邮件头是全的，里面都收过了就不用再翻文件夹。"""
     from . import mail
     cfg = accounts.conf()
     if accounts.current() is None and accounts.many(cfg):
@@ -156,12 +241,15 @@ def capture_sent(days, source="scan", heads=()):
         for one in accounts.loop(cfg, "资料库收录已发送邮件"):
             with one as b:
                 accounts.skip_closed(b)
-                n += capture_sent(days, source, heads)
+                n += capture_sent(days, source, heads, whole)
         return n
     if not cfg.get("sent_folder_id"):
         return 0
     n = 0
     got = have([m["id"] for m in heads]) if heads else ()
+    cut = (dt.datetime.now() - dt.timedelta(days=days)).isoformat()
+    if whole and all(m["id"] in got for m in heads if m["time"] > cut):
+        return 0
     known = {m["id"]: m["time"] for m in heads if m["id"] in got} if heads else _times() if source == "backfill" else {}
     if source == "backfill":
         mail.only_away()

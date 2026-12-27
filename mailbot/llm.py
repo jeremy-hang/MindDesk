@@ -10,6 +10,7 @@ import socket
 import ssl
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 from . import reason
@@ -18,12 +19,45 @@ from . import reason
 class LLMError(Exception):
     def __init__(self, msg, again=False, code=0):
         super().__init__(msg)
-        self.again, self.code = again, code
+        self.again, self.code, self.down = again, code, False
         self.text = ""                   # AI 没按格式回、只写了一段话时，这里是它写的话
 
 
+# 这些公开的服务一定要 Key；其他地址（这台电脑、公司内部自己搭的）有的不要，不填也让用。页面上「快速填写」里有的，这里都要有
+PUBLIC = ("deepseek.com", "aliyuncs.com", "volces.com", "moonshot.cn", "moonshot.ai", "anthropic.com", "openai.com", "bigmodel.cn", "z.ai", "minimax.chat", "minimaxi.com",
+          "siliconflow.cn", "openrouter.ai", "googleapis.com", "x.ai", "mistral.ai", "groq.com", "baidubce.com", "hunyuan.cloud.tencent.com", "stepfun.com", "lingyiwanwu.com")
+
+
+def needs_key(url) -> bool:
+    try:
+        host = (urllib.parse.urlsplit(str(url or "")).hostname or "").lower()
+    except ValueError:
+        return False
+    return any(host == h or host.endswith("." + h) for h in PUBLIC)
+
+
+def missing(ai: dict) -> str:
+    """正在用的模型还差什么没填。都填了返回空。"""
+    if not ai or not (ai.get("base_url") or ai.get("model") or ai.get("api_key")):
+        return "还没有添加模型，请先到「设置 → 大模型」添加"
+    lack = [n for k, n in (("base_url", "接口地址"), ("model", "模型名称")) if not ai.get(k)]
+    if not ai.get("api_key") and needs_key(ai.get("base_url")):
+        lack.append("API Key")
+    return f"模型「{ai.get('name') or ai.get('model') or '未命名'}」还没填{'、'.join(lack)}，请到「设置 → 大模型」填好" if lack else ""
+
+
 def ready(ai: dict) -> bool:
-    return bool(ai and ai.get("enabled") and ai.get("base_url") and ai.get("api_key") and ai.get("model"))
+    return bool(ai and ai.get("enabled") and not missing(ai))
+
+
+def _args(raw):
+    """工具的参数：标准是一段 JSON 文字，有的接口（多见于自己搭的）直接给对象。"""
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw or "{}")
+        except ValueError:
+            return {}
+    return raw if isinstance(raw, dict) else {}
 
 
 RETRY_WAIT = (1, 3)                    # 连接被断开、服务器忙时，隔几秒自动再试
@@ -36,6 +70,7 @@ def _post(url, headers, payload, timeout):
             return _post_once(url, headers, payload, timeout)
         except LLMError as e:
             if i == len(RETRY_WAIT) or not e.again:
+                e.down = e.code not in (400, 413, 422)     # 不是这次问的内容有问题，是整个用不了
                 raise
         time.sleep(RETRY_WAIT[i])
 
@@ -78,14 +113,39 @@ def _post_once(url, headers, payload, timeout):
         raise LLMError("模型接口返回的不是有效数据，可能连接中途断开", again=True)
 
 
-def chat(ai: dict, messages: list, tools: list = None, max_tokens: int = 2000, temperature: float = 0.2, effort: str = None) -> dict:
-    """返回 {"content": str, "tool_calls": [{"id", "name", "arguments": dict}]}"""
+_ill = {}                    # 正用不了的模型：{(地址, 模型): {"since", "why", "n", "code"}}。只在内存里，通了就清掉
+FIX = (401, 402, 403, 404)   # 等也没用，要去设置里改
+
+
+def trouble(ai):
+    """正在用的模型是不是用不了：{"since", "why", "fix"}，好的就是 None。偶尔断一次不算，连着两次才算。"""
+    x = _ill.get((ai.get("base_url"), ai.get("model"))) if ready(ai) else None
+    return {"since": x["since"], "why": x["why"], "fix": x["code"] in FIX} if x and (x["n"] > 1 or x["code"] in FIX) else None
+
+
+def chat(ai: dict, *a, **k) -> dict:
+    """问一次模型。返回 {"content": str, "tool_calls": [{"id", "name", "arguments": dict}]}。顺便记下它现在能不能用。"""
+    key = (ai.get("base_url"), ai.get("model"))
+    try:
+        out = _chat(ai, *a, **k)
+    except LLMError as e:
+        if e.down:
+            old = _ill.get(key) or {"since": time.strftime("%Y-%m-%dT%H:%M:%S"), "n": 0}
+            _ill[key] = dict(old, n=old["n"] + 1, why=str(e), code=e.code)
+        else:
+            _ill.pop(key, None)                    # 能回话，只是这次没答好
+        raise
+    _ill.pop(key, None)
+    return out
+
+
+def _chat(ai: dict, messages: list, tools: list = None, max_tokens: int = 2000, temperature: float = 0.2, effort: str = None) -> dict:
     base = ai["base_url"].rstrip("/")
     timeout = max(int(ai.get("timeout", 60) or 60), 300)   # 推理型模型想一想再写，常超过 1 分钟；字数给得多，等得也久一点
     if ai.get("api_type") == "anthropic":
         return _chat_anthropic(ai, base, messages, tools, max_tokens, temperature, timeout)
     url = base if base.endswith("/chat/completions") else base + "/chat/completions"
-    headers = {"Content-Type": "application/json", "Authorization": "Bearer " + ai["api_key"]}
+    headers = {"Content-Type": "application/json", **({"Authorization": "Bearer " + ai["api_key"]} if ai.get("api_key") else {})}
     payload = {"model": ai["model"], "messages": messages, "temperature": temperature}
     if tools:
         payload["tools"] = [{"type": "function", "function": t} for t in tools]
@@ -94,16 +154,14 @@ def chat(ai: dict, messages: list, tools: list = None, max_tokens: int = 2000, t
     data = _fit(ai, url, headers, payload, timeout, max(max_tokens, 6000), effort, lambda d: first(d).get("finish_reason") == "length", said)
     try:
         msg = data["choices"][0]["message"]
+        if not isinstance(msg, dict):
+            raise ValueError("没有回答")
     except Exception:
         raise LLMError("模型返回格式无法识别：" + json.dumps(data, ensure_ascii=False)[:200])
     calls = []
     for c in msg.get("tool_calls") or []:
-        fn = c.get("function", {})
-        try:
-            args = json.loads(fn.get("arguments") or "{}")
-        except Exception:
-            args = {}
-        calls.append({"id": c.get("id") or fn.get("name"), "name": fn.get("name"), "arguments": args})
+        fn = c.get("function") or {}
+        calls.append({"id": c.get("id") or fn.get("name"), "name": fn.get("name"), "arguments": _args(fn.get("arguments"))})
     out = {"content": msg.get("content") or "", "tool_calls": calls}
     if msg.get("reasoning_content"):               # 带工具的对话，下一轮要把思考原样带回去，不然有的接口报错（DeepSeek）
         out["reasoning"] = msg["reasoning_content"]
@@ -177,7 +235,7 @@ def _fit(ai, url, headers, payload, timeout, want, effort, cut, said, low="low")
 
 def _chat_anthropic(ai, base, messages, tools, max_tokens, temperature, timeout):
     url = base + ("/messages" if base.endswith("/v1") else "/v1/messages")
-    headers = {"Content-Type": "application/json", "x-api-key": ai["api_key"], "anthropic-version": "2023-06-01"}
+    headers = {"Content-Type": "application/json", "x-api-key": ai.get("api_key") or "", "anthropic-version": "2023-06-01"}
     system = "\n".join(m["content"] for m in messages if m["role"] == "system")
     conv = []
     for m in messages:
@@ -193,7 +251,7 @@ def _chat_anthropic(ai, base, messages, tools, max_tokens, temperature, timeout)
             blocks = [{"type": "text", "text": m["content"]}] if m.get("content") else []
             for c in m["tool_calls"]:
                 blocks.append({"type": "tool_use", "id": c["id"], "name": c["function"]["name"],
-                               "input": json.loads(c["function"]["arguments"] or "{}")})
+                               "input": _args(c["function"]["arguments"])})
             conv.append({"role": "assistant", "content": blocks})
         else:
             conv.append({"role": m["role"], "content": m["content"]})

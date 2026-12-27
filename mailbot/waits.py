@@ -69,6 +69,8 @@ def add(st, msg_id, action, cfg=None):
             continue
         p = w["people"].setdefault(e, {"name": names.get(e) or e.split("@")[0], "label": "", "replied_at": None,
                                        "reply_msg": None, "files": []})
+        if p.pop("off", None):                    # 上次那封点了「不发了」，这次又重新写了：接着等
+            p["ignored"] = False
         if action.get("collect"):                 # 一个人可能管好几份
             p["pieces"] = list(dict.fromkeys((p.get("pieces") or []) + labels))
             labels = p["pieces"]
@@ -82,6 +84,17 @@ def add(st, msg_id, action, cfg=None):
         c = w.setdefault("collect", {"split": True, "need": False, "pieces": {}})
         c["need"] = bool(c.get("need") or action["collect"].get("need"))
         c["pieces"].update(action["collect"].get("pieces") or {})
+
+
+def moved(st, msg_id, action, cfg=None):
+    """草稿在原处改过：收件人换了，等的人跟着换；不用追踪了就不等。已经回复的留着。st 已加锁。"""
+    w, i = (st.get("waits") or {}).get(str(msg_id)), str(action.get("draft_id") or "")
+    if w:
+        to = {str(e).lower() for e in action.get("to") or []} if action.get("track") is True else set()
+        w["people"] = {e: p for e, p in w["people"].items() if str(p.get("draft_id")) != i or p.get("replied_at") or e in to}
+        if not w["people"]:
+            st["waits"].pop(str(msg_id))
+    add(st, msg_id, action, cfg)
 
 
 BOUNCE = re.compile(r"^\s*(?:退信|系统退信|投递失败|邮件投递失败|未送达|无法投递|undeliver|delivery (?:status|failure|has failed)|mail delivery (?:failed|failure|subsystem)|failure notice|returned mail)", re.I)
@@ -169,7 +182,7 @@ def _sent_state(st, w, p):
         return "sent"
     if w.get("kind") == "new":
         nm = (st.get("new_mails") or {}).get(str(p.get("draft_id"))) or {}
-        return "sent" if nm.get("sent") else "draft"
+        return "sent" if nm.get("sent") else "gone" if nm.get("gone") or nm.get("off") else "draft"
     rec = st["messages"].get(w["msg_id"]) or {}
     for a in rec.get("actions") or []:
         if str(a.get("draft_id")) == str(p.get("draft_id")):
@@ -186,6 +199,8 @@ def view(st=None, include_closed=False):
             continue
         people, left = [], set(still(w))
         for e, p in w["people"].items():
+            if p.get("off"):                                 # 那封不发了，不列
+                continue
             state = _sent_state(st, w, p)
             people.append({"email": e, "name": p.get("name"), "label": p.get("label"), "replied_at": p.get("replied_at"),
                            "ignored": bool(p.get("ignored")),
@@ -193,6 +208,8 @@ def view(st=None, include_closed=False):
                            "sent": state == "sent", "gone": state == "gone", "reminded_at": p.get("reminded_at"),
                            "said_at": p.get("said_at"), "said_msg": p.get("said_msg"), "bounced": p.get("bounced"), "by": p.get("by"), "times": len(p.get("mails") or []),
                            "covered": e not in left and not p.get("replied_at") and not p.get("ignored")})
+        if not people and w["people"]:
+            continue
         people.sort(key=lambda x: (bool(x["replied_at"]), x["label"] or "", x["name"] or ""))
         done = sum(1 for p in people if p["replied_at"])
         waiting = sum(1 for p in people if p["email"] in left and p["sent"])
@@ -375,7 +392,7 @@ def _link_new_mail(st, m, tos):
     t = m.get("time") or ""
     best = None
     for did, nm in (st.get("new_mails") or {}).items():
-        if nm.get("sent_id") or frozenset(x.lower() for x in nm.get("to") or []) != tos:
+        if nm.get("sent_id") or nm.get("off") or frozenset(x.lower() for x in nm.get("to") or []) != tos:
             continue
         nt = nm.get("time") or ""
         if not nt or not (nt[:19] <= t[:19]) or (dt.datetime.fromisoformat(t[:19]) - dt.datetime.fromisoformat(nt[:19])).days > 7:
@@ -386,6 +403,8 @@ def _link_new_mail(st, m, tos):
         return False
     did, nm = best
     nm["sent_id"], nm["sent_subject"] = m["id"], m["subject"]
+    if nm.pop("gone", None):
+        nm.update(sent=True, sent_time=m["time"])
     for w in (st.get("waits") or {}).values():
         if w.get("kind") == "new" and not w.get("sent_id") and any(p.get("draft_id") == did for p in (w.get("people") or {}).values()):
             w["sent_id"] = m["id"]

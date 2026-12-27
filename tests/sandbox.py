@@ -9,6 +9,8 @@ import os
 import shutil
 import sys
 import tempfile
+import threading
+import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 HOME = os.path.realpath(tempfile.mkdtemp(prefix="minddesk-check-"))
@@ -65,3 +67,18 @@ engine.DEMO = False
 engine.POINTER = os.path.join(HOME, "data-location.json")
 with open(engine.POINTER, "w", encoding="utf-8") as _f:
     json.dump({"home": HOME}, _f)
+
+
+def _finish_first(call):
+    """每一项检查做完，先等后台「和上期比」也做完，再收拾现场：不然它会写进下一项的数据，或者在假邮箱撤掉以后去找真的 Outlook。"""
+    def go(self, method):
+        try:
+            return call(self, method)
+        finally:
+            for t in threading.enumerate():
+                if t.name == "changes":
+                    t.join(30)
+    return go
+
+
+unittest.TestCase._callTestMethod = _finish_first(unittest.TestCase._callTestMethod)

@@ -160,7 +160,8 @@ def default(d, mine=()):
     own = [m for m in mine if len(m) > 1]                     # 有好几组数据时，先用按他的分组列的那组；都对得上就用行数少的汇总，不用明细
 
     def fit(x):
-        names = [r[_name_col(x)] for r in x["rows"]]
+        i = _name_col(x)
+        names = [r[i] for r in x["rows"]]
         return sum(any(m in n for n in names) for m in own), -sum(any(m in n for m in own) for n in names)
     s = max(ss, key=fit)
     k = _name_col(s)
@@ -182,7 +183,8 @@ def clean(show, d=None):
         if not s:
             return None
         cols = [c for c in cols if c["h"] in s["headers"]]
-        have = {r[_name_col(s)] for r in s["rows"]}
+        i = _name_col(s)
+        have = {r[i] for r in s["rows"]}
         rows = [x for x in rows if x in have]
         for c in cols:
             if c["fmt"] == "pct" and not _small(s, c["h"]):      # 118 不能再乘 100
@@ -278,7 +280,7 @@ def text(d, show, mine=(), limit=6000):
 def peek(d):
     """给设置页：有哪些数据、哪些列、哪些行可以选。"""
     return [{"name": s["name"], "n": s["n"], "headers": [{"h": h, "label": s["labels"].get(h, "")} for h in s["headers"] if h],
-             "names": list(dict.fromkeys(r[_name_col(s)] for r in s["rows"] if r[_name_col(s)]))[:500]} for s in sets(d)]
+             "names": list(dict.fromkeys(r[i] for r in s["rows"] if r[i]))[:500]} for s in sets(d) for i in [_name_col(s)]]
 
 
 def suggest(d, title, cfg):

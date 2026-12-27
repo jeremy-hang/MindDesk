@@ -27,7 +27,7 @@ class Mailbox:
 
     def __init__(self, user, pwd):
         self.user, self.pwd, self.n, self.sent, self.down, self.logins = user, pwd, 0, [], False, 0
-        self.box = {"INBOX": {}, "Sent": {}, "Drafts": {}}
+        self.box = {"INBOX": {}, "Sent": {}, "Drafts": {}, "Trash": {}}
         srv = type("S", (socketserver.ThreadingTCPServer,), {"daemon_threads": True, "allow_reuse_address": True})
         self.imap = srv(("127.0.0.1", 0), type("I", (_Imap,), {"mb": self}))
         self.smtp = srv(("127.0.0.1", 0), type("P", (_Smtp,), {"mb": self}))
@@ -109,6 +109,12 @@ class _Imap(socketserver.StreamRequestHandler):
                 u, op, fl = arg.split(" ", 2)
                 s = cur[int(u)][1]
                 (s.update if op[0] == "+" else s.difference_update)(fl.strip("()").split())
+            elif cmd == "COPY":
+                u, f = arg.split(" ", 1)
+                if f.strip('"') not in mb.box:
+                    say(f"{tag} NO no such mailbox")
+                    continue
+                mb.put(f.strip('"'), cur[int(u)][0], " ".join(cur[int(u)][1]))
             elif cmd == "EXPUNGE":
                 for u in [u for u, x in cur.items() if "\\Deleted" in x[1]]:
                     del cur[u]
@@ -259,9 +265,20 @@ class 两个邮箱(Base):
                 engine.refresh_status()                                   # 你回复了：待办马上变
                 self.assertEqual((len(n), engine.load_state()["todos"][self.msg("库存明细")["todo_id"]]["status"]), (1, "suspected"))
                 self.assertFalse(engine.touched(self.cfg()))
+            self.assertFalse(engine.touched(self.cfg()))                  # 看不出变动的（Mac）：没有推迟过就不用补
             use[0] = True
-            engine.scan(auto=True)                                        # 看不出变动的邮箱：和以前一样，每次都核对
-            self.assertEqual(len(n), 2)
+            engine.scan(auto=True)
+            self.assertEqual((len(n), engine.touched(self.cfg())), (1, False))      # 正在用：先不核对
+            use[0] = False
+            self.assertTrue(engine.touched(self.cfg()))                   # 停下来就补上
+            engine.refresh_status()
+            self.assertEqual((len(n), engine.touched(self.cfg())), (2, False))
+            use[0] = True
+            engine.scan(auto=True)
+            with mock.patch.object(engine.time, "time", lambda t=engine.time.time(): t + 601):
+                self.assertTrue(engine.touched(self.cfg()))               # 一直在用：最多等十分钟
+            engine.scan()                                                 # 自己点的同步：不等
+            self.assertEqual(len(n), 3)
 
     def test_加邮箱_旧数据留着_新邮件标明来自哪个(self):
         todo = self.msg("公司报表")["todo_id"]
@@ -507,15 +524,37 @@ class 真的收发(Base):
                 f.write(t)
         with accounts.using(accounts.of_message(b["id"], engine.load_config())):
             i = imapbox.create_draft("请核对", "<p>第一段<b>加粗</b></p>", ["tang@test.cn"], ["wu@test.cn"], [old])
-        self.assertEqual(mail.swap_files(i, ["明细.xlsx"], [new]), ["明细.xlsx"])
+        self.assertEqual(mail.edit_draft(i, drop=["明细.xlsx"], add=[new]), ["明细.xlsx"])
         box = self.s1.box["Drafts"] or self.s2.box["Drafts"]
         self.assertEqual(len(box), 1)
         m = email.message_from_bytes(next(iter(box.values()))[0], policy=email.policy.default)
         self.assertEqual([p.get_payload(decode=True) for p in m.iter_attachments()], [b"new"])
         self.assertIn("<b>加粗</b>", m.get_body(("html",)).get_content())
         self.assertEqual((m["To"], m["Cc"], mail.draft_info(i)["subject"], mail.draft_files(i)), ("tang@test.cn", "wu@test.cn", "请核对", ["明细.xlsx"]))
-        self.assertTrue(mail.retire_draft(i, "x"))
-        self.assertEqual((len(box), mail.drafts_exist([i])[str(i)]), (0, False))
+        mail.edit_draft(i, "改了", None, ["li@test.cn"], [])                      # 换收件人、去掉抄送，正文和附件不动，编号也不变
+        m = email.message_from_bytes(next(iter(box.values()))[0], policy=email.policy.default)
+        self.assertEqual((len(box), mail.draft_info(i)["subject"], m["To"], m["Cc"], [p.get_payload(decode=True) for p in m.iter_attachments()], "<b>加粗</b>" in m.get_body(("html",)).get_content()),
+                         (1, "改了", "li@test.cn", None, [b"new"], True))
+        srv = self.s1 if self.s1.box["Drafts"] else self.s2
+        keep = srv.box.pop("Trash")
+        for b_ in accounts.each(engine.load_config()):
+            imapbox._conns.clear()
+        with self.assertRaisesRegex(RuntimeError, "已删除"):                       # 没有「已删除」文件夹：删了找不回来，不删
+            mail.delete_draft(i)
+        self.assertEqual(len(box), 1)
+        srv.box["Trash"] = keep
+        imapbox._conns.clear()
+        mail.delete_draft(i)
+        self.assertEqual((len(box), len(keep), mail.drafts_exist([i])[str(i)]), (0, 1, False))      # 进了「已删除」，能找回来
+
+    def test_正文里的图片去掉了_不会变成附件(self):
+        b = self.msg("水电账单")
+        p = os.path.join(tempfile.mkdtemp(), "图.png")
+        with open(p, "wb") as f:
+            f.write(b"x" * 9000)
+        with accounts.using(accounts.of_message(b["id"], engine.load_config())):
+            i = imapbox.create_draft("请核对", '<p>看图<img src="cid:p1"></p>', ["tang@test.cn"], [], [], inline=[("p1", p)])
+        self.assertEqual((mail.draft_files(i), mail.edit_draft(i, html="<p>不要图了</p>"), mail.draft_files(i)), ([], [], []))
 
     def test_来回读两个邮箱_不反复登录(self):
         n = self.s1.logins, self.s2.logins

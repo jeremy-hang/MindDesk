@@ -32,6 +32,7 @@ DEFAULT_CONFIG = {
     "category_todo": "待办",
     "category_forward": "待转达",
     "auto_create_forward_drafts": False,
+    "track_promises": True,       # 你在发出的邮件里答应别人的事，自动记成待办（见 promises.py）
     "auto_prepare": True,         # 着急的新邮件一到，就让 AI 先写好处理草稿（只放本机）
     "briefing_open_web": True,
     "briefing_draft_email": True,

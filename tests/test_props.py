@@ -601,8 +601,14 @@ class 不漏邮件(unittest.TestCase):
         box = FakeBox()
         box.add(1, dt.datetime.now())
         engine.save_state({"messages": {}, "todos": {}})
-        with mock.patch.object(outlook, "recent_ids", box.recent_ids), mock.patch.object(mail, "backend", lambda *a: outlook), mock.patch.object(engine, "_TRIED", set()):
-            self.assertEqual([engine.has_new(core.CFG), engine.has_new(core.CFG)], [1, 0])
+        look, asked = ["1:1"], []
+        ids = lambda *a: asked.append(1) or box.recent_ids(*a)
+        with mock.patch.object(outlook, "recent_ids", ids), mock.patch.object(outlook, "glance", lambda f: look[0]), mock.patch.object(mail, "backend", lambda *a: outlook), \
+                mock.patch.object(engine, "_TRIED", set()), mock.patch.object(engine, "_GLANCE", {}):
+            self.assertEqual([engine.has_new(core.CFG), engine.has_new(core.CFG), len(asked)], [1, 0, 1])     # 没变动：看一眼就够，不再取一周的编号
+            box.add(2, dt.datetime.now() - dt.timedelta(days=3))                                             # 断线后补下载回来的老邮件，不在最上面
+            look[0] = "2:1"
+            self.assertEqual([engine.has_new(core.CFG), len(asked)], [1, 2])
 
 
 class 截止时间(unittest.TestCase):
@@ -633,6 +639,16 @@ class 截止时间(unittest.TestCase):
             s = rnd.choice(["请于", "", "麻烦在", "务必于"]) + rnd.choice(forms)(d) + c + "前反馈"
             got, _ = dates.find_deadline(s, REF)
             self.assertEqual(got, dt.datetime.combine(d, dt.time(hh, mm)), s)
+
+    def test_又写开会又写期限的_以要交的为准(self):
+        for s, want in (("请于明天下午5点前反馈意见，谢谢。\n会议时间：明天上午10点", "12-17 17:00"), ("请于后天下午5点前反馈意见。会议时间：明天上午10点，地点：301。", "12-18 17:00"),
+                        ("明日上午10点开会，请周五前交材料", "12-18"), ("项目例会明天上午10点召开，请各位会后于周五前提交材料", "12-18"),
+                        ("The meeting is tomorrow at 10am. Please send your comments by Friday", "12-18"),
+                        ("会议时间：后天上午10点。请于明天下午5点前反馈参会人员", "12-17 17:00"),
+                        ("明天上午10点开会前把材料给我，周五前交终稿", "12-17 10:00"),                 # 「开会前」就是期限
+                        ("会议时间：明天上午10点，请准时参加", "12-17 10:00")):                         # 只写了开会时间：照旧
+            d, _ = dates.find_deadline(s, REF)
+            self.assertTrue(d and d.strftime("%m-%d %H:%M").startswith(want), (s, d))
 
     def test_统计口径永远不算截止(self):
         rnd = random.Random(4)

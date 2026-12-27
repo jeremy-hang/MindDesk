@@ -155,8 +155,26 @@ def notify(title, message, subtitle=""):
         pass
 
 
+def _mac_processes():
+    import ctypes
+    lib = ctypes.CDLL("/usr/lib/libproc.dylib")
+    uid, one = os.getuid(), ctypes.sizeof(ctypes.c_int)
+    n = lib.proc_listpids(4, uid, None, 0) // one                     # 4：只要自己的，别的用户开着的不算
+    pids, path, out = (ctypes.c_int * (n + 64))(), ctypes.create_string_buffer(4096), set()
+    n = lib.proc_listpids(4, uid, pids, ctypes.sizeof(pids)) // one
+    for p in pids[:max(n, 0)]:
+        if p and lib.proc_pidpath(p, path, len(path)) > 0:
+            out.add(os.path.basename(path.value).decode("utf-8", "replace").lower())
+    return out
+
+
 def processes():
-    """正在运行的程序名（小写），只用在 Windows 上。直接问系统，几毫秒；用 tasklist 要起一个新进程，慢的电脑要一两秒。"""
+    """正在运行的程序名（小写）。直接问系统，几毫秒；另起一个程序去查，慢的电脑要一两秒。问不到就是空的。"""
+    if MAC:
+        try:
+            return _mac_processes()
+        except (OSError, AttributeError):
+            return set()
     if not WIN:
         return set()
     import ctypes
@@ -322,10 +340,21 @@ def front_app():
         return ""
 
 
+def _mac_idle():
+    import ctypes
+    f = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics").CGEventSourceSecondsSinceLastEventType
+    f.restype, f.argtypes = ctypes.c_double, [ctypes.c_int32, ctypes.c_uint32]
+    return f(1, 0xFFFFFFFF)                                            # 1：真的键盘鼠标；后面是随便哪种操作
+
+
 def idle_seconds():
-    """键盘鼠标多久没动了。查不到就当作正在用（返回 0）。"""
+    """键盘鼠标多久没动了。查不到就当作正在用（返回 0）。每分钟都要问，能直接问系统就不另起程序。"""
     try:
         if MAC:
+            try:
+                return max(0.0, _mac_idle())
+            except (OSError, AttributeError):
+                pass
             r = subprocess.run(["ioreg", "-c", "IOHIDSystem", "-d", "4", "-r"], capture_output=True, text=True, timeout=5)
             import re
             m = re.search(r'"HIDIdleTime" = (\d+)', r.stdout)

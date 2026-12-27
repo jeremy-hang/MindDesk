@@ -402,7 +402,7 @@ def collect_week(cfg, days=7):
     acts = []
     for m in st["messages"].values():
         for a in m.get("actions", []):
-            if (a.get("time") or "") >= s_iso and a.get("state") != "gone":
+            if (a.get("time") or "") >= s_iso and a.get("state") not in engine.DROPPED:
                 acts.append({"type": a.get("type"), "state": a.get("state"), "groups": a.get("groups", []),
                              "subject": m["subject"][:40]})
     relay = {}

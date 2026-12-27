@@ -57,7 +57,7 @@ const toModels=()=>setTo($('#models').closest('.panel'));   // 只切换，不�
 async function sceneAiClick(){if(SC.ai)return sceneAi();const ms=((CFG||{}).ai||{}).models||[];
   if(!ms.length){toast('还没有添加大模型，先在这里添加',5000);return toModels()}
   const m=ms.find(x=>x.id===CFG.ai.active)||ms[0];
-  if(!(m.base_url&&m.api_key&&m.model)){toast('正在用的模型没有填完整：接口地址、API Key、模型名都要有',6000);return toModels()}
+  if(!modelOk(m)||!m.api_key&&needKey(m.base_url)){toast('正在用的模型没有填完整：接口地址、模型名称'+(needKey(m.base_url)?'、API Key':'')+'都要有',6000);return toModels()}
   if(!CFG.ai.enabled&&!await aiAskOn())return;await sceneAiSync();if(SC.ai)sceneAi()}
 async function sceneAi(){D.scene_ai_tip=false;if(SC)SC.tip=false;const mine=SCF={busy:true};sceneDraw();const r=await post('/api/scene/suggest',{});if(SCF!==mine)return;   // 等的时候取消了、又开了别的
   if(!r.ok){SCF=null;sceneDraw();return toast(r.error,6000)}

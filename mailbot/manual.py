@@ -362,6 +362,8 @@ def add(fields, ref=None):
           "conversation": "", "event_id": None, "done_at": None, "deadline_text": "", **f}
     if fields.get("source"):
         td["source"] = str(fields["source"])[:200]
+    if fields.get("promise"):
+        td["promise"] = fields["promise"]                     # 你在发出的邮件里答应的，见 promises
     if fields.get("meeting"):
         td["meeting"] = str(fields["meeting"])[:40]
     if fields.get("series"):

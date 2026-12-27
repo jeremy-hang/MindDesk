@@ -48,8 +48,11 @@ class List(O):
         return self.xs[i - 1]
 
     def Add(self, *a):
-        self.xs.append(self.make(*a))
-        return self.xs[-1]
+        x = self.make(*a)
+        self.xs.append(x)
+        if type(x) is O:                                       # 附件、收件人能单独去掉
+            x.__dict__["Delete"] = lambda: self.xs.remove(x)
+        return x
 
     def ResolveAll(self):
         return True
@@ -89,10 +92,19 @@ class Mail(O):
         self.box.sent.append(self)
         self.Sent = True
 
-    def Delete(self):
+    def Move(self, *a):
         raise AssertionError("不该执行到这里")
 
-    Move = Reply = ReplyAll = Forward = Delete
+    Reply = ReplyAll = Forward = Move
+
+    def Delete(self):                                          # 真的 Outlook：进「已删除邮件」
+        if self.Sent or self.Parent is not self.box.f[outwin.F_DRAFTS]:
+            raise AssertionError("不该执行到这里")
+        self.Parent = O(EntryID="F-deleted")
+        self.log.append("deleted")
+
+    def Close(self, how):
+        self.log.append(f"close{how}")
 
     def ClearTaskFlag(self):
         self.FlagStatus = 0
@@ -638,8 +650,11 @@ class 经典版Outlook(unittest.TestCase):
             src = f.read()
         self.assertEqual(len(re.findall(r"\.Send\(", src)), 1)
         self.assertEqual(sorted(set(re.findall(r"\._o\.(\w+)", src))), ["GetIDsOfNames", "Invoke", "Send"])
-        self.assertEqual(len(re.findall(r'"Send"', src)), 1)
-        self.assertEqual(len(re.findall(r"\.Invoke\b", src)), 2)              # 一处是带检查的通用调用，一处是核对过收件人的发送
+        self.assertEqual([len(re.findall(p, src)) for p in (r'"Send"', r'"Delete"', r"\.Delete\b", r"def _cut\(", r"\b_cut\(")], [1, 1, 1, 1, 5])      # 删除只有 _cut 一处，它先核对是不是草稿
+        self.assertEqual(len(re.findall(r"\.Invoke\b", src)), 3)              # 带检查的通用调用、核对过收件人的发送、核对过是草稿的删除
+        for it in (self.inbox("E9"), self.inbox("E8", Sent=False)):            # 收到的、不在草稿箱里的：走专用的出口也删不了
+            with self.assertRaises(outwin.SafetyViolation):
+                outwin._cut(self.box.app.GetNamespace("MAPI") if hasattr(self.box.app, "GetNamespace") else None, outwin._Safe(it))
         used = set(re.findall(r"\.([A-Z][A-Za-z]+)\(", src)) - set("""CloseHandle CoInitialize CreateKey DWORD Dispatch EnumWindows Event GetClassNameW GetWindowTextW
             GetWindowThreadProcessId IsWindowVisible Lock OpenKey OpenProcess POINTER QueryFullProcessImageNameW QueryValueEx Queue PriorityQueue Thread WINFUNCTYPE WinDLL
             Invoke GetIDsOfNames Send CloseKey TimeoutExpired TemporaryDirectory""".split())
@@ -667,15 +682,23 @@ class 经典版Outlook(unittest.TestCase):
         outwin.update_draft(i, "改过", "<p>新</p>")
         self.assertEqual((d.Subject, d.HTMLBody), ("改过", "<p>新</p>"))
         self.assertEqual(outwin.drafts_exist([i, "999"]), {i: True, "999": False})
-        self.assertEqual((outwin.draft_files(i), outwin.swap_files(i, ["总表.xlsx"], [att])), (["总表.xlsx"], None))
-        for _ in range(2):                                                      # 不能删：只标作废，标两次也只有一个
-            self.assertFalse(outwin.retire_draft(i, "【已作废，请删除】"))
-        self.assertEqual((d.Subject, len(d.Attachments.xs)), ("【已作废，请删除】改过", 2))
+        self.assertEqual(outwin.edit_draft(i, None, None, ["c@x.com"], None, ["总表.xlsx"], [att]), ["总表.xlsx"])      # 就在这一封上换附件、换收件人
+        self.assertEqual((outwin.draft_info(i)["to"], outwin.draft_info(i)["cc"], d.Subject, d.HTMLBody, [a.FileName for a in d.Attachments.xs]), (["c@x.com"], ["b@x.com"], "改过", "<p>新</p>", ["p.png", "总表.xlsx"]))
+        n = d.log.count("save")
+        with mock.patch.object(outwin, "_people", lambda it, names=True: [(1, "", "别人@x.com")]), self.assertRaises(outwin.NotInPlace):
+            outwin.edit_draft(i, to=["d@x.com"])                               # 核对不上：不存，草稿还是原来的
+        self.assertEqual((d.log.count("save"), d.log[-1]), (n, "close1"))
         self.assertEqual(self.box.sent, [])
         d.Sent = True
         self.assertFalse(outwin.drafts_exist([i])[i])
         with self.assertRaises(RuntimeError):
             outwin.update_draft(i, "x", "y")
+        for f in (outwin.delete_draft, lambda i: outwin.edit_draft(i, "x")):      # 发出去的：删不了、改不了
+            with self.assertRaises(RuntimeError):
+                f(i)
+        d.Sent = False
+        outwin.delete_draft(i)
+        self.assertEqual((d.log[-1], outwin.drafts_exist([i])[i]), ("deleted", False))
 
     def test_发给自己要核对收件人(self):
         outwin.send_to_self("me@x.com", "总结", "<p>1</p>")

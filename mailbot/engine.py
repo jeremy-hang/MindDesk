@@ -63,21 +63,31 @@ def rename_old(x):
     return [rename_old(v) for v in x] if isinstance(x, list) else x
 
 
-def load_config():
+def upgrade(cfg):
+    """旧版本存下的设置换成现在的写法，缺的补上默认值。读正式的和读备份里的都走这里。"""
     from . import boards, contacts, defaults, scenes
-    if not os.path.exists(CONFIG):            # 第一次运行：用默认配置建一个，等向导填写
-        save_config(defaults.fill_defaults({}))
-    try:
-        cfg = json.loads(osutil.read_text(CONFIG))
-    except ValueError:
-        cfg = _rescue(CONFIG) or defaults.fill_defaults({})
-        cfg.pop("rescued", None)
-        save_config(cfg)
     if any(k in cfg for k in _OLD_KEYS):
         cfg = rename_old(cfg)
     if "setup_done" not in cfg:               # 向导上线前就在用的老配置：已经配好了
         cfg["setup_done"] = bool(cfg.get("account"))
     return contacts.migrate(migrate_ai(defaults.fill_defaults(scenes.own_templates(scenes.fold_low(boards.migrate(cfg))))))
+
+
+def load_config():
+    from . import defaults
+    if not os.path.exists(CONFIG):            # 第一次运行：用默认配置建一个，等向导填写
+        save_config(defaults.fill_defaults({}))
+    try:
+        cfg = json.loads(osutil.read_text(CONFIG))
+    except ValueError:
+        with _lock:
+            try:
+                cfg = json.loads(osutil.read_text(CONFIG))      # 等锁的时候，别处可能已经换回来了
+            except ValueError:
+                cfg = _rescue(CONFIG) or defaults.fill_defaults({})
+                cfg.pop("rescued", None)
+                save_config(cfg)
+    return upgrade(cfg)
 
 
 def whoami(cfg):
@@ -118,6 +128,16 @@ def save_config(cfg):
     osutil.write_json(CONFIG, cfg, indent=2)       # 含 API Key / 授权码：只有本人可读
 
 
+def mine(folder):
+    """这天的备份是不是现在这个邮箱的。换过邮箱的话，以前邮箱的待办和资料不能换到这边来。"""
+    try:
+        old = json.loads(osutil.read_text(os.path.join(folder, "config.json")))
+        now_ = load_config()
+        return not old.get("account") or bool({account_key(b) for b in accounts.each(old)} & {account_key(b) for b in accounts.each(now_)})
+    except (OSError, ValueError, AttributeError, TypeError, KeyError):
+        return True                          # 看不出来：照旧用
+
+
 def _rescue(path):
     """文件损坏（断电、磁盘满）：坏的另存一份，换回最近一份完好的备份。没有备份就返回 None。"""
     import shutil
@@ -125,14 +145,14 @@ def _rescue(path):
     with _lock:
         bad = f"{path}.损坏-{now():%m%d-%H%M%S}"
         shutil.copy2(path, bad)
-        for day in sorted(os.listdir(root) if os.path.isdir(root) else [], reverse=True):
+        for day in sorted((d for d in (os.listdir(root) if os.path.isdir(root) else []) if re.fullmatch(r"\d{4}-\d\d-\d\d", d)), reverse=True):
             p = os.path.join(root, day, name)
             try:
                 with open(p, encoding="utf-8") as f:
                     d = json.load(f)
             except (OSError, ValueError):
                 continue
-            if isinstance(d, dict):
+            if isinstance(d, dict) and (path == CONFIG or mine(os.path.join(root, day))):
                 log(f"{name} 损坏，已换回 {day} 的备份；损坏的文件另存为 {os.path.basename(bad)}")
                 d["rescued"] = {"day": day, "at": now().isoformat()}
                 return d
@@ -160,8 +180,11 @@ def load_state():
             return st
         except ValueError:
             with _lock:
-                st = _rescue(STATE) or {"v": 2, "last_scan": None, "messages": {}, "todos": {}, "drafts": [], "briefings": {}}
-                save_state(st)
+                try:
+                    return json.loads(osutil.read_text(STATE))  # 等锁的时候，别处可能已经换回来了：再换一次会把刚做的事盖掉
+                except ValueError:
+                    st = _rescue(STATE) or {"v": 2, "last_scan": None, "messages": {}, "todos": {}, "drafts": [], "briefings": {}}
+                    save_state(st)
             return st
     return {"v": 2, "last_scan": None, "messages": {}, "todos": {}, "drafts": [], "briefings": {}}
 
@@ -585,7 +608,7 @@ def notify_new(created_ids):
 
 
 def daily_backup(keep=7):
-    """每天备份一次设置和数据（保留最近 7 天）。"""
+    """每天备份一次设置、待办、记忆、对话（保留最近 7 天）和资料库（比较大，只留最近 2 天）。"""
     import shutil
     root = os.path.join(DATA, "backup")
     day = now().date().isoformat()
@@ -594,10 +617,16 @@ def daily_backup(keep=7):
         return None
     os.makedirs(dst, exist_ok=True)
     os.chmod(root, 0o700)
-    for f in (CONFIG, STATE):
+    near = os.path.dirname(STATE)
+    for f in (CONFIG, STATE, os.path.join(near, "memory.json"), os.path.join(near, "chats.json")):
         if os.path.exists(f):
             shutil.copy2(f, os.path.join(dst, os.path.basename(f)))
             os.chmod(os.path.join(dst, os.path.basename(f)), 0o600)
+    try:
+        from . import library
+        library.backup(root, day)
+    except Exception as e:
+        log(f"备份资料库失败：{reason.why(e)}")
     # 只轮换按日期命名的；「程序-版本号」是更新时留的旧程序，混在一起排会把每天的备份挤掉
     for old in sorted(d for d in os.listdir(root) if re.fullmatch(r"\d{4}-\d\d-\d\d", d))[:-keep]:
         shutil.rmtree(os.path.join(root, old), ignore_errors=True)
@@ -609,7 +638,7 @@ def daily_backup(keep=7):
     return dst
 
 
-CACHE_DIRS = ("拆分", "转换", "核对", "草稿", "正文图片")         # 都能用原件或原邮件重新生成
+CACHE_DIRS = ("拆分", "转换", "核对", "草稿", "正文图片", "对比")         # 都能用原件或原邮件重新生成
 
 
 def folder_size(p):
@@ -805,12 +834,48 @@ def _detect_handled(st, cfg, sent_msgs, flags=None):
 # ---------------- 扫描 ----------------
 _scan_lock = threading.Lock()
 SCAN_STATUS = {"running": False, "msg": "", "last_error": "", "pct": 0, "finished": None}
+_hold_lock, _HOLD = threading.Lock(), [0]     # 有几处正占着「正在扫描」。只由 claim / _hold / leave 改，谁占的谁放，不会忘在那里
+_checking = threading.Event()                 # 占着扫描锁的只是在核对已发送和旗标，几秒就好
+
+
+def claim(msg):
+    """你点了同步、重新分类：先占住「正在扫描」，页面马上有反应。已经有人在扫就返回 False；占到了，做完必须 leave()。"""
+    with _hold_lock:
+        if SCAN_STATUS["running"]:
+            return False
+        _HOLD[0] = 1
+        SCAN_STATUS.update(running=True, msg=msg, last_error="", pct=1)
+        return True
+
+
+def _hold(**kw):
+    with _hold_lock:
+        _HOLD[0] = _HOLD[0] + 1 if SCAN_STATUS["running"] else 1
+        SCAN_STATUS.update(running=True, last_error="", **kw)
+
+
+def leave():
+    with _hold_lock:
+        _HOLD[0] = max(0, _HOLD[0] - 1)
+        SCAN_STATUS["running"] = _HOLD[0] > 0
+
+
+def _take():
+    """拿扫描锁。碰上正在核对已发送和旗标的，等它做完再扫，不能因为这个就把你点的同步丢掉；别的情况不等。"""
+    end = time.time() + 180
+    while not _scan_lock.acquire(timeout=0.2):
+        if not _checking.is_set() or time.time() > end:
+            return _scan_lock.acquire(blocking=False)
+    return True
+
+
+BUSY = "邮箱这会儿正忙（在同步、装更新或搬数据），等它做完再点一次"
 
 
 def scan(full=False, progress=None, dry_run=False, auto=False):
-    if not _scan_lock.acquire(blocking=False):
-        return {"error": "已经有一个扫描在运行"}
-    SCAN_STATUS.update(running=True, msg=mail.wording("正在读取 Outlook 邮件……"), last_error="", pct=1)
+    if not _take():
+        return {"error": BUSY}
+    _hold(msg=mail.wording("正在读取 Outlook 邮件……"), pct=1)
     try:
         return _scan(full, progress, dry_run, auto)
     except Exception as e:
@@ -818,13 +883,14 @@ def scan(full=False, progress=None, dry_run=False, auto=False):
         log("扫描出错：" + traceback.format_exc())
         raise
     finally:
-        SCAN_STATUS["running"] = False
+        leave()
         _scan_lock.release()
         mail.labels_left()                                       # 上次没改完的分类标签接着改
 
 
 WINDOW = 7                 # 平时回看几天
 _SENT = {}                 # 已发送邮件的信息（不含正文），只在内存里，省得每次扫描重读一个月
+_GLANCE = {}               # {邮箱: 上次看一眼的结果}：一样就是没来新邮件
 _TRIED = set()             # 看到过但没读成功的编号：不为同一封反复触发扫描
 
 
@@ -843,8 +909,8 @@ def _marks(cfg):
 def touched(cfg):
     """你是不是刚发了信、标了旗、回复了。只问文件夹的变动记号，不翻邮件，所以每分钟都能看一次。
     发了信马上核对；收件箱有变动（读一封信也算）最多五分钟核对一次。你正在用 Outlook 时等你停下来，最多等十分钟。"""
-    if not mail.tells():
-        return False
+    if not mail.tells():                                        # 看不出变动的（Mac）：只补上同步时因为你在用而推迟的那次
+        return bool(_STATUS["since"]) and (not mail.in_use() or time.time() - _STATUS["since"] >= 600)
     cur, old, t = _marks(cfg), _STATUS["marks"], time.time()
     moved = lambda k: any(v.get(k) != (old.get(b) or {}).get(k) for b, v in cur.items())
     if not cur or not (_STATUS["owed"] or moved("sent") or moved("inbox") and t - _STATUS["at"] >= 300):
@@ -858,11 +924,14 @@ def refresh_status():
     """不收信，只核对已发送、旗标和回复标记，待办马上跟着变。正在扫描就不用做，扫描里本来就有。"""
     if not _scan_lock.acquire(blocking=False):
         return None
+    _checking.set()
     keep = {k: SCAN_STATUS.get(k) for k in ("pct", "msg")}
     try:
         return _check_status(load_config(), False)
     finally:
-        SCAN_STATUS.update(keep)
+        if not SCAN_STATUS["running"]:                          # 这时你点了同步：页面上已经是它的进度，别换回旧的
+            SCAN_STATUS.update(keep)
+        _checking.clear()
         _scan_lock.release()
 
 
@@ -891,7 +960,12 @@ def has_new(cfg):
     for one in accounts.loop(cfg, "查看新邮件", need=True):
         with one as b:
             if not (accounts.many(cfg) and accounts.why_not(b, auto=True)):
-                miss |= {i for i in mail.recent_ids(mail.inbox_expr(b["account"]), max(n, 20)) if i not in known}
+                box, k = mail.inbox_expr(b["account"]), accounts.key(b)
+                g = mail.glance(box)
+                if g and g == _GLANCE.get(k):
+                    continue
+                miss |= {i for i in mail.recent_ids(box, max(n, 20)) if i not in known}
+                _GLANCE[k] = g
     miss -= _TRIED
     _TRIED.update(miss)
     return len(miss)
@@ -1152,24 +1226,27 @@ def _check_status(cfg, dry_run):
     SCAN_STATUS.update(pct=88, msg="正在核对已发送邮件……")
     sent_at = {}
     try:
-        sent = []
+        sent, whole = [], True
         for one in accounts.loop(cfg, "读取已发送邮件"):
             with one as b:
                 accounts.skip_closed(b)
                 sent += sent_heads(b, 37)
+            whole = whole and not one.err
         sent.sort(key=lambda m: m["time"], reverse=True)
         sent_at = {m["id"]: m["time"] for m in sent}
     except Exception as e:
         log(f"读取已发送邮件失败：{e}")
-        sent = []
+        sent, whole = [], False
     # 我发出去的新邮件：需要对方回复的，自动加入「等待回复」
-    if cfg.get("auto_track_sent", True) and not dry_run:
+    track = cfg.get("auto_track_sent", True)
+    if (track or cfg.get("track_promises", True)) and not dry_run:
         try:
             SCAN_STATUS.update(msg="正在检查你发出的邮件是否需要等回复……")
             st_ = load_state()
             seen = set(st_.get("sent_seen") or [])
-            fresh = []
-            for one in accounts.loop(cfg, "检查发出的邮件"):
+            fresh, near = [], (now() - dt.timedelta(days=3)).isoformat()
+            new = not whole or any(m["time"] > near and m["id"] not in seen for m in sent)          # 刚读过的列表里没有新发出的，就不用再翻一遍
+            for one in accounts.loop(cfg, "检查发出的邮件") if new else ():
                 with one as b:
                     accounts.skip_closed(b)
                     fresh += [m for x in mail.iter_new(mail.sent_expr(b), {i: t for i, t in sent_at.items() if i in seen}, 3) for m in x if m["id"] not in seen]
@@ -1179,13 +1256,21 @@ def _check_status(cfg, dry_run):
                 def judge(m):
                     try:
                         m["_track"], m["_deadline"], m["_reason"] = waits.needs_reply(
-                            m["subject"], m.get("body", ""), dt.datetime.fromisoformat(m["time"][:19]), cfg)
+                            m["subject"], m.get("body", ""), dt.datetime.fromisoformat(m["time"][:19]), cfg) if track else (False, None, "")
                     except Exception as e:
                         m["_track"] = False
                         log(f"判断是否等回复失败：{e}")
                     return m
                 with ThreadPoolExecutor(max_workers=4) as pool:
                     fresh = list(pool.map(judge, fresh))
+                if cfg.get("track_promises", True):          # 放在「看过了」记下来之前：中途退出，下次还会再看
+                    from . import promises
+                    try:
+                        n = promises.take(fresh, cfg)
+                        if n:
+                            log(f"你答应别人的事：记了 {n} 件")
+                    except Exception as e:
+                        log(f"记你答应别人的事失败：{e}")
                 with _lock:
                     st = load_state()
                     n = waits.track_sent(st, fresh, cfg)
@@ -1199,14 +1284,14 @@ def _check_status(cfg, dry_run):
     if not dry_run:                       # 你发出的新邮件也写进资料库（带正文，只读）
         try:
             from . import library
-            library.capture_sent(WINDOW, heads=sent)
+            library.capture_sent(WINDOW, heads=sent, whole=whole)
         except Exception as e:
             log(f"资料库收录已发送邮件失败：{e}")
     # 旗标、已回复 / 已转发一次查完（sync_status 里），再据此找「可能已办完」的待办
     flags = {}
     try:
         SCAN_STATUS.update(pct=90, msg="正在同步已回复 / 已转发状态……")
-        sync_status(sent, out_flags=flags)
+        sync_status(sent, out_flags=flags, whole=whole)
     except Exception as e:
         log(f"同步处理状态失败：{e}")
     with _lock:
@@ -1302,7 +1387,7 @@ def _scan(full, progress, dry_run=False, auto=False):
                         try:
                             if m["id"] in ai_hits:
                                 r, why = ai_hits[m["id"]]
-                                learn.apply(res, {"category": autorules.ACTIONS[r.get("action", "split")][1], "example": r.get("kw")}, m, cfg)
+                                autorules.ACTIONS[r.get("action", "split")][1] and learn.apply(res, {"category": autorules.ACTIONS[r.get("action", "split")][1], "example": r.get("kw")}, m, cfg)
                                 ev = f"AI 认出是「{r.get('kw')}」这一类" + (f"：{why}" if why else "")
                             elif m["id"] in topic_hits:
                                 r, why, gs = topic_hits[m["id"]]
@@ -1342,6 +1427,13 @@ def _scan(full, progress, dry_run=False, auto=False):
                         if accounts.routed(cfg):
                             rec["box"] = accounts.key(bc)
                         st["messages"][m["id"]] = rec
+                        if not first_run and not dry_run and m["time"] >= recent_cut and not m.get("unreadable"):
+                            from . import autorules, changes
+                            r = autorules.match(cfg, m) or (ai_hits.get(m["id"]) or topic_hits.get(m["id"]) or (None,))[0]
+                            if r:                                   # 自动化管的这一类：同步完和上一期比，见 changes
+                                changes.mark(rec, r)
+                                if m["id"] in ai_hits or m["id"] in topic_hits:
+                                    rec["ai_rule"] = r["id"]
                         if m.get("sender", "").lower() not in accounts.mine(cfg):
                             try:
                                 from . import waits
@@ -1435,9 +1527,9 @@ def _scan(full, progress, dry_run=False, auto=False):
             log(f"存会议纪要失败：{e}")
 
     # 你正在用 Outlook 时，自动同步只收新邮件；状态等你停下来马上核对（见 touched）
-    light = auto and not dry_run and bool(st0_.get("last_scan")) and mail.tells() and mail.in_use()
+    light = auto and not dry_run and bool(st0_.get("last_scan")) and mail.in_use()
     if light:
-        _STATUS["owed"] = True
+        _STATUS.update(owed=True, since=_STATUS["since"] or time.time())
     suspected = 0 if light else _check_status(cfg, dry_run)
 
     # 日历 & 分类（Outlook 操作在锁外）
@@ -1535,6 +1627,8 @@ def _scan(full, progress, dry_run=False, auto=False):
         _settle(mid)
 
     if not dry_run:
+        from . import changes
+        changes.catch_up()
         try:
             notify_new(created_ids)
         except Exception as e:
@@ -1716,11 +1810,11 @@ def reclassify(days=7, since=None):
     from . import llm
     cfg = load_config()
     if not llm.ready(ai_conf(cfg)):
-        return {"error": "AI 模式未开启"}
-    if not _scan_lock.acquire(blocking=False):
-        return {"error": "正在扫描，请稍后"}
+        return {"error": llm.missing(ai_conf(cfg)) or "AI 模式未开启"}
+    if not _take():
+        return {"error": BUSY}
+    _hold(pct=3, msg="AI 重新分类：正在读取邮件……")
     try:
-        SCAN_STATUS.update(running=True, last_error="", pct=3, msg="AI 重新分类：正在读取邮件……")
         st = load_state()
         open_ids = {m for t in st["todos"].values() if t["status"] == "open" for m in t["msg_ids"]}
         if since:
@@ -1780,7 +1874,7 @@ def reclassify(days=7, since=None):
         log("AI 重新分类出错：" + traceback.format_exc())
         raise
     finally:
-        SCAN_STATUS["running"] = False
+        leave()
         _scan_lock.release()
 
 
@@ -1903,6 +1997,7 @@ def dismiss_forward(todo_id):
 
 
 # ---------------- 处理记录：已回复 / 已转发 / 已转达（草稿或已发送） ----------------
+DROPPED = ("gone", "off")          # 草稿没了（被换掉、在邮箱里删了）、你点了「不发了」
 ACTION_LABEL = {"reply": "已回复", "reply_all": "已回复全部", "forward": "已转发", "relay": "已分发"}
 
 
@@ -1953,14 +2048,14 @@ def mark_draft_sent(draft_id, via="system"):
 def drafts_left(mid):
     """这封邮件还有几份写好没发的草稿。"""
     rec = load_state()["messages"].get(str(mid or "")) or {}
-    return sum(1 for a in rec.get("actions", []) if a.get("draft_id") and a.get("state") not in ("sent", "gone"))
+    return sum(1 for a in rec.get("actions", []) if a.get("draft_id") and a.get("state") not in ("sent", *DROPPED))
 
 
 def msg_status(rec):
     """把处理记录汇总成界面上的状态标签。"""
     out = {}
     for a in rec.get("actions", []):
-        if a.get("state") == "gone":
+        if a.get("state") in DROPPED:
             continue
         lab = ACTION_LABEL.get(a.get("type"), "已处理")
         cur = out.setdefault(lab, {"label": lab, "sent": False, "draft": False, "groups": [], "time": ""})
@@ -2048,10 +2143,16 @@ def migrate_actions():
     return n
 
 
-def sync_status(sent_msgs=None, days=7, out_flags=None):
+def sync_status(sent_msgs=None, days=7, out_flags=None, whole=True):
     """同步处理状态：Outlook 的已回复/已转发标记 + 旗标 + 系统草稿是否已从草稿箱发出。
-    旗标和已回复/已转发一次查回来（message_states）；out_flags 传入 dict 时，把 {id: (已回复, 已转发)} 交给调用方。"""
+    旗标和已回复/已转发一次查回来（message_states）；out_flags 传入 dict 时，把 {id: (已回复, 已转发)} 交给调用方。
+    whole：已发送有没有读全。没读全的话，找不到就不能说草稿是删掉的。"""
     cfg = load_config()
+    try:
+        from . import dropped
+        dropped.sweep()                                    # 「不发了」当时没删成的，接着删
+    except Exception as e:
+        log(f"删除不发的草稿失败：{e}")
     st = load_state()
     cut = (now() - dt.timedelta(days=days)).isoformat()
     open_ids = {m for t in st["todos"].values() if t["status"] != "done" for m in t["msg_ids"]}
@@ -2072,25 +2173,19 @@ def sync_status(sent_msgs=None, days=7, out_flags=None):
         out_flags.update(flags)
     st = load_state()
     pending = [(mid, a) for mid, r in st["messages"].items() for a in r.get("actions", [])
-               if a.get("state") == "draft" and a.get("draft_id")]
-    new_pending = [d for d, v in (st.get("new_mails") or {}).items() if not v.get("sent")]
-    if new_pending:
-        try:
-            ex = mail.drafts_exist(new_pending)
-            with _lock:
-                st2 = load_state()
-                for d in new_pending:
-                    if not ex.get(str(d), True) and d in st2.get("new_mails", {}):
-                        st2["new_mails"][d].update(sent=True, sent_time=now().isoformat())          # 草稿箱里没了：你在 Outlook 里发出了
-                save_state(st2)
-        except Exception as e:
-            log(f"检查新邮件草稿失败：{e}")
+               if a.get("state") in ("draft", "off") and a.get("draft_id") and not a.get("erased")]          # 不发了的也看：可能又在邮箱里发出去了
+    new_pending = [d for d, v in (st.get("new_mails") or {}).items() if not v.get("sent") and not v.get("off") and not v.get("gone")]
+    recent = (now() - dt.timedelta(days=1)).isoformat()    # 草稿没了、当时也没在已发送里找到的：过一天之内再看看，刚发出的信有时晚一步才出现
+    late = {str(a["draft_id"]) for r in st["messages"].values() for a in r.get("actions", []) if a.get("state") == "gone" and (a.get("gone_time") or "") > recent}
+    late |= {d for d, v in (st.get("new_mails") or {}).items() if (v.get("gone") or "") > recent}
     gone = {}
-    if pending:
+    if pending or new_pending:
         try:
-            gone = mail.drafts_exist([a["draft_id"] for _, a in pending])
+            gone = mail.drafts_exist([a["draft_id"] for _, a in pending] + new_pending)
         except Exception as e:
             log(f"检查草稿状态失败：{e}")
+    if sent_msgs is None and not late and all(gone.get(str(d), True) for d in [a["draft_id"] for _, a in pending] + new_pending):
+        sent_msgs = []                                     # 都还在草稿箱里，不用去翻已发送
     if sent_msgs is None:
         try:
             sent_msgs = []
@@ -2098,8 +2193,9 @@ def sync_status(sent_msgs=None, days=7, out_flags=None):
                 with one as b:
                     accounts.skip_closed(b)
                     sent_msgs += mail.fetch_sent(b["sent_folder_id"], days + 1)
+                whole = whole and not one.err
         except Exception:
-            sent_msgs = []
+            sent_msgs, whole = [], False
     changed = 0
     with _lock:
         st = load_state()
@@ -2109,26 +2205,46 @@ def sync_status(sent_msgs=None, days=7, out_flags=None):
                 rec["ol_replied"], rec["ol_forwarded"] = r, f
                 changed += 1
         seen = []                                         # 你在 Outlook 里自己发出去的：这次的拆法算认可了
-        for mid, a0 in pending:
-            if gone.get(str(a0["draft_id"]), True):
-                continue  # 还在草稿箱
-            rec = st["messages"].get(mid)
-            if not rec:
-                continue  # 期间邮件记录被清理了
+        out = {str(a["draft_id"]) for _, a in pending if not gone.get(str(a["draft_id"]), True)} | late
+        for mid, rec in st["messages"].items() if out else ():
             for a in rec.get("actions", []):
-                if str(a.get("draft_id")) != str(a0["draft_id"]) or a.get("state") != "draft":
+                if str(a.get("draft_id")) not in out or a.get("state") not in ("draft", "off", "gone"):
                     continue
                 subj = re.sub(r"\s", "", clean_subject(a.get("subject") or rec["subject"]))
                 hit = [m for m in sent_msgs if m["time"] >= a["time"][:19]
                        and subj[:12] in re.sub(r"\s", "", clean_subject(m["subject"]))
                        and (not a.get("to") or set(a["to"]) & set(m["to"]))]
+                if hit and any(x is not a and x.get("state") == "sent" and x.get("type") == a.get("type") and x.get("groups") == a.get("groups") and set(x.get("to") or []) == set(a.get("to") or []) for x in rec["actions"]):
+                    hit = []                                       # 找到的是后来重新写、已经发出的那一封
+                if not hit and (a["state"] == "gone" or not whole):
+                    continue
+                if not hit and a["state"] == "off":                # 不发了的，你自己在邮箱里先删了
+                    a["erased"] = now().isoformat()
+                    changed += 1
+                    continue
                 a["state"] = "sent" if hit else "gone"
                 a["via"] = "outlook"
+                a.pop("gone_time", None)
+                if not hit:
+                    a["gone_time"] = now().isoformat()
                 if hit:
                     a["sent_time"] = hit[0]["time"]
                     if rec.get("split_learn"):
                         seen.append((mid, a.get("groups") or []))
                 changed += 1
+        for d, nm in (st.get("new_mails") or {}).items():          # 「写邮件」存的草稿没了：在已发送里找得到才算发出了，否则是删掉了
+            if nm.get("sent") or nm.get("off") or not (d in late or d in new_pending and not gone.get(d, True)):
+                continue
+            to, core = {x.lower() for x in nm.get("to") or []}, re.sub(r"\s", "", clean_subject(nm.get("subject") or ""))
+            hit = next((m for m in sent_msgs if m["time"] >= (nm.get("time") or "")[:19] and to & {x.lower() for x in m["to"]}
+                        and (to == {x.lower() for x in m["to"]} or core[:12] in re.sub(r"\s", "", clean_subject(m["subject"])))), None)
+            if not hit and (nm.get("gone") or not whole):
+                continue
+            nm.pop("gone", None)
+            nm.update({"sent": True, "sent_time": hit["time"]} if hit else {"gone": now().isoformat()})
+            from . import regular
+            regular.dropped(st, d, not hit)
+            changed += 1
         if changed:
             save_state(st)
         if seen:

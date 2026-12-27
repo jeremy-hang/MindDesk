@@ -37,8 +37,17 @@ def load():
     try:
         with open(_path(), encoding="utf-8") as f:
             d = json.load(f)
-    except (OSError, ValueError):
+    except OSError:
         d = {}
+    except ValueError:                                    # 文件坏了：换回备份，不能当成空的，下次一存就全没了
+        with _lock:
+            try:
+                with open(_path(), encoding="utf-8") as f:
+                    d = json.load(f)
+            except ValueError:
+                d = engine._rescue(_path()) or {}
+                d.pop("rescued", None)
+                _save(d)
     return {"on": d.get("on", True), "auto": d.get("auto", True), "items": d.get("items") or [],
             "signals": d.get("signals") or [], "learned_at": d.get("learned_at"), "dropped": d.get("dropped") or []}
 

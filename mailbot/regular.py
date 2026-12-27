@@ -440,8 +440,17 @@ def _sent_state(st, run):
     if run.get("sent"):
         return "sent"
     if run.get("draft"):
-        return "sent" if ((st.get("new_mails") or {}).get(str(run["draft"])) or {}).get("sent") else "draft"
+        nm = (st.get("new_mails") or {}).get(str(run["draft"])) or {}
+        return "sent" if nm.get("sent") else "new" if nm.get("gone") or nm.get("off") else "draft"
     return "new"
+
+
+def dropped(st, draft_id, on):
+    """这封草稿删掉了（或者撤销了）：写的是哪一期，那一期就算不发了。st 已加锁。"""
+    for s in (st.get("regular") or {}).values():
+        for x in s.get("runs") or []:
+            if str(x.get("draft") or "") == draft_id:
+                x["skip"] = bool(on)
 
 
 def _own(r, st, before=""):
@@ -1000,10 +1009,22 @@ def view(now=None):
     out = []
     for r in _all(cfg):
         s, nx = _st(st, r["id"]), next_slot(r, now)
-        runs = [{**{k: v for k, v in x.items() if k not in ("was", "look")}, "body": "", "gist": re.sub(r"\s+", " ", markup.plain(x["body"]))[:120], "state": _sent_state(st, x), "old": bool(x.get("was"))} for x in reversed(s["runs"])]
+        runs = [{**{k: v for k, v in x.items() if k not in ("was", "look")}, "body": "", "gist": re.sub(r"\s+", " ", markup.plain(x["body"]))[:120], "state": "skip" if x.get("skip") and _sent_state(st, x) == "new" else _sent_state(st, x), "old": bool(x.get("was"))} for x in reversed(s["runs"])]
         out.append({**{k: v for k, v in r.items() if k != "send"}, "words": words(r), "next": nx.isoformat(timespec="minutes") if nx and r.get("on", True) else None, "send": sends(cfg, r),
                     "notes": [n for n in reversed(s["notes"]) if not n.get("used")], "runs": runs, "wait": sum(1 for x in runs[:1] if x["state"] == "new"), "err": s.get("err")})
     return out
+
+
+def skip(rid, run_id, on=True):
+    """这一期不发了（只是不再提醒你看，内容留着；下一期照常从上次发出的那期接着写）。"""
+    with engine._lock:
+        st = engine.load_state()
+        run = next((x for x in _st(st, rid)["runs"] if x["id"] == run_id), None)
+        if not run:
+            raise ValueError("这一期已经不在了，请刷新")
+        run["skip"] = bool(on)
+        engine.save_state(st)
+    return {"id": rid}
 
 
 def open_run(rid, run_id):

@@ -229,6 +229,8 @@ def _p_regular(body):
         r = {"run": run["id"], "say": run["say"]}
     elif op == "run":
         r = regular.open_run(rid, str(body.get("run") or ""))
+    elif op == "skip":
+        r = regular.skip(rid, str(body.get("run") or ""), body.get("on") is not False)
     elif op == "send":
         r = regular.set_send(rid, body.get("on"))
     elif op != "get":
@@ -320,7 +322,7 @@ def _todo_view(t, st, now, warn=None):
     msgs = [m for m in msgs if m]
     last = max(msgs, key=lambda m: m["time"]) if msgs else None
     return {
-        "id": t["id"], "kind": t["kind"], "kind_label": "手动添加" if t.get("manual") else briefing.KIND_LABEL.get(t["kind"], ""),
+        "id": t["id"], "kind": t["kind"], "kind_label": "你答应的" if t.get("promise") else "手动添加" if t.get("manual") else briefing.KIND_LABEL.get(t["kind"], ""),
         "title": forward_title(t["title"]) if t["kind"] == "forward" else t["title"],
         # 合并了多封邮件的：说明直接用这几封的总结（有 AI 写过的用 AI 的，没有就按提交人分组计数），不再只显示其中一封
         "detail": (_thread_digest(t, st, msgs) if len(msgs) > 1 else "") or t.get("detail") or "", "status": t["status"],
@@ -336,7 +338,7 @@ def _todo_view(t, st, now, warn=None):
         "forward_msg": t.get("forward_msg"), "forward_groups": t.get("forward_groups") or [],
         "draft_groups": t.get("draft_groups") or [], "draft_notes": t.get("draft_notes") or [],
         "has_event": bool(t.get("event_id")),
-        "manual": bool(t.get("manual")), "priority": t.get("priority", 2), "star": bool(t.get("star")), "raw_deadline": t.get("deadline"),
+        "manual": bool(t.get("manual")), "promise": bool(t.get("promise")), "priority": t.get("priority", 2), "star": bool(t.get("star")), "raw_deadline": t.get("deadline"),
         "tags": t.get("tags") or [], "people": t.get("people") or [],
         "repeat": t.get("repeat"), "repeat_label": manual.repeat_label(t.get("repeat")),
         "note": t.get("detail") or "", "created": t.get("created", ""), "meeting": t.get("meeting") or "",
@@ -482,7 +484,7 @@ def _tips(st, d, now):
         return {"title": title or name(t), "full": t["title"], "summary": text, "cls": c,
                 "due": (lab.replace("已逾期 ", "逾期 ").replace(" 天后到期", "天后截止").replace("天后到期", "天后截止") + (f" · {md}" if md else "")) or (f"已等 {briefing.age_days(t, now)} 天" if briefing.age_days(t, now) else ("待转达" if t["kind"] == "forward" else ("今天记的" if t.get("manual") else "今天收到"))),
                 "has_due": bool(lab), "age": briefing.age_days(t, now),
-                "who": "手动添加" if t.get("manual") else engine.cn_name(t.get("sender_name", "")),
+                "who": "你答应的" if t.get("promise") else "手动添加" if t.get("manual") else engine.cn_name(t.get("sender_name", "")),
                 "manual": bool(t.get("manual")), "star": bool(t.get("star")),
                 "reason": short_reason(t, (why or "").replace("AI：", "")), "why": why or reason(t),
                 "id": t["id"], "msg_id": str(t["msg_ids"][-1]) if t["msg_ids"] else "", "kind": t["kind"],
@@ -887,10 +889,10 @@ def _check_code():
                 raise ValueError(f"新版本的 {os.path.basename(p)} 第 {e.lineno} 行有语法错误，先不重启") from e
 
 
-def _unread():
+def _unread(st):
     from . import notices
     try:
-        return notices.unread()
+        return notices.unread(st)
     except Exception:
         return 0
 
@@ -912,7 +914,7 @@ def api_data():
     tv = lambda lst: [_enrich(_todo_view(t, st, now, warn), t, st, cfg, dp) for t in lst]
     from . import waits
     return {
-        "now": now.isoformat(), "ui_ver": _ui_ver(), "stale": _code_ver() != CODE_VER, "boot": BOOT, "mail_kind": mail.kind(cfg), "has_outlook": any(mail.kind(b) == "outlook" for b in accounts.each(cfg)), "boxes": [{k: b[k] for k in ("key", "account", "name", "main", "on", "error", "kind")} for b in accounts.view(cfg)] if accounts.many(cfg) else [], "ol_hold": mail.held(), "win": osutil.WIN, "labels": scenes.labels(cfg), "tags": [t["name"] for t in scenes.scene(cfg).get("tags") or []], "update": _new_version(), "notices": _unread(), "last_scan": st.get("last_scan"), "stats": d["stats"], "tips": _tips(st, d, now),
+        "now": now.isoformat(), "ui_ver": _ui_ver(), "stale": _code_ver() != CODE_VER, "boot": BOOT, "mail_kind": mail.kind(cfg), "has_outlook": any(mail.kind(b) == "outlook" for b in accounts.each(cfg)), "boxes": [{k: b[k] for k in ("key", "account", "name", "main", "on", "error", "kind")} for b in accounts.view(cfg)] if accounts.many(cfg) else [], "ol_hold": mail.held(), "win": osutil.WIN, "labels": scenes.labels(cfg), "tags": [t["name"] for t in scenes.scene(cfg).get("tags") or []], "update": _new_version(), "notices": _unread(st), "last_scan": st.get("last_scan"), "stats": d["stats"], "tips": _tips(st, d, now),
         "alerts": tv(d["alerts"]), "forwards": tv(d["forwards"]), "mine": tv(d["mine"]),
         "approves": tv(d["approves"]), "suspected": tv(d["suspected"]), "snoozed": tv(d["snoozed"]),
         "late": [{k: r.get(k) for k in ("id", "time", "subject", "sender_name", "summary", "category")} for r in engine.late_list(st)],
@@ -920,7 +922,7 @@ def api_data():
         "done_total": sum(1 for t in st["todos"].values() if t["status"] == "done"),
         "groups": [p["name"] for p in cfg["groups"]],
         "scan": engine.SCAN_STATUS, "warn_days": warn,
-        "ai_enabled": llm.ready(engine.ai_conf(cfg)),
+        "ai_enabled": llm.ready(engine.ai_conf(cfg)), "ai_down": llm.trouble(engine.ai_conf(cfg)),
         "ai": {"enabled": bool(cfg["ai"].get("enabled")), "active": cfg["ai"].get("active"),
                "models": [{"id": m["id"], "name": m.get("name") or m.get("model")} for m in cfg["ai"].get("models", [])]},
         "home": cfg["home"], "home_v": 3,
@@ -1054,13 +1056,13 @@ def api_box(box, days=30, force=False, saved=False):
 
 
 def _box_out(c, box, days):
-    from . import boxes
+    from . import boxes, dropped
     st = engine.load_state()
     mine = set(st.get("new_mails", {}))
     for d in st.get("drafts", []):
         mine.update(str(x.get("draft_id")) for x in (d.get("result") or {}).get("drafts", []))
     cut = (dt.datetime.now() - dt.timedelta(days=days)).isoformat() if box == "sent" else ""
-    return {"result": [dict(m, by_app=m["id"] in mine, wait=boxes.wait_for(st, m) if box == "sent" else None) for m in c["rows"] if m["time"] >= cut],
+    return {"result": [dict(m, by_app=m["id"] in mine, wait=boxes.wait_for(st, m) if box == "sent" else None) for m in c["rows"] if m["time"] >= cut and not (box == "drafts" and dropped.hidden(st, m["id"], c["time"]))],
             "warn": "", "time": c["time"]}
 
 
@@ -1076,6 +1078,29 @@ def api_box_msg(mid):
         import html
         return {"html": html.escape(old["body"]).replace("\n", "<br>"), "quote": "", "saved": True}
     return {"html": mailhtml.clip(r["html"], compose.SHOW_MAX), "quote": mailhtml.clip(r["quote"], compose.SHOW_MAX)}
+
+
+def _sync_bg(msg, fn, then=None):
+    """要占着「正在扫描」的后台任务都从这里起：不管做成、没做成还是一开始就没做，最后都会放开，没做成的原因写在左下角。
+    then：做成以后接着做、不算扫描的事。已经有人在扫就不做，返回 False。"""
+    if not engine.claim(msg):
+        return False
+
+    def run():
+        try:
+            r = fn()
+            if isinstance(r, dict) and r.get("error"):
+                raise ValueError(r["error"])
+        except Exception as e:
+            engine.SCAN_STATUS["last_error"] = reason.why(e)
+            engine.log(f"后台任务出错：{e}")
+            return
+        finally:
+            engine.leave()
+        if then:
+            _bg(then)
+    threading.Thread(target=run, daemon=True).start()
+    return True
 
 
 def _bg(fn, *a, **kw):
@@ -1169,6 +1194,29 @@ def _p_storage(body):
     return {"freed": freed, "path": engine.HOME, "autostart": engine.load_config().get("autostart", True), "total": engine.folder_size(engine.DATA),
             "parts": [["附件", engine.folder_size(d("attachments")) + engine.folder_size(d("outgoing"))], ["待办和资料库", lib + engine.folder_size(d("kb")) + engine.folder_size(d("mailbox"))],
                       ["备份", engine.folder_size(d("backup"))]]}
+
+
+@route("/api/restore")
+def _p_restore(body):
+    """从每天的备份里放回误删、误改的。"""
+    from . import restore
+    op = body.get("op")
+    if op == "look":
+        return {"result": restore.preview(body.get("id"))}
+    if op == "go":
+        return {"result": restore.apply(body.get("id"), body.get("todos"), body.get("parts"))}
+    return {"points": restore.points()}
+
+
+@route("/api/ai_retry")
+def _p_ai_retry(body):
+    """AI 前面连不上，你点了「再试一次」。通了就把没整理完的接着做。"""
+    ai = engine.ai_conf(engine.load_config())
+    if not llm.ready(ai):
+        raise ValueError(llm.missing(ai) or "AI 模式没开，先到「设置 → 大模型」打开")
+    llm.complete(ai, "只回复两个字：正常", max_tokens=20)
+    _library_bg()
+    return {}
 
 
 @route("/api/place")
@@ -1301,13 +1349,18 @@ def _p_msg_category(body):
 
 @route("/api/scan")
 def _p_scan(body):
-    if engine.SCAN_STATUS["running"]:
-        return {"ok": False, "error": "正在扫描中"}
-    if body.get("auto") and mail.blocked():      # 打开程序时顺带的扫描：Outlook 弹过安全提示就不去碰，页面上会说明
+    full, auto = bool(body.get("full")), bool(body.get("auto"))
+    if auto and mail.blocked():                  # 打开程序时顺带的扫描：Outlook 弹过安全提示就不去碰，页面上会说明
         return {}
-    engine.SCAN_STATUS.update(running=True, msg="准备扫描……")
-    full = bool(body.get("full"))
-    _bg(lambda: _scan_now(full, True) if body.get("auto") else mail.user_sync(lambda: _scan_now(full)))
+
+    def run():
+        got = {}
+        if auto:
+            return engine.scan(full=full, auto=True)
+        mail.user_sync(lambda: got.update(engine.scan(full=full) or {}))
+        return got
+    if not _sync_bg("准备扫描……", run, flow.prepare):
+        return {"ok": False, "error": "正在扫描中"}
     return {}
 
 
@@ -1582,8 +1635,7 @@ def _p_boxes(body):
         if not ids["sent_folder_id"]:
             raise ValueError("没找到这个账号的「已发送」文件夹，请确认账号已在 Outlook 里登录并同步")
         k = accounts.add(acc, m, ids, str(body.get("name") or "").strip()[:20])
-        engine.SCAN_STATUS.update(running=True, msg="准备读取新加的邮箱……")
-        _bg(lambda: (_scan_now(), _library_bg(), _bg(_kb_backfill)))
+        _sync_bg("准备读取新加的邮箱……", engine.scan, lambda: (flow.prepare(), _library_bg(), _kb_backfill()))
     elif op == "main":
         accounts.make_main(k)
     elif op == "remove":
@@ -1713,6 +1765,8 @@ def _p_config(body):
 def _p_ai_test(body):
     m = dict(body)
     m["enabled"] = True
+    if llm.missing(m):
+        raise ValueError(llm.missing(m))
     return {"reply": llm.complete(m, "只回复两个字：正常", max_tokens=20)[:50]}
 
 
@@ -1761,6 +1815,9 @@ def _p_ai_mode(body):
             if body["enabled"] and not cfg["ai"].get("models"):
                 return {"ok": False, "error": "还没有添加模型，请先到「设置 → 大模型」添加"}
             turning_on = bool(body["enabled"]) and not cfg["ai"].get("enabled")
+            miss = llm.missing(dict(engine.ai_conf(dict(cfg, ai=dict(cfg["ai"], active=body.get("active") or cfg["ai"].get("active")))), enabled=True))
+            if turning_on and miss:                  # 开了也用不上，不能告诉他「已开启」
+                return {"ok": False, "error": miss}
             turning_off = not body["enabled"] and cfg["ai"].get("enabled")
             if turning_off:
                 cfg["ai"]["off_since"] = dt.datetime.now().isoformat(timespec="seconds")   # 已分好的不动，只记下关闭时间
@@ -1770,11 +1827,9 @@ def _p_ai_mode(body):
         engine.save_config(cfg)
     started = False
     since = cfg["ai"].get("off_since")
-    if turning_on and since and not engine.SCAN_STATUS["running"]:
+    if turning_on and since:
         # 重新打开：只补关闭期间进来的邮件（当时用规则分的），之前分好的不重新分类
-        engine.SCAN_STATUS.update(running=True, msg="AI 模式已开启：正在补分类关闭期间的邮件……")
-        _bg(engine.reclassify, 7, since)
-        started = True
+        started = _sync_bg("AI 模式已开启：正在补分类关闭期间的邮件……", lambda: engine.reclassify(7, since))
     return {"reclassify": started}
 
 
@@ -1784,8 +1839,10 @@ def _p_forward_preview(body):
     rec = engine.load_state()["messages"].get(str(body["msg_id"])) or {}
     drafted = any(a.get("type") == "relay" and a.get("state") == "draft" for a in rec.get("actions") or [])
     r = forward.prepare(body["msg_id"], body.get("groups") or None, body.get("split_opts") or (forward._keep_opts(rec) if drafted else None) or None)
-    r["drafts"] = [{"id": str(a["draft_id"]), "provs": a.get("groups") or [], "to": a.get("to") or [], "files": a.get("files") or [], "sent": a.get("state") == "sent", "time": a.get("time")}
-                   for a in rec.get("actions") or [] if a.get("type") in ("forward", "relay") and a.get("draft_id") and a.get("state") in ("draft", "sent") and not a.get("empty")]
+    r["drafts"] = [{"id": str(a["draft_id"]), "provs": a.get("groups") or [], "to": a.get("to") or [], "files": a.get("files") or [], "sent": a.get("state") == "sent", "off": a.get("state") == "off", "erased": bool(a.get("erased")), "time": a.get("time")}
+                   for a in rec.get("actions") or [] if a.get("type") in ("forward", "relay") and a.get("draft_id") and a.get("state") in ("draft", "sent", "off") and not a.get("empty")]
+    if all(d["off"] for d in r["drafts"]):               # 都不发了：打开就是重新拆分
+        r["drafts"] = []
     return {"result": r}
 
 
@@ -1822,13 +1879,20 @@ def _p_forward_ai_body(body):
 
 @route("/api/forward/create")
 def _p_forward_create(body):
-    r = forward.create(body["msg_id"], body["items"])
-    if r["drafts"] and body.get("replace"):               # 在写好的草稿上接着改的：新的换掉旧的
+    r = forward.create(body["msg_id"], body["items"], replace=bool(body.get("replace")))
+    if r["drafts"] and body.get("replace"):               # 在原来的草稿上改好了：不再要的那几份删掉
         r["swept"] = forward.retire(body["msg_id"], [d["draft_id"] for d in r["drafts"]], [d["group"] for d in r["drafts"]] if r.get("error") else None)
     if r["drafts"]:                                       # 自己重新拆过了：以前自动处理没成的原因不再显示
         from . import autorules
         autorules.noted(body["msg_id"], "")
     return {"result": r}
+
+
+@route("/api/draft/drop")
+def _p_draft_drop(body):
+    from . import dropped
+    f = dropped.restore if body.get("back") else dropped.left if body.get("check") else dropped.drop
+    return {"result": f([str(i) for i in body.get("ids") or []])}
 
 
 @route("/api/forward/dismiss")
@@ -1853,7 +1917,7 @@ def _p_box_refine(body):
 @route("/api/box/update_draft")
 def _p_box_update_draft(body):
     from . import boxes
-    r = boxes.update_draft(body["id"], (body.get("subject") or "").strip(), body.get("body") or "")
+    r = boxes.update_draft(body["id"], (body.get("subject") or "").strip(), None if body.get("keep_body") else body.get("body") or "", body.get("to"), body.get("cc"), body.get("drop") or [], body.get("add") or [])
     _BOX_CACHE.clear()
     return {"result": r}
 
@@ -1933,6 +1997,28 @@ def _p_compose_save(body):
     return {"result": compose.save(body["email_id"], body["draft"])}
 
 
+@route("/api/changes")
+def _p_changes(body):
+    """和上一期比。op：peek 只看有没有上一期、比过没有（很快）；run 比一遍；ai 再请 AI 说重点。"""
+    from . import autorules, changes
+    mid, op = str(body.get("id") or ""), body.get("op") or "peek"
+    if op == "peek":
+        d = changes.saved(mid)
+        prev = d["prev"] if d else changes.before(mid)
+        rec = engine.load_state()["messages"].get(mid)
+        return {"result": {"prev": prev, "done": d, "auto": bool(rec and autorules.match(engine.load_config(), rec)), "can": bool(rec)}}
+    d = changes.run(mid, ai=op == "ai", again=bool(body.get("again")))
+    if not d.get("none"):
+        changes._done(mid, d)                              # 自己点着比的，自动化详情里也看得到
+    return {"result": d}
+
+
+@route("/api/precheck")
+def _p_precheck(body):
+    from . import compose
+    return {"result": compose.check_drafts(body["draft_ids"])}
+
+
 @route("/api/send/prepare_batch")
 def _p_send_prepare_batch(body):
     from . import compose
@@ -2006,10 +2092,11 @@ def _p_people_keep(body):
 
 @route("/api/reclassify")
 def _p_reclassify(body):
-    if engine.SCAN_STATUS["running"]:
+    days, ai = int(body.get("days") or 7), engine.ai_conf(engine.load_config())
+    if not llm.ready(ai):
+        return {"ok": False, "error": llm.missing(ai) or "AI 模式没开，先到「设置 → 大模型」打开"}
+    if not _sync_bg("准备用 AI 重新分类……", lambda: engine.reclassify(days)):
         return {"ok": False, "error": "正在扫描中，请稍后"}
-    engine.SCAN_STATUS.update(running=True, msg="准备用 AI 重新分类……")
-    _bg(engine.reclassify, int(body.get("days") or 7))
     return {}
 
 
@@ -2331,11 +2418,14 @@ class H(BaseHTTPRequestHandler):
         # 自定义请求头 + Host 校验，防止其他网页伪造请求
         if not self._ok_host() or self.headers.get("X-Mailbot") != "1":
             return self._send(403, {"error": "forbidden"})
-        n = int(self.headers.get("Content-Length") or 0)
         try:
+            n = int(self.headers.get("Content-Length") or 0)
             body = json.loads(self.rfile.read(n).decode("utf-8") or "{}")
-        except Exception:
-            body = {}
+            if not isinstance(body, dict):
+                raise ValueError("不是一组设置")
+        except (ValueError, OSError):            # 不能当成「什么都没填」接着做，会把设置存空
+            self.close_connection = True
+            return self._send(200, {"ok": False, "error": "这次点的没有完整传到后台，什么都没改。请再点一次，还不行就刷新页面"})
         path = self.path.split("?")[0]
         if RESTART["state"] == "moving":        # 这时写进去的会留在旧位置
             return self._send(200, {"ok": False, "error": "正在搬数据，请等它完成"})
@@ -2522,6 +2612,14 @@ def _tell_failed(cfg):
             notices.safe("system", f"{b['name']} 邮箱没收到新邮件：{b['error'][:60]}。其他邮箱照常", {"view": "settings"}, key=f"box:{b['key']}:{dt.date.today()}", popup=True, sub="有个邮箱没连上")
 
 
+def _tell_ai(cfg):
+    """AI 用不了：要你动手的（Key 失效、余额不足）马上说；断网这类会自己好的，半小时还没好、你又在用电脑才说。一天一次。"""
+    bad = llm.trouble(engine.ai_conf(cfg))
+    if bad and (bad["fix"] or time.time() - dt.datetime.fromisoformat(bad["since"]).timestamp() >= 1800 and osutil.idle_seconds() < 600):
+        from . import notices
+        notices.safe("system", f"AI 暂时用不了：{bad['why'][:120]}", {"view": "settings"}, key=f"ai:{dt.date.today()}", popup=bad["fix"], sub="AI 用不了")
+
+
 def _auto_sync():
     """看板开着时，按设置的间隔自动同步新邮件 + 处理状态（距上次扫描够久、Outlook 开着、没有扫描在跑才做）。"""
     import time
@@ -2560,6 +2658,7 @@ def _auto_sync():
             from . import update
             update.daily()
             memory.learn()
+            _tell_ai(engine.load_config())
         except Exception as e:
             engine.log(f"检查更新或整理记忆出错：{e}")
         try:

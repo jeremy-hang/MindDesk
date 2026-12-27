@@ -62,7 +62,7 @@ async function rvSend(){if(RV_BUSY)return;const t=rvCur(),r=t.ready,d=r.draft;aw
   if(/【[^】]*】/.test(d.body)){toast('正文里还有【】要你补充',4000);const b=$('#rv_body'),i=b.value.indexOf('【');b.focus();b.setSelectionRange(i,b.value.indexOf('】')+1);return}
   RV_BUSY=true;let s;try{s=r.saved?{ok:true,result:{draft_id:r.saved}}:await post('/api/compose/save',{email_id:r.mid,draft:d})}finally{RV_BUSY=false}
   if(!s.ok)return toast(s.error,6000);
-  if(!D.allow_send){RV.done++;RV.i++;toast('已存入草稿箱，检查后在邮箱里发送',5000);post('/api/edit/put',{key:'cmp:'+r.mid,data:null});await load();return rvDraw()}
+  if(!D.allow_send){RV.done++;RV.i++;toast('已存入草稿箱，检查后在邮箱里发送',5000);preCheck([s.result.draft_id]);post('/api/edit/put',{key:'cmp:'+r.mid,data:null});await load();return rvDraw()}
   r.saved=s.result.draft_id;                                                  // 取消发送后再点，不会多存一封
   const ok=await sendDrafts([s.result.draft_id]);if(!ok||!ok.sentIds.length)return;
   post('/api/edit/put',{key:'cmp:'+r.mid,data:null});RV.done++;RV.i++;await load();rvDraw()}
@@ -78,9 +78,9 @@ document.addEventListener('keydown',e=>{const m=$('#rvMask');if(!m||!m.classList
   if(e.key.length===1)run(e.key.toUpperCase())},true);
 
 /* 首页顶上的提示：补收的邮件、从备份恢复 */
-function homeNotes(){const l=D.late||[],r=D.rescued;return (r?`<div class="abar"><span class="ic amber">${ic('info')}</span><div class="t">数据文件坏了，已自动换回 ${esc(r.day)} 的备份<br><small>那天之后的邮件会重新读取；你手动做的修改可能要再做一次</small></div><button class="btn sm" onclick="post('/api/rescued_ok').then(load)">知道了</button></div>`:'')
+function homeNotes(){const l=D.late||[],r=D.rescued;return aiDownHtml()+(r?`<div class="abar"><span class="ic amber">${ic('info')}</span><div class="t">数据文件坏了，已自动换回 ${esc(r.day)} 的备份<br><small>那天之后的邮件会重新读取；你手动做的修改可能要再做一次</small></div><button class="btn sm" onclick="goSet('备份与恢复')">看看备份</button><button class="btn sm" onclick="post('/api/rescued_ok').then(load)">知道了</button></div>`:'')
   +(l.length?`<div class="abar"><span class="ic amber">${ic('inbox')}</span><div class="t">补收：以前漏掉的 ${l.length} 封邮件看起来要处理<br><small>${l.slice(0,3).map(m=>esc(m.subject)).join(' · ')}${l.length>3?' 等':''}</small></div>
     <button class="btn sm" onclick="lateAll(false)">都不用管</button><button class="btn sm" onclick="lateAll(true)">都加入待办</button><button class="btn sm pri" onclick="RV=null;openReview()">逐个看</button></div>`:'')
-  +(D.scene_ai_tip?`<div class="abar"><span class="ic">${ic('spark')}</span><div class="t">AI 已经开好了，可以让它读你的邮件，优化「${esc(D.scene_name)}」的分类和回复模板<br><small>你选好后才会生效</small></div>
+  +(D.scene_ai_tip&&!D.ai_down?`<div class="abar"><span class="ic">${ic('spark')}</span><div class="t">AI 已经开好了，可以让它读你的邮件，优化「${esc(D.scene_name)}」的分类和回复模板<br><small>你选好后才会生效</small></div>
     <button class="btn sm" onclick="sceneTipOff()">不用了</button><button class="btn sm pri" onclick="sceneAiGo()">让 AI 看看</button></div>`:'')}
 async function lateAll(add){const l=D.late||[];if(!await uiConfirm(add?`把这 ${l.length} 封都加入待办？`:`这 ${l.length} 封都不用管？\n邮件还在，只是不再提醒。`))return;const r=await post('/api/late',{ids:l.map(m=>m.id),add});toast(r.ok?(add?`已加入 ${r.n} 条待办`:'好的'):r.error);load()}

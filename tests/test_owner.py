@@ -18,23 +18,20 @@ class 改归属(unittest.TestCase):
 
     def setUp(self):
         OPS.setUp(self)
-        self.swaps, self.dropped, self.extra, self.outlook = [], [], {}, False
+        self.swaps, self.dropped, self.extra, self.gone, self.outlook = [], [], {}, {}, False
 
-        def swap(i, old, new):
+        def edit(i, subject=None, html=None, to=None, cc=None, drop=(), add=(), inline=None):
             if self.outlook:
-                return None
+                raise mail.NotInPlace("没有换成")
             self.swaps.append(i)
-            self.made[i]["files"] = [f for f in self.made[i]["files"] if os.path.basename(f) not in old] + list(new)
+            self.made[i].update({k: v for k, v in (("subject", subject), ("html", html), ("to", to), ("cc", cc)) if v is not None})
+            self.made[i]["files"] = [f for f in self.made[i]["files"] if os.path.basename(f) not in drop] + list(add)
             return [os.path.basename(f) for f in self.made[i]["files"]]
 
-        def drop(i, mark):
+        def drop(i):
             self.dropped.append(i)
-            if self.outlook:
-                self.made[i]["subject"] = mark + self.made[i]["subject"]
-                return False
-            del self.made[i]
-            return True
-        for n, f in (("swap_files", swap), ("retire_draft", drop), ("draft_files", lambda i: [os.path.basename(f) for f in self.made[i]["files"]] + self.extra.get(i, [])), ("drafts_exist", lambda l: {str(x): str(x) in self.made for x in l})):
+            self.gone[i] = self.made.pop(i)
+        for n, f in (("edit_draft", edit), ("delete_draft", drop), ("draft_files", lambda i: [os.path.basename(f) for f in self.made[i]["files"]] + self.extra.get(i, [])), ("drafts_exist", lambda l: {str(x): str(x) in self.made for x in l})):
             p = mock.patch.object(mail, n, f, create=True)
             p.start()
             self.addCleanup(p.stop)
@@ -107,27 +104,27 @@ class 改归属(unittest.TestCase):
 
     def test_一封没换成_说清楚_再选一次就重试(self):
         self.ignored()
-        with mock.patch.object(mail, "swap_files", side_effect=RuntimeError("邮箱没有响应")):
+        with mock.patch.object(mail, "edit_draft", side_effect=RuntimeError("邮箱没有响应")):
             r = forward.assign("71", "外协", "设计组")
         self.assertEqual((r["fail"], r["changed"]), ({"设计组": "邮箱没有响应"}, []))
         self.assertTrue(self.rec().get("auto_note"))                         # 没改成，提示要留着
         self.assertEqual(forward.assign("71", "外协", "设计组")["changed"], ["设计组"])
         self.assertIn("外协", self.said("1"))
 
-    def test_Outlook不能删东西_另写一封_旧的标作废(self):
-        """不删除是安全红线：正文、收件人照你在邮箱里改过的来，旧的那封只改标题，由你自己删。"""
+    def test_不能在原处换附件_另写一封_旧的删掉(self):
+        """正文、收件人照你在邮箱里改过的来，草稿箱里最后还是只有一封。"""
         self.ignored()
         self.outlook = True
         self.made["1"].update(subject="我改过的标题", to=["other@test.cn"])
         with mock.patch.object(boxes, "draft_text", lambda i: {"body": f"我改过的第{i}封", "context": "", "keep": 0}):
             r = forward.assign("71", "外协", "设计组")
-        self.assertEqual((r["changed"], r["old"], r["fail"], self.dropped), (["设计组"], ["设计组"], {}, ["1"]))
-        self.assertEqual((self.made["3"]["subject"], self.made["3"]["to"], self.made["1"]["subject"]), ("我改过的标题", ["other@test.cn"], forward.VOID + "我改过的标题"))
+        self.assertEqual((r["changed"], r["left"], r["fail"], self.dropped), (["设计组"], {}, {}, ["1"]))
+        self.assertEqual((self.made["3"]["subject"], self.made["3"]["to"], sorted(self.made)), ("我改过的标题", ["other@test.cn"], ["2", "3"]))
         self.assertIn("外协", self.said("3"))
         self.assertEqual({a["draft_id"]: a["state"] for a in self.rec()["actions"]}, {"1": "gone", "2": "draft", "3": "draft"})
         self.assertEqual(self.sent, [])
 
-    SIG = '<p style="margin:0"><b>Ming Wang</b> | 王小明</p><p>产品部</p><p>T：13800001111</p>'
+    SIG = '<p style="margin:0"><b>Ming Wang</b> | 王小明</p><p>产品部</p><p>T：138-0000-1111</p>'
     SHELLS = {"没有外壳": "{}", "整套外壳": "<html><body>{}</body></html>", "带样式的外壳": "<!DOCTYPE html><html><head><title>签名</title><style>p{{margin:0}}</style></head><body style='color:#333' lang=ZH>{}</body></html>",
               "head没写完": "<html><head><meta charset=utf-8><body>{}</body></html>"}
     OLD = "<div style='font-size:14px'><p>李一，你好：<br>附件是你们组的数据，请查收。{}<br>谢谢！</p></div>"
@@ -154,7 +151,7 @@ class 改归属(unittest.TestCase):
                         mine = [a["draft_id"] for a in self.rec()["actions"] if a.get("groups") == ["设计组"]]
                         self.assertEqual(len(mine), 3)
                         for i in mine[1:]:
-                            h = self.made[i]["html"]
+                            h = (self.made.get(i) or self.gone.get(i))["html"]
                             self.assertEqual([h.count(x) for x in ("李一，你好", "请查收", "谢谢！", "产品部")], [1, 1, 1, 1], (i, h))
                             self.assertIn(mid, h)
                             self.assertNotIn("<html", h)
@@ -193,7 +190,7 @@ class 改归属(unittest.TestCase):
         self.setUp()
         self.table()
         self.plan()
-        with mock.patch.object(compose, "_says", lambda *a: {"blank": True, "say": ""}):
+        with mock.patch.object(compose, "_says", lambda *a, **k: {"blank": True, "say": ""}):
             note, _ = self.run_it()
         self.assertEqual(self.sent, [])
         self.assertIn("没有正文", str(note))
@@ -211,7 +208,7 @@ class 改归属(unittest.TestCase):
     def test_Outlook草稿正文里有表格_不乱改_说清楚(self):
         self.ignored()
         self.outlook = True
-        with mock.patch.object(boxes, "draft_text", lambda i: {"body": "x", "context": "", "keep": 1}):
+        with mock.patch.object(boxes, "draft_text", lambda i: {"body": "x\n\n{保留内容1}", "context": "", "keep": 1}), mock.patch.object(mail, "read_html", side_effect=RuntimeError("没有响应")):
             r = forward.assign("71", "外协", "设计组")
         self.assertEqual((list(r["fail"]), self.dropped, len(self.made)), (["设计组"], [], 2))
         self.assertTrue(self.rec().get("auto_note"))
@@ -284,18 +281,31 @@ class 改归属(unittest.TestCase):
     def redo(self, groups=("设计组", "研发组")):
         old = [a["draft_id"] for a in self.rec()["actions"]]
         prep = forward.prepare("71")
-        r = forward.create("71", [{"group": i["group"], "to": i["to"], "cc": [], "subject": "s", "body": "b", "files": [f["name"] for f in i["files"]]} for i in prep["items"] if i["group"] in groups])
+        r = forward.create("71", [{"group": i["group"], "to": i["to"], "cc": [], "subject": "s", "body": "b", "files": [f["name"] for f in i["files"]]} for i in prep["items"] if i["group"] in groups], replace=True)
         return old, forward.retire("71", [d["draft_id"] for d in r["drafts"]])
 
-    def test_更新草稿_旧的收走_只剩一份(self):
+    def test_更新草稿_直接改原来那封(self):
         self.ignored()
+        self.extra = {"1": ["我加的.docx"]}                                  # 你自己另外加的附件：原样留着
         old, left = self.redo()
-        self.assertEqual((left, self.dropped, len(self.made)), ({"old": [], "left": {}}, old, 2))
+        self.assertEqual((left, self.dropped, self.swaps, sorted(self.made)), ({"left": {}}, [], old, old))
+        self.assertEqual([(a["draft_id"], a["state"], a["subject"]) for a in self.rec()["actions"]], [(i, "draft", "s") for i in old])
+        self.assertEqual({(d["subject"], len(d["files"])) for d in self.made.values()}, {("s", 1)})
+
+    def test_更新草稿_少发一份_那一份的草稿删掉(self):
+        self.ignored()
+        self.assertEqual((self.redo(("设计组",))[1], self.dropped, list(self.made)), ({"left": {}}, ["2"], ["1"]))
+
+    def test_更新草稿_不能在原处改_另写再删掉旧的(self):
+        self.ignored()
+        self.outlook = True
+        old, left = self.redo()
+        self.assertEqual((left, self.dropped, len(self.made)), ({"left": {}}, old, 2))
         self.assertEqual([a["state"] for a in self.rec()["actions"]], ["gone", "gone", "draft", "draft"])
 
-    def test_更新草稿_有你另外加附件的不收走_说原因(self):
+    def test_更新草稿_另写时_有你另外加附件的不删_说原因(self):
         self.ignored()
-        self.extra = {"1": ["我加的.docx", "image001.png"]}
+        self.outlook, self.extra = True, {"1": ["我加的.docx", "image001.png"]}
         _, left = self.redo()
         self.assertEqual((list(left["left"]), self.dropped), (["设计组"], ["2"]))
         self.assertIn("我加的.docx", left["left"]["设计组"])
@@ -309,7 +319,7 @@ class 改归属(unittest.TestCase):
             engine.save_state(st)
         self.made["88"] = {"files": []}
         self.redo()
-        self.assertEqual(self.dropped, ["2"])
+        self.assertEqual((self.dropped, self.swaps, self.made["88"]), ([], ["2"], {"files": []}))
 
 
 if __name__ == "__main__":

@@ -220,6 +220,22 @@ class 随手记(场地):
         self.at(D(2026, 12, 25, 17))
         self.assertIn("新机房谈妥了", self.asked)
 
+    def test_这期不发了_不再提醒_记的留到下一期(self):
+        rid = self.new()
+        regular.note(rid, "新机房谈妥了")
+        self.at(D(2026, 12, 18, 17))
+        see = lambda: next(((x["wait"], x["runs"][0]["state"]) for x in regular.view() if x["id"] == rid))
+        run = next(x for x in regular.view() if x["id"] == rid)["runs"][0]["id"]
+        self.assertEqual(see(), (1, "new"))
+        regular.skip(rid, run)
+        self.assertEqual(see(), (0, "skip"))
+        regular.skip(rid, run, False)
+        self.assertEqual(see(), (1, "new"))
+        regular.skip(rid, run)
+        self.at(D(2026, 12, 25, 17))
+        self.assertEqual(see(), (1, "new"))
+        self.assertIn("新机房谈妥了", self.asked)
+
     def test_删了能撤销(self):
         rid = self.new()
         a, b = regular.note(rid, "甲")["note"], regular.note(rid, "乙")["note"]

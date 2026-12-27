@@ -1,4 +1,4 @@
-"""从收到信到发出去，完整走一遍，只看最后发出的那封信对不对。邮箱用 realbox：和真的 Outlook 一样签名带网页外壳、草稿换不了附件。
+"""从收到信到发出去，完整走一遍，只看最后发出的那封信对不对。邮箱用 realbox：和真的 Outlook 一样签名带网页外壳、草稿的附件有时换不了（stiff）。
 
 真出过的事都是「每一段单独看都对，连起来发出去就错」：正文没了、签名两遍、信里混进样式代码、写好直接发出从来没发成过。
 所以这里不许把「读草稿正文」「发送」换成假的。
@@ -12,13 +12,15 @@ import io
 import os
 import re
 import shutil
+import subprocess
+import tempfile
 import unittest
 from unittest import mock
 
 import openpyxl
 import realbox
 
-from mailbot import autorules, boxes, collect, compose, defaults, engine, find, forward, imapbox, library, llm, mail, mailhtml, markup, newmail, outlook, quote, regular, writer
+from mailbot import autorules, boxes, collect, compose, defaults, dropped, engine, find, forward, imapbox, library, llm, mail, mailhtml, markup, newmail, outlook, quote, regular, waits, web, writer
 
 TEAMS = {"设计组": ("d", "李一一"), "研发组": ("y", "周五五"), "测试组": ("t", "吴九九")}
 TEXT = "各位好\n1. 附件请核对\n2. 25日前回复我\n苏晴"
@@ -88,19 +90,25 @@ class 走完整流程(unittest.TestCase):
         return [tuple(r) for r in realbox.book(raw)[sheet].iter_rows(min_row=2, values_only=True) if any(r)]
 
     def test_拆分_改归属_发出_一行不多一行不少(self):
-        extra = ["外协", "孙", "外协事项", 9]
+        for self.box.stiff, who in ((False, "外协"), (True, "外包")):      # 能在原处换附件的；不能的（另写一封，旧的删掉）
+            with self.subTest(self.box.stiff):
+                self.owner_changed(who)
+
+    def owner_changed(self, who):
+        n = len(self.box.trash)
+        extra = [who, "孙", "外协事项", 9]
         i = self.get("汇总进度", files=[xlsx("汇总进度1223.xlsx", table([extra]))])
         p = forward.prepare(i)
         forward.create(i, [dict(it, files=[f["name"] for f in it["files"]]) for it in p["items"]])
-        self.assertEqual(forward.assign(i, "外协", "设计组")["changed"], ["设计组"])
+        self.assertEqual(forward.assign(i, who, "设计组")["changed"], ["设计组"])
         ids = [a["draft_id"] for a in engine.load_state()["messages"][i]["actions"] if a["state"] == "draft"]
         out = self.send(ids)
         self.good(out, 3)
         self.assertEqual(sorted(sum((self.rows(m) for m in out), [])), sorted(tuple(r) for r in table([extra])[1:]))
         for m in out:
             g = next(g for g, (e, _) in TEAMS.items() if m["to"] == [f"{e}@test.cn"])
-            self.assertEqual({r[0] for r in self.rows(m)} - {"外协"}, {g})
-        self.assertEqual([d["subject"][:8] for d in self.box.drafts.values()], ["【已作废，请删除"])      # 旧的那封没跟着发出去
+            self.assertEqual({r[0] for r in self.rows(m)} - {who}, {g})
+        self.assertEqual((self.box.drafts, len(self.box.trash) - n), ({}, int(self.box.stiff)))      # 草稿箱里不留多余的
 
     def test_回复和转发_原文一个字不少(self):
         i = self.get("数据核对", table=[["事项", "数量"], ["甲", "12"]], files=[xlsx("数据.xlsx", table())])
@@ -163,6 +171,180 @@ class 走完整流程(unittest.TestCase):
         engine.scan()
         self.good(self.box.sent, 3)
         self.assertEqual(self.box.drafts, {})
+
+    def split(self, subject="汇总进度"):
+        """自动化拆好三封、等你发送；邮件带一条转发待办，还在追踪回复。返回 (自动化编号, 邮件编号, {组: 草稿编号})。"""
+        rid = autorules.add("split", sender="su@test.cn", keyword=subject)["id"]
+        i = self.get(subject, files=[xlsx(f"{subject}1225.xlsx", table())])
+        with engine._lock:
+            st = engine.load_state()
+            m = st["messages"][i]
+            for t in [t for t in st["todos"].values() if i in t["msg_ids"]]:
+                del st["todos"][t["id"]]
+            td = {"id": "t1", "key": "forward|x", "kind": "forward", "title": subject, "status": "open", "suspect_reason": "", "created": m["time"], "updated": m["time"],
+                     "first_time": m["time"], "last_time": m["time"], "msg_ids": [i], "subject": subject, "sender": "su@test.cn", "sender_name": "苏晴", "deadline": None, "done_at": None, "event_id": None, "priority": 2, "draft_groups": sorted(TEAMS)}
+            st["todos"]["t1"], m["todo_id"] = td, "t1"
+            for a in m["actions"]:
+                a["track"] = True
+                waits.add(st, i, a, engine.load_config())
+            engine.save_state(st)
+        return rid, i, {a["groups"][0]: str(a["draft_id"]) for a in m["actions"]}
+
+    def pend(self, rid):
+        n = len(autorules.detail(rid)["pending"])
+        self.assertEqual(next(x["wait"] for x in autorules.view()["items"] if x["id"] == rid), n)      # 左边列表上的数字和右边一致
+        return n
+
+    def test_不发了_能撤销_过后草稿真的删掉(self):
+        rid, i, ds = self.split()
+        old = {k: d["subject"] for k, d in self.box.drafts.items()}
+        one, rest = ds["设计组"], [ds["研发组"], ds["测试组"]]
+        self.assertEqual(self.pend(rid), 3)
+        pre = compose.send_prepare(one)                                    # 发送确认框开着的时候，在别处点了不发
+        self.assertEqual({k: v for k, v in dropped.drop([one]).items() if k != "off"}, {"sent": [], "todo": False})
+        with self.assertRaisesRegex(ValueError, "不发了"):
+            compose.send_confirm(one, pre["token"])
+        with self.assertRaisesRegex(ValueError, "不发了"):
+            compose.send_prepare(one)
+        st = engine.load_state()
+        self.assertEqual((self.pend(rid), st["todos"]["t1"]["draft_groups"]), (2, ["测试组", "研发组"]))
+        self.assertEqual([p["label"] for w in waits.view(st) for p in w["people"]].count("设计组"), 0)
+        r = dropped.drop(rest)
+        st = engine.load_state()
+        self.assertEqual((r["todo"], st["todos"]["t1"]["status"], self.pend(rid), waits.view(st), engine.msg_status(st["messages"][i])), (True, "done", 0, [], []))
+        engine.sync_status()                                               # 撤销的时间还没过：同步也不会急着删
+        self.assertEqual({k: d["subject"] for k, d in self.box.drafts.items()}, old)
+        r = dropped.restore([one, *rest])
+        st = engine.load_state()
+        self.assertEqual((len(r["back"]), r["left"], r["todo"], st["todos"]["t1"]["status"], st["todos"]["t1"]["draft_groups"]), (3, {}, True, "open", sorted(TEAMS)))
+        self.assertEqual((self.pend(rid), len(waits.view(st)[0]["people"]), dropped.sweep(0), len(self.box.drafts)), (3, 3, 0, 3))      # 撤销了的不会再被删
+        dropped.drop([one, rest[0]])
+        self.assertEqual((dropped.sweep(0), list(self.box.drafts), len(self.box.trash), dropped.left(ds.values())), (2, [rest[1]], 2, {}))
+        engine.sync_status()
+        engine.scan()                                                      # 再同步：不会又写一遍，也不会变回等你发送
+        self.assertEqual((len(self.box.drafts), self.pend(rid), self.box.sent), (1, 1, []))
+        self.assertEqual({(d["off"], d["erased"]) for d in autorules.detail(rid)["mails"][0]["drafts"]}, {(True, True), (False, False)})
+        self.assertIn("已删除邮件", "".join(dropped.restore([one])["left"].values()))
+        self.good(self.send([rest[1]]), 1)
+        self.assertEqual(dropped.drop([rest[1]])["sent"], ["测试组"])      # 已经发出去的：说来不及，不装作取消了
+
+    def test_不发了_各种意外都说清楚(self):
+        rid, i, ds = self.split()
+        a, b, c = ds.values()
+        dropped.drop([a])
+        with mock.patch.object(self.box, "delete_draft", side_effect=RuntimeError("Outlook 没有响应")):
+            self.assertEqual(dropped.sweep(0), 0)
+        self.assertIn("没有响应", dropped.left([a])[a])                    # 没删成：写明原因，仍然发不出去，下次同步接着删
+        self.assertIn("没有响应", next(d["why"] for d in autorules.detail(rid)["mails"][0]["drafts"] if d["id"] == a))
+        with self.assertRaisesRegex(ValueError, "不发了"):
+            compose.send_prepare(a)
+        with mock.patch.object(dropped.accounts, "why_not", lambda b, auto=False: "Outlook 没有打开"), mock.patch.object(mail, "drafts_exist", side_effect=AssertionError("没开就不该去碰它")):
+            self.assertEqual((dropped.sweep(0), dropped.left([a])), (0, {a: "Outlook 没有打开"}))
+        with mock.patch.object(dropped, "WAIT", 0):
+            dropped.sweep(0)
+        self.assertEqual((dropped.left([a]), a in self.box.drafts), ({}, False))
+        dropped.drop([b, c])
+        del self.box.drafts[b]                                             # 你在草稿箱里先删了
+        self.assertIn("已经删掉了", "".join(dropped.restore([b])["left"].values()))
+        self.box.sent.append(dict(self.box.drafts.pop(c), time=dt.datetime.now().isoformat(timespec="seconds")))      # 你又在 Outlook 里自己发出去了
+        dropped.sweep(0)
+        engine.sync_status()
+        got = {str(x["draft_id"]): (x["state"], bool(x.get("erased"))) for x in engine.load_state()["messages"][i]["actions"]}
+        self.assertEqual(got, {a: ("off", True), b: ("off", True), c: ("sent", False)})
+
+    def test_不发了以后又重新写了_旧的不能恢复(self):
+        rid, i, ds = self.split()
+        dropped.drop(list(ds.values()))
+        p = forward.prepare(i)
+        forward.create(i, [dict(it, files=[f["name"] for f in it["files"]]) for it in p["items"]])
+        self.assertIn("发重复", "".join(dropped.restore([ds["设计组"]])["left"].values()))
+        self.assertEqual((dropped.sweep(0), len(self.box.drafts)), (3, 3))       # 旧的删掉，新写的一封不动
+
+    def test_草稿箱里删自己写的_写邮件存的也行(self):
+        mine = self.box.create_draft("自己写的", "<p>x</p>", ["d@test.cn"])
+        did = newmail.save({"mode": "one", "to": ["d@test.cn"], "cc": [], "subject": "周会", "body": "好", "track": True})[0]["draft_id"]
+        self.assertEqual(len(waits.view()), 1)
+        self.assertEqual(sorted(dropped.drop([mine, did])["off"]), sorted([mine, did]))
+        self.assertEqual((waits.view(), [dropped.hidden(engine.load_state(), x, "9999") for x in (mine, did, "1")]), ([], [True, True, False]))
+        dropped.restore([did])
+        self.assertEqual((len(waits.view()), dropped.sweep(0), list(self.box.drafts)), (1, 1, [did]))
+        self.assertEqual([dropped.hidden(engine.load_state(), mine, t) for t in ("2020", "9999")], [True, False])      # 删之前读的列表里不再显示
+        del self.box.drafts[did]                                           # 在邮箱里直接删了：不能当成发出去了
+        engine.sync_status()
+        nm = engine.load_state()["new_mails"][did]
+        self.assertEqual((nm["sent"], bool(nm["gone"]), waits.view()[0]["people"][0]["gone"]), (False, True, True))
+
+    def test_草稿没了_已发送没读到就先不下结论(self):
+        rid, i, ds = self.split()
+        a, b, _ = ds.values()
+        letter = dict(self.box.drafts.pop(a), time=dt.datetime.now().isoformat(timespec="seconds"))
+        state = lambda x: next(y["state"] for y in engine.load_state()["messages"][i]["actions"] if str(y["draft_id"]) == x)
+        with mock.patch.object(self.box, "fetch_sent", side_effect=RuntimeError("读不了")):
+            engine.sync_status()
+        self.assertEqual(state(a), "draft")
+        engine.sync_status()
+        self.assertEqual(state(a), "gone")
+        self.box.sent.append(letter)                                       # 刚发出的信晚一步才出现在已发送里
+        engine.sync_status()
+        self.assertEqual((state(a), state(b)), ("sent", "draft"))
+
+    def test_更新草稿_原处改_正文没动就不碰(self):
+        rid, i, ds = self.split()
+        one = ds["设计组"]
+        tbl = "<table border=1><tr><td>甲</td><td>12</td></tr><tr><td>乙</td><td>13</td></tr></table>"
+        self.box.drafts[one]["html"] = "<p>你好：</p><p>请看<b>下表</b></p>" + tbl + "<p>谢谢</p>"
+        self.box.drafts[one]["files"].append(xlsx("我加的.xlsx", table()))
+        was = self.box.drafts[one]["html"]
+        seed = forward.drafted(i)
+        self.assertIn("{保留内容1}", seed["设计组"]["body"])
+        p = forward.prepare(i)
+        item = lambda body, same: [dict(it, to=["d@test.cn"] if it["group"] == "设计组" else it["to"], body=body if it["group"] == "设计组" else seed[it["group"]]["body"],
+                                        same=same, files=[f["name"] for f in it["files"]], track=True) for it in p["items"]]
+        for self.box.stiff in (False, True):
+            n = set(self.box.drafts)
+            forward.create(i, item(seed["设计组"]["body"], True), replace=True)
+            if not self.box.stiff:
+                d = self.box.drafts[one]
+                self.assertEqual((set(self.box.drafts), d["html"], d["to"], [os.path.basename(f) for f in d["files"]].count("我加的.xlsx")), (n, was, ["d@test.cn"], 1))
+                self.assertEqual(sorted(e for w in waits.view() for x in w["people"] for e in [x["email"]] if x["label"] == "设计组"), ["d@test.cn"])      # 收件人换了，等的人也换
+                forward.create(i, item(seed["设计组"]["body"].replace("请看", "请核对"), False), replace=True)
+                self.assertEqual((d["html"].count("请核对"), d["html"].count("<table"), "保留内容" in d["html"]), (1, 1, False))
+            else:
+                new = next(d for d in self.box.drafts.values() if d["id"] not in n and d["to"] == ["d@test.cn"])
+                self.assertEqual((new["html"].count("<table"), new["html"].count("请核对")), (1, 1))      # 另写的那封也一个字不少
+        warn = forward.create(i, item("表格：\n{保留内容1}", False))["warnings"]                          # 原来那封不在了：不能把占位的字发给对方
+        self.assertTrue(any("表格没有带过来" in w for w in warn))
+        self.assertFalse(any("保留内容" in d["html"] for d in self.box.drafts.values()))
+
+    def test_草稿箱里改收件人和附件_就在那一封上(self):
+        rid, i, ds = self.split()
+        one, up = ds["设计组"], newmail.upload("补充.txt", base64.b64encode(b"x").decode())["id"]
+        was, name = self.box.drafts[one]["html"], self.box.draft_files(one)[0]
+        r = boxes.update_draft(one, "改了标题", None, ["d@test.cn"], [], [name], [up])
+        d = self.box.drafts[one]
+        self.assertEqual((r["files"], d["subject"], d["to"], d["cc"], d["html"], len(self.box.drafts)), (["补充.txt"], "改了标题", ["d@test.cn"], [], was, 3))
+        a = next(x for x in engine.load_state()["messages"][i]["actions"] if str(x["draft_id"]) == one)
+        self.assertEqual((a["to"], a["files"], a["subject"]), (["d@test.cn"], [], "改了标题"))
+        text = boxes.draft_text(one)["body"]
+        web._p_box_update_draft({"id": one, "subject": "再改", "body": text, "keep_body": True})                  # 页面说正文没动：格式原样
+        self.assertEqual((d["subject"], d["html"]), ("再改", was))
+        web._p_box_update_draft({"id": one, "subject": "再改", "body": "只剩这句", "keep_body": False})
+        self.assertIn("只剩这句", d["html"])
+        self.box.stiff = True
+        with self.assertRaisesRegex(ValueError, "自己改"):
+            boxes.update_draft(one, "x", None, ["y@test.cn"])
+
+    def test_不发了_自动发送也不会发(self):
+        rid, i, ds = self.split()
+        cfg = engine.load_config()
+        r = next(x for x in cfg["auto_rules"] if x["id"] == rid)
+        r["send_to"] = {g: {"to": [f"{e}@test.cn"], "cc": []} for g, (e, _) in TEAMS.items()}
+        r["send"] = autorules._sig(r)
+        engine.save_config(cfg)
+        dropped.drop([ds["研发组"]])
+        sent, left = compose.send_auto(i, rid, [{"draft_id": d, "group": g} for g, d in ds.items()])
+        self.assertEqual((sorted(sent), [g for g, w in left if "不发了" in w]), (["测试组", "设计组"], ["研发组"]))
+        self.good(self.box.sent, 2)
 
     def test_自动整封转发_直接发出(self):
         rid = autorules.add("forward_to", sender="su@test.cn", keyword="值班安排", to=["d@test.cn"], cc=["y@test.cn"])["id"]
@@ -269,16 +451,85 @@ class Word写的信不丢字(unittest.TestCase):
             self.assertEqual(c.execute("SELECT count(*) FROM cards_fts WHERE id='没有这张卡片'").fetchone()[0], 0)
 
 
-class 发送只有一个出口(unittest.TestCase):
-    def test_只有compose的两个函数会发(self):
-        """各个邮箱的发送函数只认这两个调用者：别处写了也发不出去，还会骗人说「不确定发出去没有」。"""
-        at = []
-        for f in glob.glob(os.path.join(sandbox.ROOT, "mailbot", "*.py")):
-            with open(f, encoding="utf-8") as fh:
-                tree = ast.parse(fh.read())
-            for fn in [x for x in ast.walk(tree) if isinstance(x, ast.FunctionDef)]:
-                at += [(os.path.basename(f), fn.name) for c in ast.walk(fn) if isinstance(c, ast.Call) and isinstance(c.func, ast.Attribute) and c.func.attr == "send_confirmed_draft"]
-        self.assertEqual(sorted(at), [("compose.py", "send_auto"), ("compose.py", "send_confirm")])
+class Mac的Outlook草稿(unittest.TestCase):
+    """只许动草稿箱里的那一封：别的邮件，这条路走不通。"""
+    def run_(self, f, info=None, files=None):
+        did = []
+        files = iter(files or [])
+        ps = [mock.patch.object(outlook, "_exec", lambda s, t: did.append(s) or ""), mock.patch.object(outlook, "draft_files", lambda i: next(files)),
+              mock.patch.object(outlook, "draft_info", lambda i: dict(info or {}))]
+        for p in ps:
+            p.start()
+            self.addCleanup(p.stop)
+        try:
+            return did, f()
+        finally:
+            for p in ps:
+                p.stop()
+
+    def test_只有草稿能删_别的指令照样拦(self):
+        did, _ = self.run_(lambda: outlook.delete_draft("77"))
+        self.assertEqual((did[0].count("delete m"), did[0].count("outgoing message id 77"), did[0].index("NOT-A-DRAFT") < did[0].index("delete m")), (1, 1, True))
+        for bad in ("delete message id 5", "permanently delete m", "delete m2", "delete attachment 1 of message id 5", "delete folder 1", "send m", "move m to f", "delete m & delete message 1"):
+            with self.subTest(bad), mock.patch.object(outlook, "_exec", side_effect=AssertionError("不该执行到这里")):
+                with self.assertRaises(outlook.SafetyViolation):
+                    outlook._on_draft("77", [bad])
+                with self.assertRaises(outlook.SafetyViolation):
+                    outlook._osa(bad)
+        with mock.patch.object(outlook, "_exec", side_effect=AssertionError("不该执行到这里")), self.assertRaises(outlook.SafetyViolation):
+            outlook._osa("delete m")                       # 平常的路子上，删草稿也不行
+        with open(outlook.__file__, encoding="utf-8") as f:
+            src = f.read()
+        self.assertEqual((src.count("_exec("), src.count("_on_draft("), src.count("permanently")), (3, 5, 1))      # 多一处调用就要重新想清楚；permanently 只出现在拦截表里
+        with mock.patch.object(outlook, "_exec", side_effect=RuntimeError("AppleScript 出错: NOT-A-DRAFT (9001)")), self.assertRaisesRegex(ValueError, "不在草稿箱"):
+            outlook.delete_draft("77")
+
+    def test_原处改_只改变了的_改完核对(self):
+        info = {"subject": '进度 "12月"', "to": ["a@test.cn"], "cc": []}
+        did, got = self.run_(lambda: outlook.edit_draft("77", '进度 "12月"', None, ["A@test.cn"], [], ["甲.xlsx"], ["/x/甲.xlsx"]), info, [["甲.xlsx", "我加的.docx"], ["我加的.docx", "甲.xlsx"]])
+        self.assertEqual((len(did), got), (1, ["我加的.docx", "甲.xlsx"]))
+        self.assertNotRegex(did[0], "set subject|set content|make new (to|cc)")                                       # 没变的不碰
+        self.assertLess(did[0].index("make new attachment"), did[0].index("delete attachment"))                      # 先加后删
+        self.assertNotRegex(did[0], r"items? \d.*thru .* of \((name|id) of every")                                    # 真实 Outlook 会报「无效的范围」，要先存下来再取
+        did, _ = self.run_(lambda: outlook.edit_draft("77", '进度 "12月"', None, ["a@test.cn"]), info, [["甲.xlsx"]])
+        self.assertEqual(did, [])
+        for after in (["我加的.docx"], ["甲.xlsx", "甲.xlsx", "我加的.docx"]):                                         # 没加上、旧的没去掉
+            with self.assertRaises(outlook.NotInPlace):
+                self.run_(lambda: outlook.edit_draft("77", drop=["甲.xlsx"], add=["/x/甲.xlsx"]), info, [["甲.xlsx", "我加的.docx"], after])
+        with self.assertRaises(outlook.NotInPlace):
+            self.run_(lambda: outlook.edit_draft("77", to=["b@test.cn"]), info, [["甲.xlsx"], ["甲.xlsx"]])
+
+    def test_换附件中途出错_刚加的收回去(self):
+        info, was = {"subject": "旧", "to": [], "cc": []}, ["甲.xlsx", "我加的.docx"]
+        for now, want in ((was + ["甲.xlsx"], ["repeat with k from 3 to 3 by -1"]), (was, []), (["甲.xlsx"] + was, [])):      # 第三种顺序对不上，认不准就不碰
+            did = []
+            def go(s, t):
+                did.append(s)
+                if len(did) == 1:
+                    raise RuntimeError("AppleScript 出错: 无效的范围。 (-1720)")
+                return ""
+            files = iter([was, now])
+            with self.subTest(now), mock.patch.object(outlook, "_exec", go), mock.patch.object(outlook, "draft_info", lambda i: dict(info)), mock.patch.object(outlook, "draft_files", lambda i: next(files)):
+                with self.assertRaisesRegex(outlook.NotInPlace, "无效的范围"):
+                    outlook.edit_draft("77", "新", drop=["甲.xlsx"], add=["/x/甲.xlsx"])
+                self.assertLess(did[0].index("attachment"), did[0].index("set subject"))                              # 附件先改，出错时别的还没动
+                self.assertEqual([x.strip() for s in did[1:] for x in s.split("\n") if "repeat with k" in x], want)
+
+    @unittest.skipUnless(os.path.exists("/Applications/Microsoft Outlook.app") and shutil.which("osacompile"), "没有装 Mac 版 Outlook")
+    def test_脚本语法对得上(self):
+        """只编译，不执行。"""
+        full = []
+        with mock.patch.object(outlook, "_exec", lambda s, t: full.append(s) or ""), mock.patch.object(outlook, "draft_info", lambda i: {"subject": "", "to": ["a@x.cn"], "cc": ["d@x.cn"]}), mock.patch.object(outlook, "draft_files", lambda i: ["甲.xlsx"]):
+            for f in (lambda: outlook.edit_draft("77", 'a"b', "<p>x</p>", ["b@x.cn"], ["c@x.cn"], ["甲.xlsx"], ["/x/甲.xlsx"]), lambda: outlook.delete_draft("77")):
+                try:
+                    f()
+                except outlook.NotInPlace:
+                    pass
+        self.assertEqual(len(full), 3)
+        with tempfile.TemporaryDirectory() as d:
+            for s in full:
+                p = subprocess.run(["osacompile", "-o", os.path.join(d, "x.scpt"), "-"], input=s, capture_output=True, text=True)
+                self.assertEqual((p.returncode, p.stderr), (0, ""))
 
 
 if __name__ == "__main__":

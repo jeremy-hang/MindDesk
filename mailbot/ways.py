@@ -32,7 +32,7 @@ def _core(s):
 
 def _acts(m, names):
     """在 MindDesk 里做过的，写成一句话。拆分的几份合成一条。"""
-    acts = [a for a in m.get("actions") or [] if a.get("state") != "gone"]
+    acts = [a for a in m.get("actions") or [] if a.get("state") not in engine.DROPPED]
     nm = lambda es: "、".join(names.get(str(e).lower(), str(e)) for e in es or [])
     out, relay = [], [a for a in acts if a.get("type") == "relay"]
     if relay:

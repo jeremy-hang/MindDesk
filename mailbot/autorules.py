@@ -28,6 +28,7 @@ ACTIONS = {
     "forward_to": ("转发给 {to}，放进草稿箱", "forward", True),
     "to_group": ("发给对应的人，放进草稿箱", "forward", True),        # 按内容认，见 topics
     "star": ("加进待办，标为重点", "todo", True),
+    "changes": ("告诉我和上期比有什么变化", "", True),                # 只比、只告诉你，不改分类，见 changes；别的几种在处理完以后也会比
     "todo": ("加进待办", "todo", False),
     "forward": ("算「需要转发」", "forward", False),
     "fyi": ("不提醒（归到仅供知悉）", "fyi", False),
@@ -448,7 +449,8 @@ def add(action, msg_id=None, sender="", keyword="", to=None, example="", cc=None
                                                        "to": to, "cc": cc, "on": True, "created": now, "runs": 0, "last": None,
                                                        **({"quote": bool(quote)} if action == "forward_to" else {}), **({"tpl": tpl} if tpl else {})}])[-MAX:]
             lr["by"] = rid                                    # 跟着这条走：删了一起删，列表里不重复显示
-        cfg["learned_rules"] = (cfg["learned_rules"] + [lr])[-300:]
+        if cat:
+            cfg["learned_rules"] = (cfg["learned_rules"] + [lr])[-300:]
         engine.save_config(cfg)
     return {"id": rid if runs else lr["id"]}
 
@@ -911,6 +913,7 @@ by = "cases" 时：
 by = "subject" 时：
 - sender：发件人邮箱，从【最近发来邮件的人】里选，不限就空；keyword：从他最近的主题里取不会变的一段，原文连续，不写日期、编号
 - action：{acts}；to、cc 只有 forward_to 填，写法同上
+  · 他只是想知道每一期有什么变化（「和上周比」「有什么变化告诉我」「帮我对比」），一定是 by = "subject"、action = changes
 都要写：
 - with_original：他明说要带上原邮件时填 true，其他都 false
 - say：一句话复述你理解的规则，50 字内
@@ -993,7 +996,7 @@ def write_tpl(text, tpl, kind, learn_ids=None):
 
 
 TEXT_MAX = 2000                                # 一句话新建、一句话修改最多看多少字
-AI_ACTS = ("to_group", "split", "forward_to", "star", "todo", "fyi", "low")
+AI_ACTS = ("to_group", "split", "forward_to", "changes", "star", "todo", "fyi", "low")
 
 
 _NOT = r"(?:那份|那边|那里|这份|的|部门|就|先|以后|也|都|暂时|暂)*(?:不用|不要|不需要|不必|不|别|无需)(?:再|给|用)*(?:发|管|转|拆给|收|通知|了|$|(?=[，。；,;、\s]))"
@@ -1386,17 +1389,18 @@ def history(rid=None, sender="", keyword="", limit=30):
                 continue
         elif not ((not sender or s2 == sender) and learn.same_kind(k2, k, bool(sender))) and not (rid and m.get("ai_rule") == rid):
             continue
-        acts = [a for a in m.get("actions") or [] if a.get("state") != "gone"]
+        all_ = [a for a in m.get("actions") or [] if a.get("state") != "gone"]
+        acts = [a for a in all_ if a.get("state") != "off"]
         sent = [a for a in acts if a.get("state") == "sent"]
         groups = list(dict.fromkeys(g for a in acts for g in a.get("groups") or []))
         who = list(dict.fromkeys(names.get(e, e) for a in acts for e in a.get("to") or []))
         verb = next((done[a["type"]] for a in acts if a.get("type") in done), "")
         drafts = [{"id": str(a["draft_id"]), "kind": done.get(a.get("type"), ""), "to": a.get("to") or [], "cc": a.get("cc") or [],
-                   "groups": a.get("groups") or [], "files": a.get("files") or [], "sent": a.get("state") == "sent", "time": a.get("time") or ""}
-                  for a in acts if a.get("draft_id")]
+                   "groups": a.get("groups") or [], "files": a.get("files") or [], "sent": a.get("state") == "sent", "off": a.get("state") == "off", "erased": bool(a.get("erased")), "why": ((st.get("erase") or {}).get(str(a["draft_id"])) or {}).get("why") or "", "time": a.get("time") or ""}
+                  for a in all_ if a.get("draft_id")]
         out.append({"id": m["id"], "time": m["time"], "subject": m["subject"], "category": m.get("category"), "auto": bool(m.get("auto_by")), "ai": m.get("ai_rule") == rid and bool(rid),
-                    "did": (f"{verb}给 {'、'.join((who or groups) if verb == '转发' else (groups or who))[:60]}" if verb else ("已在邮箱里处理" if m.get("ol_replied") or m.get("ol_forwarded") else "")),
-                    "state": ("已发送" if sent and len(sent) == len(acts) else "草稿" if acts else ""), "n": len(acts), "drafts": drafts, "note": note_of(m, st)})
+                    "did": (f"{verb}给 {'、'.join((who or groups) if verb == '转发' else (groups or who))[:60]}" if verb else ("已在邮箱里处理" if m.get("ol_replied") or m.get("ol_forwarded") else "不发了" if all_ else "")),
+                    "state": ("已发送" if sent and len(sent) == len(acts) else "草稿" if acts else ""), "n": len(acts), "drafts": drafts, "note": note_of(m, st), "diff": m.get("diff")})
         if len(out) >= limit:
             break
     return out
@@ -1614,7 +1618,7 @@ def follow(cfg, names=None, emails=None):
 def detail(rid=None, sender="", keyword="", action="", to=None, cc=None):
     """详情：每次怎么做（拆给谁、收件人、抄送）、概况（来过几封、处理了几封、自动做了几次、发出去几封）、还没发的草稿、历史。"""
     h = history(rid, sender, keyword, limit=60)
-    pend = [dict(d, mid=m["id"], subject=m["subject"], mtime=m["time"], note=m["note"]) for m in h for d in m["drafts"] if not d["sent"]]
+    pend = [dict(d, mid=m["id"], subject=m["subject"], mtime=m["time"], note=m["note"]) for m in h for d in m["drafts"] if not d["sent"] and not d["off"]]
     r = _rule(rid) if rid else {}
     act = r.get("action") or action or ""
     return {"mails": h[:30], "pending": pend[:30], "plan": plan(act, h, r.get("to") if rid else to, r.get("cc") if rid else cc, rid),
@@ -1655,7 +1659,7 @@ def view():
     wait = {}                                                   # 每条自动化做好、还没发的草稿
     for m in engine.load_state()["messages"].values():
         if m.get("auto_by"):
-            n = sum(1 for a in m.get("actions") or [] if a.get("draft_id") and a.get("state") not in ("sent", "gone"))
+            n = sum(1 for a in m.get("actions") or [] if a.get("draft_id") and a.get("state") not in ("sent", *engine.DROPPED))
             wait[m["auto_by"]] = wait.get(m["auto_by"], 0) + n
     cat2act = {"forward": "forward", "todo": "todo", "fyi": "fyi", "low": "low", "meeting": "meeting"}
     items = []

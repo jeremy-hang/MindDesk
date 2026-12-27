@@ -22,10 +22,10 @@ def _load():
             d = json.load(f)
     except FileNotFoundError:
         return {}
-    except ValueError:                                 # 文件坏了：留一份，不直接盖掉
-        osutil.replace(_path(), _path() + ".bad")
-        engine.log("历史对话文件读不出来，已另存为 chats.json.bad")
-        return {}
+    except ValueError:                                 # 文件坏了：坏的另存一份，换回最近的备份
+        d = engine._rescue(_path()) or {}
+        d.pop("rescued", None)
+        _save(d)
     return d if isinstance(d, dict) else {}
 
 

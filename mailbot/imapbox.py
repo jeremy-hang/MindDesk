@@ -6,7 +6,7 @@
 
 【安全红线】和 outlook.py 一致：
 - 只会写草稿；发送只有两条路：send_confirmed_draft（你在界面上二次确认后）和 send_to_self（收件人锁死为你自己）；
-- 不删除、不移动收到的邮件。唯一会从服务器移除的，是本工具自己替换掉或已经发出的那一封草稿；
+- 不删除、不移动收到的邮件。唯一会从草稿箱里移走的，是改过以后被替换的、已经发出的，和你说了要删的那一封草稿（删的进「已删除」，能找回）；
 - 全程加密连接，服务器不支持加密就不连。
 """
 import base64
@@ -1082,50 +1082,57 @@ def draft_files(draft_id):
     return [n for n, _ in _files(old, part.get_content() if part is not None else "")[0]]
 
 
-def _files(m, html):
-    """([(附件名, 内容)], [正文里用到的图片])"""
+def _files(m, html, was=""):
+    """([(附件名, 内容)], [正文里用到的图片])。was：改之前的正文，那时在正文里、现在不用了的图片，不能变成附件。"""
     cid_of = lambda p: (p.get("Content-ID") or "").strip().strip("<>")
-    pics = [p for p in m.walk() if p.get_content_maintype() == "image" and cid_of(p) and ("cid:" + cid_of(p)) in html]
+    used = lambda h: [p for p in m.walk() if p.get_content_maintype() == "image" and cid_of(p) and ("cid:" + cid_of(p)) in h]
+    pics, old = used(html), used(was)
     return ([(p.get_filename() or "附件", p.get_payload(decode=True) or b"") for p in m.walk()
-             if not p.is_multipart() and p not in pics and (p.get_filename() or p.get_content_disposition() == "attachment")],
+             if not p.is_multipart() and p not in pics and p not in old and (p.get_filename() or p.get_content_disposition() == "attachment")],
             [(cid_of(p), p.get_filename() or "image.png", p.get_payload(decode=True) or b"") for p in pics])
 
 
-def retire_draft(draft_id, mark):
-    """这封本工具自己写的草稿已经有新的代替：从草稿箱里清掉。返回 True。"""
+def delete_draft(draft_id):
+    """删掉草稿箱里的一封草稿：先放进「已删除」，放好了才从草稿箱移走，能找回来。"""
     r = _draft(draft_id)
     with _Session() as c:
+        try:
+            bin_ = _folder(c, "trash")
+        except MailError:
+            raise MailError("这个邮箱没有「已删除」文件夹，删了找不回来，所以没有删。请在邮箱里自己删")
+        _select(c, "drafts")
+        typ, d = c.uid("COPY", str(int(r["uid"])), _quote(bin_))
+        if typ != "OK":
+            raise MailError("没能放进「已删除」，草稿还在草稿箱里：" + _txt(d)[:100])
         _remove_draft(c, r["uid"])
-    return True
-
-
-def swap_files(draft_id, old, new):
-    """换掉一封草稿里叫这些名字的附件，主题、正文、收件人不变。返回现在的附件名。"""
-    got = []
-    for f in new:
-        with open(f, "rb") as fh:
-            got.append((os.path.basename(f), fh.read()))
-    return _rewrite(draft_id, None, None, (set(old), got))
 
 
 def update_draft(draft_id, subject, html):
     """改主题和正文，收件人、附件、引用关系不变。"""
-    _rewrite(draft_id, subject, html)
+    edit_draft(draft_id, subject, html)
 
 
-def _rewrite(draft_id, subject, html, swap=None):
-    """IMAP 不能原地修改：先存新的，确认存好了再移除旧的。swap：(去掉的附件名, 加上的 [(名字, 内容)])。"""
+def edit_draft(draft_id, subject=None, html=None, to=None, cc=None, drop=(), add=(), inline=None):
+    """在原来那封草稿上改，不给的不动。drop：去掉叫这些名字的附件；add：加上的文件。返回现在的附件名。
+    IMAP 不能原地修改：先存新的，确认存好了再移除旧的，编号不变。"""
+    got = []
+    for f in add:
+        with open(f, "rb") as fh:
+            got.append((os.path.basename(f), fh.read()))
     r = _draft(draft_id)
     with _Session() as c:
         old = email.message_from_bytes(_raw(c, r), policy=policy.default)
-        if swap:
-            part = old.get_body(("html", "plain"))
-            text = part.get_content() if part is not None else ""
-            subject, html = _hdr(old.get("Subject")), text if part is None or part.get_content_type() == "text/html" else _html.escape(text).replace("\n", "<br>")
-        files, inline = _files(old, html)
-        if swap:
-            files = [f for f in files if f[0] not in swap[0]] + swap[1]
-        msg = _build(_me(), subject, html, [a for _, a in _addrs(old, "To")], [a for _, a in _addrs(old, "Cc")], files=files, inline=inline)
+        part = old.get_body(("html", "plain"))
+        was = part.get_content() if part is not None else ""
+        if part is not None and part.get_content_type() != "text/html":
+            was = _html.escape(was).replace("\n", "<br>")
+        subject, html = _hdr(old.get("Subject")) if subject is None else subject, was if html is None else html
+        files, pics = _files(old, html, was)
+        files = [f for f in files if f[0] not in drop] + got
+        have = {p[0] for p in pics}
+        pics += [p for p in _inline_data(inline) if p[0] not in have]
+        ppl = lambda new, k: [a for _, a in _addrs(old, k)] if new is None else new
+        msg = _build(_me(), subject, html, ppl(to, "To"), ppl(cc, "Cc"), files=files, inline=pics)
         for k in ("In-Reply-To", "References"):
             if old.get(k):
                 msg[k] = re.sub(r"\s+", " ", str(old[k]))

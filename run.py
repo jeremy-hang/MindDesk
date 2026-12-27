@@ -306,6 +306,34 @@ def uninstall():
     print("\n最后把整个 MindDesk 文件夹删掉，就卸载干净了：" + engine.ROOT)
 
 
+def check(only=()):
+    """跑全部检查，几份同时跑（各用各的临时文件夹，互不影响）；后面写名字就只跑那几份，比如 check props boxes。"""
+    import subprocess
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    here = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tests")
+    fs = [f for f in os.listdir(here) if re.fullmatch(r"test_\w+\.py", f) and (not only or any(f in (x, f"test_{x}.py") for x in only))]
+    if not fs:
+        sys.exit("没有这份检查：" + "、".join(only))
+    fs.sort(key=lambda f: -os.path.getsize(os.path.join(here, f)))          # 大的先跑，最后不用干等它
+    t0, bad = time.time(), []
+
+    def one(f):
+        t = time.time()
+        r = subprocess.run([sys.executable, "-X", "utf8", os.path.join(here, f)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        return f, r.returncode, r.stdout.decode("utf-8", "replace"), time.time() - t
+    with ThreadPoolExecutor(max(1, min(6, (os.cpu_count() or 2) // 2))) as pool:      # 留一半给你干别的
+        for job in as_completed([pool.submit(one, f) for f in fs]):
+            f, code, text, sec = job.result()
+            n = re.findall(r"^Ran (\d+) test", text, re.M)
+            if code or not n:                                               # 中途崩掉、一条都没跑到的也算没过
+                bad.append(f)
+                print(f"✘ {f}（{sec:.0f} 秒）没有通过：\n{text}", flush=True)
+            else:
+                print(f"✔ {f}：{n[-1]} 项，{sec:.0f} 秒", flush=True)
+    print(f"\n{len(fs) - len(bad)}/{len(fs)} 份通过，用时 {time.time() - t0:.0f} 秒" + (f"。没有通过：{'、'.join(sorted(bad))}" if bad else ""))
+    sys.exit(1 if bad else 0)
+
+
 def main():
     osutil.setup()
     cmd = sys.argv[1] if len(sys.argv) > 1 else "open"
@@ -340,9 +368,7 @@ def main():
     elif cmd == "stop":
         print("已关闭" if stop_server() else "没有关闭成功")
     elif cmd == "check":                                  # 改完代码跑一遍：以前出过的问题有没有再出现
-        import subprocess
-        here = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tests")
-        sys.exit(max(subprocess.call([sys.executable, os.path.join(here, f)]) for f in sorted(os.listdir(here)) if re.fullmatch(r"test_\w+\.py", f)))
+        check(sys.argv[2:])
     elif cmd == "install":
         from mailbot import schedule
         cfg = dict(engine.load_config(), autostart=True)

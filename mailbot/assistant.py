@@ -52,6 +52,8 @@ TOOLS = [
                                                      "file": {"type": "string", "description": "附件文件名（或其中一部分），可空=第一个附件"},
                                                      "keyword": {"type": "string", "description": "只返回包含这个词的行（表头始终返回），可空"}},
                     "required": ["email_id"]}},
+    {"name": "compare_with_last", "description": "把一封定期来的邮件（周报、明细、通报这类）和它的上一期比：附件表格、正文里哪些数字变了，多了哪些行、少了哪些行。用户问「和上期比有什么变化」「这周比上周怎么样」时用。数字由程序算好，直接引用，不要自己再算。",
+     "parameters": {"type": "object", "properties": {"email_id": {"type": "string"}}, "required": ["email_id"]}},
     {"name": "list_waits", "description": "查看「等待回复」：转达 / 转发出去之后，每个人回了没有、什么时候回的、有没有交回附件。回答「谁还没回」「谁还没交表」时用。",
      "parameters": {"type": "object", "properties": {}}},
     {"name": "suggest_forward", "description": "建议把某封邮件转达（拆分分发）给同事：界面会打开「拆分分发」，由用户检查收件人、拆分后的附件和正文后再生成草稿。",
@@ -289,6 +291,13 @@ def run_tool(name, args, cfg, actions):
         return info
     if name == "read_attachment":
         return _read_attachment(str(args.get("email_id")), args.get("file") or "", args.get("keyword") or "")
+    if name == "compare_with_last":
+        from . import changes
+        try:
+            d = changes.run(str(args.get("email_id")), ai=False)
+        except Exception as e:
+            return {"error": reason.why(e)}
+        return {"note": d["none"]} if d.get("none") else {"last_issue": {k: d["prev"][k] for k in ("time", "subject")}, "changes": d["points"][:20] or "没有变化"}
     if name == "list_waits":
         from . import waits
         out = []

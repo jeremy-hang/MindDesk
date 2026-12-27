@@ -58,6 +58,8 @@ def _known(e):
             return "文件不在原来的位置了" + (f"：{str(e.filename).replace(chr(92), '/').rsplit('/', 1)[-1]}" if e.filename else "")
         if e.errno in (errno.ENOSPC, getattr(errno, "EDQUOT", -1)):
             return "磁盘空间满了，清理一些文件再试"
+    if isinstance(e, sqlite3.DatabaseError) and re.search("malformed|not a database", str(e)):
+        return "资料库文件坏了。重启 MindDesk 会自动换回最近的备份，缺的邮件会在后台补收"
     if isinstance(e, sqlite3.Error):
         return "资料库正忙，过一会再试" if "locked" in str(e) else "磁盘空间满了，清理一些文件再试" if "full" in str(e) else f"资料库读写出错：{e}"
     return ""

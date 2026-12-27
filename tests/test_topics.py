@@ -224,14 +224,14 @@ class 学到的要有出处(unittest.TestCase):
 
 
 class 签名只出现一次(unittest.TestCase):
-    SIG = "Ming Wang | 王小明\n产品部\nT：13800001111\nE：wxm@corp.test"
+    SIG = "Ming Wang | 王小明\n产品部\nT：138-0000-1111\nE：wxm@corp.test"
 
     def test_正文里已经有的去掉(self):
         cut = lambda b, **k: signs.cut(b, self.SIG, "王小明", **k)
         body = "李一，你好：\n请查收。\n谢谢！"
         for tail in ("\n" + self.SIG, "\n\n王小明\n产品部\n电话：138 0000 1111", "\nMing Wang | 王小明\n产品部", "\n--\n王小明\nwxm@corp.test\n\n"):
             self.assertEqual(cut(body + tail), body, tail)
-        for keep in (body, body + "\n王小明", "你好：\n有事打我电话 13800001111", "你好：\n请转给\n产品部", self.SIG, ""):      # 你自己写的一个名字、正文里提到电话部门的，不动
+        for keep in (body, body + "\n王小明", "你好：\n有事打我电话 138-0000-1111", "你好：\n请转给\n产品部", self.SIG, ""):      # 你自己写的一个名字、正文里提到电话部门的，不动
             self.assertEqual(cut(keep), keep)
         self.assertEqual(cut(body + "\n王小明", bare=True), body)
         self.assertEqual((signs.ready(self.SIG, self.SIG), signs.ready("王小明", self.SIG)), ("", "王小明"))       # 整封只有签名：后面还会加，不能变成两遍

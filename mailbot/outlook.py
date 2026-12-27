@@ -1,15 +1,19 @@
 """与 Mac 旧版 Outlook 通信（通过 AppleScript / osascript）。
 
-【安全红线】本模块只允许：读取邮件、保存附件、创建草稿、创建日历事项、设置分类。
+【安全红线】本模块只允许：读取邮件、保存附件、写草稿改草稿、创建日历事项、设置分类。
 任何包含 send / delete 等指令的 AppleScript 在执行前都会被拦截，不可关闭。
 例外一：send_to_self()，收件人锁死为你自己，发前核对实际收件人。
 例外二：send_confirmed_draft()：只发送一封指定的草稿，且只能由 compose.send_confirm() 在你于界面上
 二次确认（一次性确认码）之后调用；设置里没打开「允许发送邮件」时它也会拒绝。AI 和自动任务没有调用它的途径。
+例外三：_on_draft()：删一封草稿（进「已删除邮件」，能找回）、换草稿里的附件和收件人。脚本开头固定先核对：没发出、确实在草稿箱里；
+收到的、已发送的邮件走不了这条路。
 """
 import datetime as dt
 import os
 import re
 import subprocess
+import time
+import unicodedata
 
 from .osutil import notify  # noqa: F401  统一接口的一部分（见 mail.py）
 
@@ -27,6 +31,10 @@ class Later(RuntimeError):
 
 class SafetyViolation(Exception):
     pass
+
+
+class NotInPlace(RuntimeError):
+    """这封草稿没能在原处改成：由上层照着另写一封，再把原来的删掉。"""
 
 
 def _strip_literals(script: str) -> str:
@@ -47,6 +55,11 @@ def _safety_check(script: str):
 
 def _osa(script: str, timeout: int = 600) -> str:
     _safety_check(script)
+    return _exec(script, timeout)
+
+
+def _exec(script, timeout):
+    """只由 _osa 和 _on_draft 调用，两边都先过了安全检查。"""
     p = subprocess.run(["osascript", "-"], input=script, capture_output=True,
                        text=True, timeout=timeout)
     if p.returncode != 0:
@@ -312,13 +325,51 @@ def iter_folder(folder_expr: str, days: float, max_body: int = 3000, with_body: 
 
 def recent_ids(folder_expr: str, n: int, start: int = 1):
     """从第 start 封起最新 n 封邮件的编号。只取编号，几百封也只要零点几秒。"""
-    total = folder_count(folder_expr)
-    last = min(start + n - 1, total)
-    if last < start:
-        return []
-    raw = _osa(f'tell application "Microsoft Outlook"\nset v to id of messages {int(start)} thru {int(last)} of ({folder_expr})\nend tell\n'
-               "set AppleScript's text item delimiters to \",\"\nreturn v as string", timeout=120)
+    raw = _osa(f'''tell application "Microsoft Outlook"
+set f to {folder_expr}
+set z to count of messages of f
+if z > {int(start + n - 1)} then set z to {int(start + n - 1)}
+if z < {int(start)} then return ""
+set v to id of messages {int(start)} thru z of f
+end tell
+set AppleScript's text item delimiters to ","
+return v as string''', timeout=120)
     return [x.strip() for x in raw.split(",") if x.strip().isdigit()]
+
+
+def glance(folder_expr: str):
+    """看一眼收件箱：一共几封、最上面 20 封是谁。和上次一样就是没来新的，不用每分钟都把一周的编号取一遍，占着 Outlook。
+    半路补下载回来的老邮件，总数会变；刚好同时又删了一封的，半小时一次的同步会收到。"""
+    return _osa(f'''tell application "Microsoft Outlook"
+set f to {folder_expr}
+set z to count of messages of f
+if z < 1 then return "0"
+set j to z
+if j > 20 then set j to 20
+set v to id of messages 1 thru j of f
+end tell
+set AppleScript's text item delimiters to ","
+return (z as string) & ":" & (v as string)''', timeout=120)
+
+
+_front = {"at": 0.0, "on": False}
+
+
+def _in_front():
+    """Outlook 是不是在最前面。看不出来就当不是。"""
+    ask = lambda *a: subprocess.run(["lsappinfo", *a], capture_output=True, text=True, timeout=5).stdout
+    try:
+        return '"com.microsoft.outlook"' in ask("info", "-only", "bundleid", ask("front").strip()).lower()
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def in_use():
+    """你正在用 Outlook：它在最前面，而且最近 20 秒动过键盘鼠标。核对状态要占住 Outlook 几秒，先等等。"""
+    from . import osutil
+    if time.time() - _front["at"] > 1:
+        _front.update(at=time.time(), on=osutil.idle_seconds() < 20 and _in_front())
+    return _front["on"]
 
 
 _OLD = {}                        # {文件夹: {编号: 时间}}：读到过、但比要的范围还早的。记住它们，不然边界上那一批每次都要重读
@@ -713,8 +764,14 @@ def send_confirmed_draft(draft_id: str):
         raise RuntimeError("发送失败：" + p.stderr.strip())
 
 
+def _boxes(var, what):
+    """各个账号的「草稿箱」或「已删除邮件」的编号，存进 var。「every account」它不认，要按种类一个个列。"""
+    return "\n".join([f"  set {var} to {{}}", "  try", f"    set end of {var} to id of {what}", "  end try"] + [
+        x for k in ("exchange", "imap", "pop") for x in ("  try", f"    repeat with a in (every {k} account)", "      try", f"        set end of {var} to id of ({what} of a)", "      end try", "    end repeat", "  end try")])
+
+
 def drafts_exist(draft_ids):
-    """返回 {草稿id: 是否还在草稿箱}。"""
+    """返回 {草稿id: 是否还在草稿箱}。在 Outlook 里删掉的会挪到「已删除邮件」，编号还在，要看它在哪个文件夹。"""
     draft_ids = [str(i).strip() for i in draft_ids if str(i).strip().isdigit()]   # 不是数字的 id 跳过，免得整批查询失败
     if not draft_ids:
         return {}
@@ -722,11 +779,13 @@ def drafts_exist(draft_ids):
     script = f'''
 tell application "Microsoft Outlook"
   set out to ""
+{_boxes("bin", "deleted items")}
   repeat with i in {{{ids}}}
     set vExist to "0"
     try
       set m to outgoing message id i
       set vExist to "1"
+      if (was sent of m) or bin contains (id of folder of m) then set vExist to "0"
     end try
     set out to out & i & "," & vExist & linefeed
   end repeat
@@ -770,6 +829,10 @@ end tell
 
 def outlook_running() -> bool:
     """Outlook 是否已打开（不会把它启动起来）。"""
+    from . import osutil
+    names = osutil.processes()
+    if names:
+        return "microsoft outlook" in names
     p = subprocess.run(["osascript", "-e", 'application "Microsoft Outlook" is running'],
                        capture_output=True, text=True, timeout=30)
     return p.stdout.strip() == "true"
@@ -793,9 +856,85 @@ def update_draft(draft_id, subject, html):
     _osa(_UPDATE.replace("__ID__", str(int(draft_id))).replace("__SUBJ__", _q(subject)).replace("__HTML__", _q(html)), timeout=120)
 
 
-def swap_files(draft_id, old, new):
-    """返回 None：Outlook 里不删除、不移除任何东西是安全红线，所以草稿里的附件换不了：由 forward 另写一封新的，旧的那封标成作废。"""
-    return None
+# 只有这四句能放行，而且只能写在 _ON_DRAFT 里面：先核对过 m 是没发出、确实在草稿箱里的那一封
+_CUT = ("delete m", "delete attachment k of m", "delete to recipient k of m", "delete cc recipient k of m")
+_ON_DRAFT = '''tell application "Microsoft Outlook"
+  set m to outgoing message id __ID__
+__BOX__
+  if (was sent of m) or (box does not contain (id of folder of m)) then error "NOT-A-DRAFT" number 9001
+__DO__
+end tell'''
+GONE_MSG = "这封草稿已经不在草稿箱里了（可能已发出或者删掉了），请刷新"
+
+
+def _on_draft(draft_id, lines, timeout=120):
+    """对草稿箱里的一封草稿动手（见模块说明的例外三）。"""
+    script = _ON_DRAFT.replace("__BOX__", _boxes("box", "drafts")).replace("__ID__", str(int(draft_id))).replace("__DO__", "\n".join("  " + x for x in lines))
+    _safety_check("\n".join(x for x in script.split("\n") if x.strip() not in _CUT))
+    try:
+        return _exec(script, timeout)
+    except RuntimeError as e:
+        if "9001" in str(e) or "-1728" in str(e) and f"outgoing message id {int(draft_id)}" in str(e):
+            raise ValueError(GONE_MSG) from e
+        raise
+
+
+def delete_draft(draft_id):
+    """删掉草稿箱里的一封草稿，进「已删除邮件」，能找回来。"""
+    _on_draft(draft_id, ["delete m"], 60)
+    if drafts_exist([draft_id]).get(str(int(draft_id))):
+        raise RuntimeError("Outlook 没有把这封草稿删掉，请在草稿箱里自己删")
+
+
+def edit_draft(draft_id, subject=None, html=None, to=None, cc=None, drop=(), add=(), inline=None):
+    """在原来那封草稿上改，不给的不动。drop：去掉叫这些名字的附件；add：加上的文件。返回现在的附件名。
+    改完读回来核对，对不上就抛出 NotInPlace。"""
+    now, have = draft_info(draft_id), draft_files(draft_id)
+    add, drop, do, files = list(add), set(drop) & set(have), [], []
+    if subject is not None and subject != now["subject"]:
+        do.append(f"set subject of m to {_q(subject)}")
+    if html is not None:
+        html, add = _pics(html, inline, add, [n for n in have if n not in drop])
+        do.append(f"set content of m to {_q(html)}")
+    want = {}
+    for kind, new in (("to", to), ("cc", cc)):
+        if new is None or sorted(x.lower() for x in new) == sorted(now[kind]):
+            continue
+        want[kind] = sorted(x.lower() for x in new)
+        do += [f"repeat with k from (count of {kind} recipients of m) to 1 by -1", f"delete {kind} recipient k of m", "end repeat"]
+        do += [f"make new {kind} recipient at m with properties {{email address:{{address:{_q(x)}}}}}" for x in new]
+    if drop:
+        files += ["set was to name of every attachment of m", "set n0 to count of was"]
+    files += [f"make new attachment at m with properties {{file:(POSIX file {_q(f)})}}" for f in add]      # 先加后删：中途断了也不会少附件
+    if drop:                                                   # 新加的排在后面才敢按位置删旧的：新旧常常同名
+        files += ["set now_ to name of every attachment of m",     # 先存下来再取前几个：直接对附件取一段，Outlook 会报「无效的范围」
+               "if (items 1 thru n0 of now_) is not was then error \"ORDER\" number 9002",
+               "repeat with k from n0 to 1 by -1", f"if {{{', '.join(_q(n) for n in sorted(drop))}}} contains (name of attachment k of m) then", "delete attachment k of m", "end if", "end repeat"]
+    if not do + files:
+        return have
+    try:
+        _on_draft(draft_id, files + do, 180)                   # 附件最容易出错，放最前面
+    except RuntimeError as e:
+        if add:
+            _take_back(draft_id, have, [os.path.basename(f) for f in add])
+        raise NotInPlace(str(e)) from e
+    after, left = draft_info(draft_id), draft_files(draft_id)
+    nfc = lambda l: sorted(unicodedata.normalize("NFC", x) for x in l)
+    if nfc(left) != nfc([n for n in have if n not in drop] + [os.path.basename(f) for f in add]) or any(sorted(after[k]) != v for k, v in want.items()):
+        raise NotInPlace("改完以后核对，附件或收件人和要改的对不上")
+    return left
+
+
+def _take_back(draft_id, have, added):
+    """附件换到一半出错：把刚加上的去掉，草稿回到原样。原来的附件还原样排在前面才动手。"""
+    nfc = lambda l: [unicodedata.normalize("NFC", x) for x in l]
+    try:
+        now = draft_files(draft_id)
+        n = len(have)
+        if len(now) > n and now[:n] == have and nfc(now[n:]) == nfc(added)[:len(now) - n]:
+            _on_draft(draft_id, [f"repeat with k from {len(now)} to {n + 1} by -1", "delete attachment k of m", "end repeat"], 60)
+    except Exception:
+        pass                                                   # 去不掉也不盖住真正的原因
 
 
 def draft_files(draft_id):
@@ -803,15 +942,6 @@ def draft_files(draft_id):
     return [x for x in _osa(f'''tell application "Microsoft Outlook" to set left_ to name of every attachment of (outgoing message id {int(draft_id)})
 set text item delimiters to linefeed
 return left_ as text''', timeout=60).replace("\r", "\n").split("\n") if x.strip()]
-
-
-def retire_draft(draft_id, mark):
-    """这封草稿已经有新的代替：不能删，只把标题改成作废的样子，由你自己删。返回 False（还在草稿箱里）。"""
-    _osa(f'''tell application "Microsoft Outlook"
-  set m to outgoing message id {int(draft_id)}
-  if subject of m does not start with {_q(mark)} then set subject of m to {_q(mark)} & subject of m
-end tell''', timeout=60)
-    return False
 
 
 def set_event_subject(event_id: str, subject: str):
@@ -847,12 +977,9 @@ def signature_html(name: str) -> str:
         return ""
 
 
-def create_draft(subject: str, html: str, to: list, cc: list = None, attachments: list = None,
-                 account: str = None, ref=None, inline=None) -> str:
-    """在草稿箱中创建一封草稿（只保存，绝不发送）。返回草稿 id。
-    inline：原邮件正文里的图片 [(cid, 路径)]。Outlook 的脚本接口不能指定图片放在正文哪里，所以作为附件带上，原位置写明看哪个附件。"""
-    cc = cc or []
-    attachments = list(attachments or [])
+def _pics(html, inline, attachments, have=()):
+    """正文里的图片改成附件带上，原位置写明看哪个附件。have：草稿里已经有的附件名，不重复放。返回 (正文, 附件)。"""
+    attachments = list(attachments)
     if "cid:" in html:
         from .quote import place_holder
         names = {}
@@ -860,9 +987,18 @@ def create_draft(subject: str, html: str, to: list, cc: list = None, attachments
             if os.path.getsize(path) < 6000:               # 签名里的小图标、分隔线，不值得单独占一个附件
                 continue
             names[cid] = os.path.basename(path)
-            if names[cid] not in [os.path.basename(x) for x in attachments]:
+            if names[cid] not in [*have, *(os.path.basename(x) for x in attachments)]:
                 attachments.append(path)
         html = place_holder(html, names)
+    return html, attachments
+
+
+def create_draft(subject: str, html: str, to: list, cc: list = None, attachments: list = None,
+                 account: str = None, ref=None, inline=None) -> str:
+    """在草稿箱中创建一封草稿（只保存，绝不发送）。返回草稿 id。
+    inline：原邮件正文里的图片 [(cid, 路径)]。Outlook 的脚本接口不能指定图片放在正文哪里，所以作为附件带上，原位置写明看哪个附件。"""
+    cc = cc or []
+    html, attachments = _pics(html, inline, attachments or [])
     lines = ['tell application "Microsoft Outlook"']
     props = f'subject:{_q(subject)}, content:{_q(html)}'
     if account:

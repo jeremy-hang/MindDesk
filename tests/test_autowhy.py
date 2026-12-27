@@ -26,7 +26,7 @@ class 没自动发要说清楚(unittest.TestCase):
         self.made, self.sent, self.ai, self.asked = {}, [], None, 0
 
         def make(subject, html, to, cc=None, files=None, **k):
-            i = str(len(self.made) + 1)
+            i = str(len(self.made) + len(getattr(self, "gone", ())) + 1)           # 删掉的草稿，编号不会再给别的用
             self.made[i] = {"subject": subject, "to": list(to), "cc": list(cc or []), "files": list(files or []), "html": html}
             return i
 

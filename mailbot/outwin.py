@@ -4,7 +4,8 @@
 
 【安全红线】和 outlook.py 一致：只读邮件、存附件、写草稿、写日历提醒、改旗标和分类。
 所有 Outlook 对象都包在 _Safe 里，碰到发送、删除、移动、回复、转发等指令直接拦截，不可关闭。
-例外只有两处：send_to_self()（收件人锁死为你自己）和 send_confirmed_draft()（你在界面上二次确认之后，或你单独打开了直接发出的自动化）。
+例外只有三处：send_to_self()（收件人锁死为你自己）、send_confirmed_draft()（你在界面上二次确认之后，或你单独打开了直接发出的自动化）、
+_cut()（删草稿箱里的一封草稿，进「已删除邮件」；或者换它里面的附件、收件人。先核对没发出、确实在草稿箱里）。
 """
 import contextlib
 import datetime as dt
@@ -28,7 +29,7 @@ import zlib
 
 from . import accounts, markup, osutil
 from .osutil import notify  # noqa: F401  统一接口的一部分（见 mail.py）
-from .outlook import Later, SafetyViolation, _ctl
+from .outlook import Later, NotInPlace, SafetyViolation, _ctl
 
 SENT, CALENDAR = 2, 1                     # 上层按编号取「已发送」和日历，这里是固定值
 F_DELETED, F_SENT, F_INBOX, F_CALENDAR, F_CONTACTS, F_DRAFTS, F_JUNK = 3, 5, 6, 9, 10, 16, 23
@@ -89,7 +90,7 @@ def _patient(f, *a):
 
 # 读一个属性要跨进程问 Outlook，来回次数就是读信快慢的关键。通用的写法每拿到一个对象，都要先问三四次「你是什么类型」，
 # 每个属性再问一次编号。这里直接调用：同一类对象的属性编号是固定的，问过一次就记住。
-_METHODS = set("""Activate ActiveExplorer Add ClearTaskFlag CreateRecipient Display GetArray GetDefaultFolder GetExchangeDistributionList GetExchangeUser GetFirst GetFolderFromID GetItemFromID
+_METHODS = set("""Activate ActiveExplorer Add ClearTaskFlag Close CreateRecipient Display GetArray GetDefaultFolder GetExchangeDistributionList GetExchangeUser GetFirst GetFolderFromID GetItemFromID
     GetNamespace GetNext GetOrganizer GetProperty GetRootFolder GetTable Item MarkAsTask Resolve ResolveAll Restrict Save SaveAsFile SetProperty Sort""".split())
 _TYPES = {"GetNamespace": "ns", "Accounts": "accs", "DeliveryStore": "store", "GetDefaultFolder": "folder", "GetFolderFromID": "folder", "GetRootFolder": "folder", "GetTable": "table",
           "Columns": "cols", "Recipients": "rcps", "Attachments": "atts", "PropertyAccessor": "pa", "Items": "items", "Restrict": "items", "Folders": "folders",
@@ -1549,10 +1550,11 @@ def list_drafts(ns, account, limit=200):
 def _draft(ns, i):
     """还在草稿箱里、没发出去的那一封；不在就是 None。"""
     it = _try(lambda: _item(ns, i, False))
-    if it is None or _try(lambda: it.Sent, True):
-        return None
-    box = _store(ns).GetDefaultFolder(F_DRAFTS)
-    return it if _try(lambda: it.Parent.EntryID, "") == box.EntryID else None
+    return it if it is not None and _in_drafts(ns, it) else None
+
+
+def _in_drafts(ns, it):
+    return not _try(lambda: it.Sent, True) and _try(lambda: it.Parent.EntryID, "") == _store(ns).GetDefaultFolder(F_DRAFTS).EntryID
 
 
 def _must_draft(ns, i):
@@ -1587,25 +1589,71 @@ def update_draft(ns, draft_id, subject, html):
     it.Save()
 
 
-def swap_files(draft_id, old, new):
-    """返回 None：Outlook 里不删除、不移除任何东西是安全红线，所以草稿里的附件换不了：由 forward 另写一封新的，旧的那封标成作废。"""
-    return None
+def _cut(ns, it, part=None):
+    """全程序唯一会删东西的地方：只认还在草稿箱里、没发出的那一封（进「已删除邮件」，能找回来），或者它里面的一个附件、收件人。"""
+    if not _in_drafts(ns, it):
+        raise SafetyViolation("安全红线拦截：只能删草稿箱里还没发出的草稿")
+    o = (it if part is None else part)._o
+    if _is_raw(o):
+        _patient(o.Invoke, o.GetIDsOfNames(0, "Delete"), 0, 1, False)
+    else:
+        _patient(o.Delete)
+
+
+@_com(60)
+def delete_draft(ns, draft_id):
+    """删掉草稿箱里的一封草稿，进「已删除邮件」，能找回来。"""
+    _cut(ns, _must_draft(ns, draft_id))
+
+
+@_com(180)
+def edit_draft(ns, draft_id, subject=None, html=None, to=None, cc=None, drop=(), add=(), inline=None):
+    """在原来那封草稿上改，不给的不动。drop：去掉叫这些名字的附件；add：加上的文件。返回现在的附件名。
+    全改好、核对过才存；对不上就不存（草稿还是原样），抛出 NotInPlace。"""
+    it = _must_draft(ns, draft_id)
+    names = lambda: [n for _, n, pic in _atts(it) if not pic]
+    try:
+        ats = _atts(it)
+        want = [n for _, n, pic in ats if not pic and n not in drop] + [os.path.basename(f) for f in add]
+        for i in range(len(ats), 0, -1):
+            if not ats[i - 1][2] and ats[i - 1][1] in drop:
+                _cut(ns, it, it.Attachments.Item(i))
+        for f in add:
+            it.Attachments.Add(os.path.abspath(f), 1)
+        ppl = {}
+        for kind, new in ((1, to), (2, cc)):
+            ps = _people(it)
+            if new is None or sorted(x.lower() for x in new) == sorted(a for k, _, a in ps if k == kind):
+                continue
+            ppl[kind] = sorted(x.lower() for x in new)
+            for i in range(len(ps), 0, -1):
+                if ps[i - 1][0] == kind:
+                    _cut(ns, it, it.Recipients.Item(i))
+            for x in new:
+                it.Recipients.Add(x).Type = kind
+        if ppl:
+            it.Recipients.ResolveAll()
+        if subject is not None:
+            it.Subject = str(subject)
+        if html is not None:
+            it.HTMLBody = _put_pics(it, html, inline)
+        now = _people(it) if ppl else []
+        if sorted(names()) != sorted(want) or any(sorted(a for k, _, a in now if k == kind) != v for kind, v in ppl.items()):
+            raise NotInPlace("改完以后核对，附件或收件人和要改的对不上")
+        it.Save()
+    except Exception as e:
+        _try(lambda: it.Close(1))                              # 不存：草稿还是原来的样子
+        _stop(e)
+        if isinstance(e, NotInPlace):
+            raise
+        raise NotInPlace(str(e)) from e
+    return names()
 
 
 @_com(60)
 def draft_files(ns, draft_id):
     """这封草稿现在有哪些附件（只读），正文里的图片不算。"""
     return [n for _, n, pic in _atts(_must_draft(ns, draft_id)) if not pic]
-
-
-@_com(60)
-def retire_draft(ns, draft_id, mark):
-    """这封草稿已经有新的代替：不能删，只把标题改成作废的样子，由你自己删。返回 False（还在草稿箱里）。"""
-    it = _must_draft(ns, draft_id)
-    if not str(it.Subject or "").startswith(mark):
-        it.Subject = mark + str(it.Subject or "")
-        it.Save()
-    return False
 
 
 # ---------------- 发送（只有两条路） ----------------

@@ -1050,6 +1050,8 @@ def ai_body(msg_id, group, current="", instruction=""):
         return re.sub(r"^```\w*\n?|```$", "", t).strip()
 
     text = writer.no_threat(splitrules.write_checked(write, data, current, f"{instruction} {original} {rec['subject']}"), f"{instruction} {original} {rec['subject']} {data}")
+    from . import boxes
+    text = boxes.hold(text, current)
     return {"body": text, "leaks": leak_check(text, group, prov_cfg, others)}
 
 
@@ -1066,6 +1068,15 @@ def _kept(msg_id, group, paths, it):
         return {}
 
 
+def _no_hold(body, group, out):
+    """正文里写着「{保留内容1}」，可原来那封草稿已经不在了：表格补不回来，不能把这几个字发给对方。"""
+    from . import boxes
+    if not boxes.HOLD.search(body):
+        return body
+    out["warnings"].append(f"{group}：原来那封草稿不在了，它正文里的表格没有带过来，请看一下正文")
+    return re.sub(r"\n{3,}", "\n\n", boxes.HOLD.sub("", body)).strip()
+
+
 def _as_sent(msg_id, group, paths):
     """草稿里附的表另存一份给预览用：之后又重新拆过，看到的仍是草稿里那份。"""
     from . import collect
@@ -1080,8 +1091,38 @@ def _as_sent(msg_id, group, paths):
         engine.log(f"草稿附件没有另存，预览时看拆分文件夹里的：{e}")
 
 
-def create(msg_id, items, ok=True):
-    """按你确认后的内容生成草稿。ok=False：自动写的，你还没看过，这次的拆法先不记（见 approve）。items: [{group, to, cc, subject, body, files:[name]}]"""
+def _onto(act, it, own, sig, to, cc, paths):
+    """这一份的草稿还在草稿箱里：直接改那一封，附件、收件人、主题、正文都换成新的，你另外加的附件留着。
+    返回 (改好了没有, 没改好时另写一封用的正文)：Outlook 有时不让在原处换附件，那就照着另写一封，由 retire 删掉旧的。"""
+    from . import boxes
+    i = str(act["draft_id"])
+    html = None if it.get("same") else (boxes.fill(own, mail.read_html(i)) if boxes.HOLD.search(own) else engine.text_to_html(own)) + (sig or "")      # same：正文一个字没动，就别碰它
+    try:
+        mail.edit_draft(i, it.get("subject") or "", html, to, cc, drop=[n for n in act.get("files") or []], add=paths)
+        return True, ""
+    except mail.NotInPlace as e:
+        engine.log(f"草稿没能在原处改（编号 {i}），另写一封代替：{e}")
+        html = html or _copy(i)
+        if not html:
+            raise ValueError("没能在原来的草稿上改，也没读到它的正文。请到草稿箱里打开这封，自己改")
+        return False, html
+
+
+def _moved(msg_id, draft_id, new):
+    """草稿在原处改过了：处理记录、在等谁回复，一起换成新的。"""
+    from . import waits
+    with engine._lock:
+        st = engine.load_state()
+        for a in (st["messages"].get(msg_id) or {}).get("actions") or []:
+            if str(a.get("draft_id")) == str(draft_id):
+                a.pop("empty", None)
+                a.update(new)
+                waits.moved(st, msg_id, a, engine.load_config())
+        engine.save_state(st)
+
+
+def create(msg_id, items, ok=True, replace=False):
+    """按你确认后的内容生成草稿。replace：已经写好、还没发的那几份，直接在原来的草稿上改。ok=False：自动写的，你还没看过，这次的拆法先不记（见 approve）。items: [{group, to, cc, subject, body, files:[name]}]"""
     cfg = engine.load_config()
     msg_id = str(msg_id)
     prep = _PREPS.get(msg_id)
@@ -1093,6 +1134,7 @@ def create(msg_id, items, ok=True):
     sig = mail.signature_html(box.get("signature_name"), box)
     own = lambda it: signs.ready(it.get("body", ""), sig, box, cfg)      # 正文里已经带了签名的，不再重复
     out = {"drafts": [], "skipped": [], "warnings": []}
+    there = {x["groups"][0]: x for x in _unsent(msg_id) if x["type"] == "relay" and len(x.get("groups") or []) == 1} if replace else {}
     for it in items:
         if it.get("mode") == "whole":
             allowed = prep["allowed"].get("__whole__", {})
@@ -1130,18 +1172,23 @@ def create(msg_id, items, ok=True):
         leaks = leak_check(it.get("body", "") + it.get("subject", ""), p, prov_cfg, [x.get("group") for x in items])
         if leaks:
             out["warnings"].append(f"{p}：正文提到了 {'、'.join(leaks)}，请确认")
-        body_html = it["html"] if not ok and it.get("html") else engine.text_to_html(own(it)) + (sig or "")      # html：照抄原来那封的，签名已经在里面
+        act, here = there.get(p), False
         try:
-            did = mail.create_draft(it.get("subject") or "", body_html, to, _emails(it.get("cc")), paths, account=box["account"], ref=(msg_id, "forward"))
+            if act:
+                here, body_html = _onto(act, it, own(it), sig, to, _emails(it.get("cc")), paths)
+            else:
+                body_html = it["html"] if not ok and it.get("html") else engine.text_to_html(_no_hold(own(it), p, out)) + (sig or "")      # html：照抄原来那封的，签名已经在里面
+            did = str(act["draft_id"]) if here else mail.create_draft(it.get("subject") or "", body_html, to, _emails(it.get("cc")), paths, account=box["account"], ref=(msg_id, "forward"))
         except Exception as e:
             out["error"] = f"{p} 生成失败：{reason.why(e)}"
             break
         out["drafts"].append({"group": p, "draft_id": did, "to": to, "files": [os.path.basename(x) for x in paths]})
         _as_sent(msg_id, p, paths)
-        engine.record_action(msg_id, {"type": "relay", "to": to, "cc": it.get("cc", []), "draft_id": str(did),
-                                      "groups": [p], "subject": it.get("subject", ""), "track": bool(it.get("track")),
-                                      "files": [os.path.basename(x) for x in paths], **_kept(msg_id, p, paths, it)})
-        engine.log(f"已生成草稿（未发送）：{it.get('subject')} -> {to}")
+        new = {"type": "relay", "to": to, "cc": it.get("cc", []), "draft_id": str(did),
+               "groups": [p], "subject": it.get("subject", ""), "track": bool(it.get("track")),
+               "files": [os.path.basename(x) for x in paths], **_kept(msg_id, p, paths, it)}
+        _moved(msg_id, did, new) if here else engine.record_action(msg_id, new)
+        engine.log(f"{'已在原来的草稿上改好' if here else '已生成草稿'}（未发送）：{it.get('subject')} -> {to}")
     with engine._lock:
         st = engine.load_state()
         rec = st["messages"].get(msg_id, {})
@@ -1352,7 +1399,8 @@ def _unsent(msg_id):
 
 
 def drafted(msg_id):
-    """拆开的那几封草稿现在写着什么（你在邮箱里改过的也算）：{对象: {to, cc, subject, body, files}}。要接着改时从这里开始，不从默认写法重来。"""
+    """拆开的那几封草稿现在写着什么（你在邮箱里改过的也算）：{对象: {to, cc, subject, body, files}}。要接着改时从这里开始，不从默认写法重来。
+    正文里的表格写成「{保留内容1}」，存的时候原样放回去。"""
     from . import boxes
     cfg, out = engine.load_config(), {}
     for x in _unsent(msg_id):
@@ -1361,23 +1409,26 @@ def drafted(msg_id):
         d = {"to": x.get("to") or [], "cc": x.get("cc") or [], "subject": x.get("subject") or "", "files": x.get("files") or []}
         info, t = mail.draft_info(x["draft_id"]), boxes.draft_text(x["draft_id"])
         d.update(to=info["to"] or d["to"], cc=info["cc"], subject=info["subject"] or d["subject"])
-        if t["keep"]:
-            d["lost"] = True                               # 正文里有表格，变成文字会丢格式：不带过去，页面上说清楚
-        else:
-            d["body"] = signs.strip(t["body"], cfg)
+        body = t["body"]
+        if t["keep"]:                                      # 签名本身是张表格的：后面会重新加签名，不算进正文
+            sig = re.sub(r"\W+", "", signs.known(cfg))
+            for n, b in enumerate(quote.parts(_html_of(x["draft_id"]))[1], 1):
+                w = re.sub(r"\W+", "", signs.text_of(b))
+                if w and w in sig:
+                    body = body.replace("{保留内容%d}" % n, "")
+        d["body"] = signs.strip(body, cfg)
         for g in x.get("groups") or []:
             out[g] = d
     return out
 
 
-VOID = "【已作废，请删除】"
+VOID = "【已作废，请删除】"                               # 1.3.5 以前删不了草稿，换掉的旧草稿标题前会加这几个字
 
 
 def retire(msg_id, keep, only=None):
-    """新的草稿写好了，处理被换掉的旧草稿，免得发错。only：只管这几个对象的。
-    直接连的邮箱：清掉。Outlook：不删除任何邮件是安全红线，只把标题改成「已作废」，由你自己删。
-    返回 {old: [标了作废、要你自己删的对象], left: {没处理成的对象: 原因}}。"""
-    out = {"old": [], "left": {}}
+    """草稿改好了，多出来的旧草稿删掉（进「已删除邮件」），免得发错。only：只管这几个对象的。
+    返回 {left: {没删成的对象: 原因}}。"""
+    out = {"left": {}}
     for x in _unsent(msg_id):
         gs = x.get("groups") or []
         if x["type"] != "relay" or str(x["draft_id"]) in {str(k) for k in keep} or only is not None and not set(gs) & set(only):
@@ -1386,8 +1437,7 @@ def retire(msg_id, keep, only=None):
             more = [n for n in mail.draft_files(x["draft_id"]) if n not in (x.get("files") or []) and not n.lower().endswith(IMG)]
             if more:
                 raise ValueError("里面有你另外加的附件：" + "、".join(more))
-            if not mail.retire_draft(x["draft_id"], VOID):
-                out["old"] += gs
+            mail.delete_draft(x["draft_id"])
         except Exception as e:
             engine.log(f"旧草稿没有处理成（编号 {x['draft_id']}）：{e}")
             out["left"].update({g: reason.why(e) for g in gs})
@@ -1447,7 +1497,7 @@ def _assign(msg_id, value, group, keep):
         opts.pop("__ai__")
     now = next((o["to"] for o in new["owners"] if o["value"] == value), group if group != IGNORE else "")
     out = {"value": value, "n": sum(o["n"] for o in was), "now": now, "back": {"group": was[0]["to"] or (IGNORE if was[0]["by"] in ("ai", "you") else ""), "keep": had},
-           "changed": [], "made": [], "sent": [], "empty": [], "none": {}, "fail": {}, "old": [], "left": {}, "opts": opts}
+           "changed": [], "made": [], "sent": [], "empty": [], "none": {}, "fail": {}, "left": {}, "opts": opts}
     acts = {g: x for x in rec.get("actions") or [] if x.get("type") == "relay" and x.get("draft_id") for g in x.get("groups") or []}
     live = mail.drafts_exist([x["draft_id"] for x in acts.values() if x.get("state") == "draft"]) if any(x.get("state") == "draft" for x in acts.values()) else {}
     item = {it["group"]: it for it in new["items"]}
@@ -1464,6 +1514,8 @@ def _assign(msg_id, value, group, keep):
             except Exception as e:                         # 一封没换成，别的照换；这一封说清楚
                 engine.log(f"草稿没有换上新附件（{g}）：{e}")
                 out["fail"][g] = reason.why(e)
+        elif x and x.get("state") == "off":
+            out["none"][g] = "你点过「不发了」，没有改"
         elif x:
             out["none"][g] = "原来那封已经不在草稿箱里（发出了或者删掉了）"
         elif had_draft and g in item and a.get(g):
@@ -1537,8 +1589,10 @@ def _swap(msg_id, g, act, before, it, out, again):
     want = [f["name"] for f in (it or {}).get("files") or [] if f["name"] in allowed and (f["name"] in old or f["name"] not in before and not f.get("warn"))]
     paths = [allowed[n] for n in want]
     gone = [n for n in old if n in before]                     # 只换拆出来的；你自己另外加的附件不碰
-    left = mail.swap_files(act["draft_id"], gone, paths)
-    if left is None:                                           # 这个邮箱不能在原来的草稿上换：等下另写一封
+    try:
+        left = mail.edit_draft(act["draft_id"], drop=gone, add=paths)
+    except mail.NotInPlace as e:                               # 没能在原来的草稿上换：等下照着另写一封
+        engine.log(f"草稿没能在原处换附件（编号 {act['draft_id']}），另写一封代替：{e}")
         again[g] = (act, want)
         return
     if any(n not in left for n in want):
@@ -1560,7 +1614,8 @@ def _swap(msg_id, g, act, before, it, out, again):
 
 
 def _rewrite(msg_id, again, item, out):
-    """Outlook 的草稿：照原来那封现在的收件人、主题、正文另写一封，附件用新拆的；旧的标成作废。"""
+    """没能在原处换附件的：照原来那封现在的收件人、主题、正文另写一封，附件用新拆的，再把旧的删掉。"""
+    from . import boxes
     now = drafted(msg_id)
     items = []
     for g, (act, want) in again.items():
@@ -1568,7 +1623,7 @@ def _rewrite(msg_id, again, item, out):
         if not want:
             continue
         html = _copy(act["draft_id"])
-        if d.get("lost") and not html:
+        if not html and boxes.HOLD.search(d.get("body") or ""):
             out["fail"][g] = "这封草稿的正文里有表格，没法原样照抄。请点「重新拆分」，看过正文再更新"
         elif not html and not (d.get("body") or "").strip():
             out["fail"][g] = "没读到原来那封草稿的正文，没有换，免得写成空的。请点「重新拆分」，看过正文再更新"
@@ -1581,8 +1636,16 @@ def _rewrite(msg_id, again, item, out):
     empty = [g for g, (_, want) in again.items() if not want and g not in out["fail"]]
     r = retire(msg_id, [d["draft_id"] for d in made["drafts"]], got + empty)
     out["empty"] += empty
-    out["old"] += [g for g in r["old"] if g not in empty]
     out["left"].update(r["left"])
+
+
+def _html_of(draft_id):
+    """草稿现在的 HTML；读不到就是空的。"""
+    try:
+        return mail.read_html(str(draft_id))
+    except Exception as e:
+        engine.log(f"读取草稿格式失败（编号 {draft_id}）：{reason.why(e)}")
+        return ""
 
 
 def _copy(draft_id):
@@ -1901,6 +1964,8 @@ def chat(msg_id, history, snapshot):
                 o[k] = res(o[k])
         if o.get("body"):
             o["body"] = writer.unsign(writer.tidy(o["body"]), cfg)
+            from . import boxes
+            o["body"] = boxes.hold(o["body"], (its.get(o.get("group")) or {}).get("body") or "")
         ops.append(o)
     last = next((h.get("content", "") for h in reversed(history) if h.get("role") == "user"), "")
     pick = splitrules.parse_pick(j.get("pick"))

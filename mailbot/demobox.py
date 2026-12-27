@@ -209,36 +209,44 @@ def open_message(msg_id):
     raise ValueError("演示模式里的邮件是虚构的，没有邮件软件可以打开")
 
 
+def _flat(html):
+    return _html.unescape(re.sub(r"<[^>]+>", "", re.sub(r"<br ?/?>|</(p|div|tr)>", "\n", html)))
+
+
 def create_draft(subject, html, to, cc=None, attachments=None, account=None, ref=None, inline=None):
     with _Box() as d:
         i = _new(d)
         d["drafts"][i] = {"id": i, "time": dt.datetime.now().isoformat(timespec="seconds"), "subject": subject, "html": html, "to": [x.lower() for x in to or []],
-                          "cc": [x.lower() for x in cc or []], "body": re.sub(r"<[^>]+>", "", re.sub(r"<br ?/?>|</(p|div|tr)>", "\n", html)), "sender": _me(), "sender_name": "我",
+                          "cc": [x.lower() for x in cc or []], "body": _flat(html), "sender": _me(), "sender_name": "我",
                           "conversation": re.sub(r"^((回复|答复|转发|Re|Fw)[:：]\s*)+", "", subject, flags=re.I), "attachments": [os.path.basename(f) for f in attachments or []],
                           "ref": [str(ref[0]), ref[1]] if ref else None}
         return i
 
 
 def update_draft(draft_id, subject, html):
+    edit_draft(draft_id, subject, html)
+
+
+def edit_draft(draft_id, subject=None, html=None, to=None, cc=None, drop=(), add=(), inline=None):
     with _Box() as d:
-        d["drafts"][str(draft_id)].update(subject=subject, html=html, body=re.sub(r"<[^>]+>", "", html))
+        m = d["drafts"].get(str(draft_id))
+        if not m:
+            raise ValueError("这封草稿已经不在草稿箱里了")
+        m.update({k: v for k, v in (("subject", subject), ("to", to), ("cc", cc)) if v is not None})
+        if html is not None:
+            m.update(html=html, body=_flat(html))
+        m["attachments"] = [n for n in m["attachments"] if n not in set(drop)] + [os.path.basename(f) for f in add]
+        return m["attachments"]
 
 
 def draft_files(draft_id):
     return list(_load()["drafts"][str(draft_id)]["attachments"])
 
 
-def retire_draft(draft_id, mark):
+def delete_draft(draft_id):
     with _Box() as d:
-        d["drafts"].pop(str(draft_id), None)
-    return True
-
-
-def swap_files(draft_id, old, new):
-    with _Box() as d:
-        m = d["drafts"][str(draft_id)]
-        m["attachments"] = [n for n in m["attachments"] if n not in set(old)] + [os.path.basename(f) for f in new]
-        return m["attachments"]
+        if not d["drafts"].pop(str(draft_id), None):
+            raise ValueError("这封草稿已经不在草稿箱里了")
 
 
 def list_drafts(account, limit=200):

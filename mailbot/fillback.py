@@ -38,7 +38,7 @@ def norm(v):
     n = number(s)
     if n is not None and "%" not in s and not re.match(r"[-+]?0\d", s):          # 「007」这种编号不当成数字
         return round(n, 6) + 0.0
-    m = re.fullmatch(r"(\d{4})[-/.年](\d{1,2})[-/.月](\d{1,2})日?", s)
+    m = re.fullmatch(r"(\d{4})[-/.年](\d{1,2})[-/.月](\d{1,2})日?(?:[ T]0{1,2}:00(?::00)?)?", s)
     return f"{m[1]}-{int(m[2]):02d}-{int(m[3]):02d}" if m else s
 
 

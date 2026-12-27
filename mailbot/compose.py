@@ -346,6 +346,16 @@ def _already_sent(draft_id):
     return any(str(a.get("draft_id")) == str(draft_id) and a.get("state") == "sent" for a in rec.get("actions", []))
 
 
+def _dropped(draft_id, info):
+    """你说了不发的，哪条路都不能发出去。返回原因，能发就是空的。"""
+    from .forward import VOID
+    st = engine.load_state()
+    rec = st["messages"].get((st.get("draft_index") or {}).get(str(draft_id)) or "") or {}
+    if str(draft_id) in (st.get("erase") or {}) or any(str(a.get("draft_id")) == str(draft_id) and a.get("state") == "off" for a in rec.get("actions") or []):
+        return "这封你点过「不发了」。要发的话，先在「自动化」里这封邮件下面点「恢复」"
+    return "这封草稿的标题标着「已作废」，没有发。确实要发，先把标题改回来" if str(info.get("subject") or "").startswith(VOID) else ""
+
+
 def _went(draft_id, info, bad, via="system"):
     """信已经发出去了。记录写不进去（磁盘满、文件被占着）只能记一笔，不能说成没发出，不然会再发一遍；有人被邮箱拒收的要说出来。返回邮件编号。"""
     mid = None
@@ -361,7 +371,7 @@ def _went(draft_id, info, bad, via="system"):
     return mid
 
 
-def send_prepare(draft_id):
+def send_prepare(draft_id, who=None):
     """第一步：读取草稿实际的收件人/抄送/主题给你确认，并发一个只能用一次的确认码（记下你看到的内容）。"""
     cfg = engine.load_config()
     if not cfg.get("allow_send_after_confirm"):
@@ -369,16 +379,18 @@ def send_prepare(draft_id):
     if _already_sent(draft_id):
         raise ValueError("这封草稿已经发送过了，不会重复发送")
     info = mail.draft_info(draft_id)
+    if _dropped(draft_id, info):
+        raise ValueError(_dropped(draft_id, info))
     now = time.time()
     for k in [k for k, v in _TOKENS.items() if v["exp"] < now]:
         del _TOKENS[k]
     tok = secrets.token_hex(16)
     _TOKENS[tok] = {"draft_id": str(draft_id), "exp": now + TOKEN_TTL, "seen": _fingerprint(info)}
-    return {"token": tok, "from": _from(draft_id, cfg), **_says(draft_id, cfg), **info}
+    return {"token": tok, "from": _from(draft_id, cfg), **_says(draft_id, cfg, info, who), **info}
 
 
-def _says(draft_id, cfg):
-    """发之前给你看一眼正文开头；除了签名什么都没写的，标出来。读不到就不说，不耽误发。"""
+def _says(draft_id, cfg, info=None, who=None, only=()):
+    """发之前给你看一眼正文开头；除了签名什么都没写的、看着不对劲的（见 precheck），标出来。读不到就不说，不耽误发。"""
     try:
         text = mail.read_body(str(draft_id), 6000)
         box = accounts.owner(draft_id, cfg) or cfg if accounts.many(cfg) else cfg
@@ -386,7 +398,11 @@ def _says(draft_id, cfg):
             return {"blank": True, "say": ""}
         mine = strip_quoted(text)                                       # 引用的原邮件里也常有【】，只看自己写的
         gaps = list(dict.fromkeys(re.findall(r"【[^】\n]{0,30}】|\{[\u4e00-\u9fff]{1,8}\}", mine)))[:4]      # AI 不确定、留给你补的地方
-        return {"blank": False, "say": re.sub(r"\s+", " ", text).strip()[:60], **({"gaps": gaps} if gaps else {})}
+        from . import precheck
+        files = lambda: real_attachments(mail.draft_files(str(draft_id)))
+        info = info or {}
+        warn = precheck.look(mine, info.get("to"), info.get("cc"), files, who or precheck.people(cfg), only=only)
+        return {"blank": False, "say": re.sub(r"\s+", " ", mine.strip() or text).strip()[:60], **({"gaps": gaps} if gaps else {}), **({"warn": [w["say"] for w in warn]} if warn else {})}
     except Exception as e:
         engine.log(f"发送前没读到草稿正文（编号 {draft_id}）：{reason.why(e)}")
         return {"blank": False, "say": ""}
@@ -408,9 +424,23 @@ def _fingerprint(info):
 
 
 def send_prepare_batch(draft_ids):
-    out = []
+    from . import precheck
+    out, who = [], precheck.people(engine.load_config())
     for d in dict.fromkeys(str(x) for x in draft_ids):      # 同一封草稿只确认一次
-        out.append(send_prepare(d))
+        out.append(send_prepare(d, who))
+    return out
+
+
+def check_drafts(draft_ids):
+    """刚存进草稿箱的几封，有没有看着不对劲的。你可能到邮箱里去发，不经过这里的确认框，所以存的时候就说。只返回有问题的。"""
+    from . import precheck
+    cfg, out = engine.load_config(), []
+    who = precheck.people(cfg)
+    for d in list(dict.fromkeys(str(x) for x in draft_ids))[:8]:
+        info = mail.draft_info(d)
+        warn = _says(d, cfg, info, who).get("warn")
+        if warn:
+            out.append({"draft_id": d, "subject": info.get("subject") or "", "warn": warn})
     return out
 
 
@@ -461,7 +491,7 @@ def send_auto(msg_id, rule_id, drafts, extra=(), regular=False):
             if _already_sent(did):
                 left.append((g, "已经发送过了"))
                 continue
-            why = regular_.may_send(rule_id, info) if regular else ""
+            why = _dropped(did, info) or (regular_.may_send(rule_id, info) if regular else "")
             if why:
                 left.append((g, why))
                 continue
@@ -469,8 +499,9 @@ def send_auto(msg_id, rule_id, drafts, extra=(), regular=False):
                 left.append((g, f"草稿的收件人是 {'、'.join(autorules._low(info.get('to'))) or '空的'}，和你核对过的 {'、'.join(want['to'])} 不一样"
                              if autorules._low(info.get("to")) != want["to"] else "草稿的抄送和你核对过的不一样"))
                 continue
-            if _says(did, cfg)["blank"]:
-                left.append((g, "草稿里没有正文，只有签名"))
+            says = _says(did, cfg, info, only=("attach",))                              # 收件人你核对过了；说有附件却没带的，拿不准，留给你看
+            if says["blank"] or says.get("warn"):
+                left.append((g, "草稿里没有正文，只有签名" if says["blank"] else says["warn"][0]))
                 continue
             try:
                 with mail.for_draft(did):
@@ -499,6 +530,8 @@ def send_confirm(draft_id, token):
         if _already_sent(draft_id):
             raise ValueError("这封草稿已经发送过了，不会重复发送")
         info = mail.draft_info(draft_id)
+        if _dropped(draft_id, info):
+            raise ValueError(_dropped(draft_id, info))
         if _fingerprint(info) != t["seen"]:
             raise ValueError("草稿在确认之后被改过（收件人、抄送或主题变了），已停止发送，请重新点「发送」核对")
         with mail.for_draft(draft_id):

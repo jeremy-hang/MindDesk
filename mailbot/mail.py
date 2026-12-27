@@ -11,7 +11,7 @@ import importlib
 
 from . import accounts, osutil
 from .accounts import using  # noqa: F401
-from .outlook import Later, SafetyViolation  # noqa: F401
+from .outlook import Later, NotInPlace, SafetyViolation  # noqa: F401
 
 KINDS = {"outlook": "outlook", "imap": "imapbox", "demo": "demobox"}          # 设置里的写法 → 模块
 
@@ -80,8 +80,13 @@ def outline(folder, since, until):
     return f(folder, since, until) if f else None
 
 
+def glance(folder):
+    """看一眼文件夹有没有变动，比取编号轻得多。看不出来的（别的邮箱、Windows）是 None，照旧取编号。"""
+    return getattr(backend(), "glance", lambda f: None)(folder)
+
+
 def in_use():
-    """你正在用 Outlook：不着急的同步先等等（只有 Windows 看得出来）。"""
+    """你正在用 Outlook：不着急的同步先等等。"""
     return getattr(_outlook(), "in_use", lambda: False)()
 
 
@@ -176,7 +181,7 @@ def signature_html(name=None, cfg=None):
 # ---------------- 有几个邮箱时：每个操作送到该去的那个 ----------------
 # 第一个参数是编号：编号在哪个邮箱，就去哪个邮箱
 ONE = {"read_body", "read_html", "get_recipients", "header_people", "save_attachments", "inline_images", "open_message", "message_class", "set_flag", "set_category",
-       "draft_info", "update_draft", "swap_files", "draft_files", "retire_draft", "set_event_subject", "set_event_time"}
+       "draft_info", "update_draft", "edit_draft", "draft_files", "delete_draft", "set_event_subject", "set_event_time"}
 MANY = {"message_states", "message_flags", "drafts_exist"}               # 第一个参数是一批编号：分到各个邮箱问，再合起来
 ACCOUNT = {"list_drafts", "send_to_self"}                                # 第一个参数是邮箱地址
 ITER = {"iter_new", "iter_folder"}

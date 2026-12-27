@@ -212,10 +212,23 @@ def days(text, ref, loose=False):
     return keep
 
 
+# 这一小句说的是什么时候开会，不是什么时候交东西；「开会前给我」不算
+_EVENT = re.compile(r"会议|开会|召开|参会|举行|培训|[例周月晨早晚审动通论盘结贯谈头]会|\b(?:meeting|training|webinar)\b", re.I)
+_ERE = re.compile(r"会议?\s*(?:之前|以前|前)")
+_CUT = re.compile(r"[，,。；;！!？?\n]")
+
+
+def _is_event(text, s, e):
+    head = _CUT.split(text[max(0, s - 40): s])[-1]
+    tail = _CUT.split(text[e: e + 40])[0]
+    return bool(_EVENT.search(head + "|" + tail)) and not _ERE.search(tail)
+
+
 def find_deadline(text: str, ref: dt.datetime):
     """返回 (datetime 截止时间, 原文片段) 或 (None, None)。
 
     只认"带截止语气"的日期（xx前 / 截止 / 请于 xx / by Friday），避免把会议时间、文件日期当作截止日。
+    同一封里既写了几点开会、又写了几点前交：以要交的为准，哪怕会先开。只写了开会时间的，就用开会时间。
     """
     if not text:
         return None, None
@@ -238,8 +251,10 @@ def find_deadline(text: str, ref: dt.datetime):
             when = ref + dt.timedelta(hours=cn_int(re.search(rf"\d+|{CN_D}|两", text[s:e]).group(0)))
         else:
             when = dt.datetime.combine(d, dt.time(*_time_of(clock)))
-        cands.append((when, frag.strip()))
-    return min(cands, key=lambda c: c[0]) if cands else (None, None)
+        cands.append((when, frag.strip(), not a and _is_event(text, s, end), bool(a or b)))
+    if any(tone and not event for _, _, event, tone in cands):
+        cands = [c for c in cands if not c[2]]
+    return min(cands, key=lambda c: c[0])[:2] if cands else (None, None)
 
 
 _SPAN = re.compile(r"\s*(?:[（(]?[周星期一二三四五六日天]{1,3}[)）]?)?\s*[,，]?\s*(上午|下午|晚上|中午)?\s*(\d{1,2})\s*[:：点]\s*(\d{0,2})\s*分?"
