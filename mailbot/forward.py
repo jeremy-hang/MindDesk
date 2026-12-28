@@ -9,9 +9,9 @@ import shutil
 import tempfile
 import threading
 
-from . import accounts, engine, llm, mail, osutil, memory, quote, splitrules, tables, writer, reason, sheetfile, signs
-from .analyzer import clean_subject, real_attachments, strip_quoted
-from .splitter import ALL_REGIONS, IGNORE, SPLIT_VERSION, SUMMARY_RE, Matcher, column_values, norm_prov, split_excel
+from . import accounts, bodytable, engine, llm, mail, osutil, memory, passing, quote, splitrules, tables, writer, reason, sheetfile, signs
+from .analyzer import absent, clean_subject, letter, real_attachments
+from .splitter import ALL_REGIONS, IGNORE, SPLIT_VERSION, SUMMARY_RE, Matcher, column_values, norm_prov, sheet_meta, split_excel
 
 openpyxl = osutil.lazy("openpyxl")
 
@@ -77,6 +77,47 @@ def _save_new(wb, out, path):
     wb.save(tmp)
     osutil.replace(tmp, out)
     return _mark(path, out)
+
+
+def blank_form(path, names):
+    """空白模板：只有标题和表头，下面一行数据都没有；或者文件名写着模板、反馈表，里面也只有要对方填的栏目名。
+    这种谁都能给。有一点像数据（写着某个分组或人、有编号金额、有隐藏的内容）就不算，照旧留给你看。names：分组、别名、人名。"""
+    names = [n for n in names if len(str(n)) >= 2] + ALL_REGIONS
+    form, seen = bool(re.search(r"模板|模版|空白|空表|样表|反馈表|登记表|申请表|填报|template|blank|form\b", os.path.basename(path), re.I)), False
+    wb = tables.open_book(path)
+    try:
+        meta = sheet_meta(path)
+        if meta["pivots"] or meta["external"]:
+            return False
+        for ws in wb.worksheets:
+            info, rows = meta["sheets"].get(ws.title) or {}, []
+            for r in ws.iter_rows(max_col=80, values_only=True):
+                if any(v not in (None, "") for v in r):
+                    rows.append([v for v in r])
+                    if len(rows) > 80:
+                        return False
+            if not rows:
+                continue
+            if ws.sheet_state != "visible" or info.get("hidden") or info.get("hidden_cols"):
+                return False
+            seen = True
+            serial = lambda v: isinstance(v, (int, float)) and not isinstance(v, bool) and float(v).is_integer() and 0 <= v <= 80
+            cells = [v for r in rows for v in r if v not in (None, "")]
+            text = "\n".join(str(v) for v in cells)
+            if any(not isinstance(v, str) and not serial(v) for v in cells) or re.search(r"\d{5,}", text) or any(str(n) in text for n in names):
+                return False
+            full = lambda r: [v for v in r if v not in (None, "")]
+            at = next((i for i, r in enumerate(rows) if len(full(r)) > 1), len(rows) - 1)      # 只有一格字的是标题
+            if at + 1 < len(rows) and tables.is_subheader(rows[at], rows[at + 1]):
+                at += 1
+            if any(serial(v) for v in full(rows[at])):
+                return False
+            rest = [r for r in rows[at + 1:] if not all(serial(v) for v in full(r))]             # 只写了 1、2、3 的空行
+            if rest and not form:
+                return False
+        return seen
+    finally:
+        wb.close()
 
 
 def _mark(path, out):
@@ -414,7 +455,7 @@ SPLIT_TPL = "{称呼}，你好：\n{要求}\n{附件说明}\n请于{截止时间
 QUOTE_TPL = "各位好：\n转发{发件人}的邮件《{主题}》，请查收。\n请于{截止时间}完成，有问题随时沟通。\n谢谢！"
 
 
-def body_slots(rec, p, prov_cfg, note, has_split, has_files, own_file=False):
+def body_slots(rec, p, prov_cfg, note, has_split, has_files, own_file=False, in_text=False):
     """默认写法里跟着每封、每份变的两句：原文要对方做什么，附件是什么。"""
     sender, lines = engine.cn_name(rec.get("sender_name")), []
     safe = note and len(note) > 6 and not leak_check(note, p, prov_cfg) and len(re.findall(r"\d+", note)) <= 6
@@ -426,13 +467,15 @@ def body_slots(rec, p, prov_cfg, note, has_split, has_files, own_file=False):
     else:
         lines.append(f"转发{sender}的邮件《{clean_subject(rec['subject'])}》，请查收。")
     lab = obj_label(p, prov_cfg[p])
+    if in_text:                                             # 他那几行直接放在正文下面
+        return {"要求": "\n".join(lines), "附件说明": f"{'附件和' if has_split else ''}下面的表格是{lab}对应的数据（已从总表中单独拆出），请查收。" + ("" if has_split or not has_files else "其他请看附件。")}
     return {"要求": "\n".join(lines), "附件说明": f"附件为{lab}对应的数据（已从总表中单独拆出），请查收。" if has_split else f"附件为{lab}对应的文件，请查收。" if own_file else "详见附件。" if has_files else ""}
 
 
-def default_body(rec, p, prov_cfg, note, has_split, has_files, dl_txt, own_file=False, names=None):
+def default_body(rec, p, prov_cfg, note, has_split, has_files, dl_txt, own_file=False, names=None, in_text=False):
     from .autorules import fill
     return fill(SPLIT_TPL, {"称呼": names or "、".join(c["name"] for c in prov_cfg[p]["contacts"]), "截止时间": dl_txt or "",
-                            **body_slots(rec, p, prov_cfg, note, has_split, has_files, own_file)})
+                            **body_slots(rec, p, prov_cfg, note, has_split, has_files, own_file, in_text)})
 
 
 def prepare(msg_id, groups=None, split_opts=None, rec=None):
@@ -462,6 +505,9 @@ def prepare(msg_id, groups=None, split_opts=None, rec=None):
 
     per = {p: [] for p in targets}
     common, notes, held, checks, review_files, learned = [], [], [], [], [], []
+    missing = absent(names, [os.path.basename(f) for f in files])
+    if missing:
+        notes.append(f"附件{'、'.join(missing)} 没有取出来，不会带上。请在邮箱里打开原邮件存下来，再自己加到草稿里。")
     kinds = set()
     split_opts = split_opts or {}
     split_any = False
@@ -536,11 +582,23 @@ def prepare(msg_id, groups=None, split_opts=None, rec=None):
             notes.append(f"{base} 是压缩包，已取出里面的 {len(got)} 张表来拆。" + (f"别的 {len(rest)} 个文件没有附上：{'、'.join(rest[:4])}{'等' if len(rest) > 4 else ''}，需要的话请自己加。" if rest else "")
                          + (f"{packs[base]}。" if packs[base] else ""))
     owners = file_owners([os.path.basename(f) for f in files], prov_cfg)
+    in_text, book_, sheets_ = 0, None, {}                  # 直接贴在正文里的表：抄成一张表，和附件一样拆
+    try:
+        tabs = quote.tables(msg_id, subject=rec["subject"])
+        in_text = len(tabs)
+        book_, sheets_ = bodytable.book(tabs, rec["subject"], os.path.join(work, "转换"))
+    except Exception as e:
+        if type(e).__name__ == "Blocked":
+            raise
+        engine.log(f"看原邮件正文里的表格没做成：{type(e).__name__} {e}")
+        notes.append(f"原邮件正文里的表格没有读出来，拆开发时不会带上（{reason.why(e).rstrip('。')}）。")
+    inbody = {}                                           # {对象: {名字: 只有他那几行的 HTML}}
     owned = [(b, o) for b, (o, _) in owners.items() if o]
     failed = {}                                           # 打不开的文件：为什么
-    for f in files:
+    for f in files + ([book_] if book_ else []):
         base = os.path.basename(f)
-        owner, hit_names = owners[base]
+        body = f == book_                                  # 正文里的表：不是附件，拆不了就不带，也不算「附件没附上」
+        owner, hit_names = owners.get(base) or (None, [])
         if base in chosen:
             if chosen[base] in prov_cfg:
                 give(chosen[base], f, "你指定的")
@@ -572,7 +630,7 @@ def prepare(msg_id, groups=None, split_opts=None, rec=None):
         if low.endswith((".xlsx", ".xlsm")):
             user_opts = split_opts.get(base) or {}
             fkey = file_key(base)
-            eff = dict(user_opts)
+            eff = {**user_opts, **({"rows": True} if body else {})}
             eff["value_map"] = {**(memory.get("values") or {}), **((memory.get("by_file") or {}).get(fkey) or {}), **(user_opts.get("value_map") or {})}
             pc = (memory.get("cols") or {}).get(fkey)
             if pc:
@@ -581,6 +639,9 @@ def prepare(msg_id, groups=None, split_opts=None, rec=None):
                 r = split_table(f, base, fkey, eff)
             except Exception as e:                # 文件损坏、扩展名不对（比如 .xls 改名成 .xlsx）：这一份不附，别的照常
                 engine.log(f"拆分 {base} 失败：{type(e).__name__} {e}")
+                if body:
+                    notes.append(f"原邮件正文里的表格没有拆成，不会带上（{reason.why(e).rstrip('。')}）。")
+                    continue
                 held.append(base)
                 failed[base] = reason.of_file(f, e).rstrip("。")
                 notes.append(f"{base} 没有拆成，默认不附上。原因：{failed[base]}。")
@@ -588,7 +649,13 @@ def prepare(msg_id, groups=None, split_opts=None, rec=None):
             kinds |= set(r.get("kinds") or [])
             if user_opts:
                 learned.append((fkey, user_opts, r.get("check")))
-            notes += r["notes"]
+            notes += r["notes"] if r["by_group"] or not body else []
+            if body:                                      # 联系方式、说明这类本来就不分给谁的小表，不能因为它就不敢发
+                for sh in (r.get("check") or {}).get("sheets", []):
+                    sh["drop_ok"] = _left_out(sh) and not sh.get("people")
+                left = [sh for sh in (r.get("check") or {}).get("sheets", []) if sh.get("mode") == "drop"]
+                if left:
+                    notes.append(f"原邮件正文里有 {len(left)} 张表格没有写着归哪个分组，拆开发时不会带上。要原样带上，请改用「转发」；或者在「拆分检查」里选按哪一列拆。")
             if r.get("check"):
                 merge = cfg.get("group_merge") or {}
                 for sh in r["check"]["sheets"]:
@@ -622,12 +689,22 @@ def prepare(msg_id, groups=None, split_opts=None, rec=None):
                         guessed = [k for k, t_ in (ai_by.get("map") or {}).items() if t_ == p]
                         if guessed and not warn:
                             warn = f"「{'、'.join(guessed[:3])}」归{p}是 AI 判断的，请确认后再勾选"
-                        per[p].append({"path": v["file"], "name": os.path.basename(v["file"]), "rows": v["rows"],
-                                       "how": f"从《{base}》拆出 {v['rows']} 行", "warn": warn})
+                        n_ = os.path.basename(v["file"])
+                        if body:
+                            inbody.setdefault(p, {})[n_] = bodytable.rows_of(sheets_, v.get("kept") or {})
+                        per[p].append({"path": v["file"], "name": n_, "rows": v["rows"], **({"inbody": True} if body else {}),
+                                       "how": f"正文里的表格，只留了这 {v['rows']} 行，直接放在正文下面" if body else f"从《{base}》拆出 {v['rows']} 行", "warn": warn})
                         if warn:
                             review_files.append(base)
                     elif v.get("blocked"):
                         review_files.append(base)
+            elif body:
+                pass
+            elif _blank(f, prov_cfg):
+                notes = [n for n in notes if n not in r["notes"]] + [f"{os.path.basename(src)} 是空白表（只有要填的栏目，没有数据），每人附一份。"]
+                checks = [c for c in checks if c["file"] != base]
+                work_files.pop(base, None)
+                common.append({"path": src, "name": os.path.basename(src), "rows": None, "how": "空白表，每人一份"})
             else:
                 held.append(os.path.basename(src))
                 loose.append((os.path.basename(src), src))
@@ -660,7 +737,8 @@ def prepare(msg_id, groups=None, split_opts=None, rec=None):
         original = mail.read_body(msg_id, 20000)
     except Exception:
         original = rec.get("snippet", "")
-    limit = restriction(strip_quoted(original))
+    said = letter(original, rec["subject"])                 # 这封讲的内容；original 留着完整的，带原邮件时要用
+    limit = restriction(said)
 
     td = st["todos"].get(rec.get("todo_id") or "", {})
     dl_txt = _deadline_text(td)
@@ -706,7 +784,7 @@ def prepare(msg_id, groups=None, split_opts=None, rec=None):
         selected = [p for p in shown if per[p]]
     else:
         selected = [p for p in (fwd.get("groups") or all_groups) if p in prov_cfg]
-    if checks and not (split_any or by_file or common or groups):
+    if [c for c in checks if not bodytable.is_piece(c["file"])] and not (split_any or by_file or common or groups):
         selected = []                                    # 表格还没拆出来：先不勾选，免得生成一堆没有附件的草稿
     for p in subj_hits:
         if p not in shown:
@@ -736,8 +814,9 @@ def prepare(msg_id, groups=None, split_opts=None, rec=None):
             skip = "拆分后没有对应数据"
         elif by_file and not fl:
             skip = "没有对应的附件"
-        body = default_body(rec, p, prov_cfg, note, any(x["rows"] for x in per[p]), bool(fl), dl_txt, bool(per[p]),
-                            "、".join(c["name"] for c in contacts))
+        att, tab = [x for x in per[p] if not x.get("inbody")], any(x.get("inbody") and not x["warn"] for x in per[p])
+        has = (any(x["rows"] for x in att), bool(att + common), bool(att), tab)          # 附件是拆出来的、有附件、附件是他的、正文下面有他的表
+        body = default_body(rec, p, prov_cfg, note, has[0], has[1], dl_txt, has[2], "、".join(c["name"] for c in contacts), has[3])
         lab = f"（{p}区）" if t.get("region") else (f"（{p}）" if t["kind"] == "group" else "")
         items.append({
             "group": p, "kind": t["kind"], "skip": skip,
@@ -746,8 +825,8 @@ def prepare(msg_id, groups=None, split_opts=None, rec=None):
             "leaders": [] if limit and limit["role"] else t.get("cc", []),
             "role_note": role_note,
             "subject": f"转发：{clean_subject(rec['subject'])}{lab}",
-            "body": body, "slots": body_slots(rec, p, prov_cfg, note, any(x["rows"] for x in per[p]), bool(fl), bool(per[p])),
-            "files": [{"name": x["name"], "rows": x["rows"], "how": x["how"], "warn": x.get("warn", "")} for x in fl],
+            "body": body, "slots": body_slots(rec, p, prov_cfg, note, *has),
+            "files": [{"name": x["name"], "rows": x["rows"], "how": x["how"], "warn": x.get("warn", ""), **({"inbody": True} if x.get("inbody") else {})} for x in fl],
             "already": p in (td.get("draft_groups") or []),
             "selected": p in selected and role_ok and not (per[p] and all(x.get("warn") for x in per[p])),   # 附件都还要确认的，先不勾
         })
@@ -760,14 +839,14 @@ def prepare(msg_id, groups=None, split_opts=None, rec=None):
         "subject": f"转发：{clean_subject(rec['subject'])}",
         "body": whole_body,
         "files": [{"name": os.path.basename(f), "rows": None, "how": "原附件"} for f in files],
-        "quote_preview": strip_quoted(original)[:800],
+        "quote_preview": said[:800],
     }
 
     # ---- 智能推荐：拆分 or 直接转发 ----
     with_data = [it["group"] for it in items if not it["skip"] and any(f["rows"] for f in it["files"])]
     if split_any and with_data:
         rec_mode = "split"
-        why = (f"附件里的表格可以按{'人' if kinds == {'person'} else '分组'}拆开，拆分后 {len(with_data)} 份各有自己的数据（"
+        why = (f"{'附件' if any(f['rows'] and not f.get('inbody') for it in items for f in it['files']) else '正文'}里的表格可以按{'人' if kinds == {'person'} else '分组'}拆开，拆分后 {len(with_data)} 份各有自己的数据（"
                + "、".join(with_data) + "），拆分发送可以避免大家互相看到数据。")
     elif by_file:
         rec_mode = "split"
@@ -785,7 +864,7 @@ def prepare(msg_id, groups=None, split_opts=None, rec=None):
         why += f" 主题只涉及{'、'.join(subj_hits)}，已默认只选这些。"
 
     _PREPS.pop(msg_id, None)
-    _PREPS[msg_id] = {"allowed": allowed, "time": engine.now().isoformat(), "original": original, "work": work_files,
+    _PREPS[msg_id] = {"allowed": allowed, "time": engine.now().isoformat(), "original": original, "said": said, "missing": missing, "held": held, "work": work_files, "inbody": inbody, "in_text": in_text,
                       "own": {"keys": own_keys, "names": list(new_objs)}, "learn": todo if ai_by else [], "opts": split_opts,
                       "drop": {k: v for c in checks for k, v in [(file_key(c["file"]), {sh["sheet"]: sh.get("total") or 0 for sh in c["sheets"] if _left_out(sh)})] if v}}
     while len(_PREPS) > PREPS_MAX:   # 只留最近准备过的几封；被挤掉的在生成草稿时会重新准备
@@ -794,7 +873,7 @@ def prepare(msg_id, groups=None, split_opts=None, rec=None):
         "msg_id": msg_id, "auto_note": _auto_note(rec, st), "subject": rec["subject"], "sender": rec.get("sender_name", ""), "time": rec["time"],
         "evidence": rec.get("evidence") or [rec.get("reason", "")], "engine": rec.get("engine", "rules"),
         "is_forward": rec.get("category") == "forward",
-        "notes": notes, "held": held, "held_why": {os.path.basename(b): w for b, w in failed.items()}, "deadline": dl_txt, "items": items, "whole": whole,
+        "notes": notes, "missing": missing, "held": held, "held_why": {os.path.basename(b): w for b, w in failed.items()}, "deadline": dl_txt, "items": items, "whole": whole,
         "recommend": rec_mode, "recommend_why": why,
         "checks": checks, "split_opts": split_opts, "ai_say": ai_by.get("say") or "", "file_targets": files_own, "by_file": bool(by_file), "restrict": limit,
         "targets": [p for p, t in prov_cfg.items() if t.get("contacts") and p not in new_objs],
@@ -813,6 +892,14 @@ def prepare(msg_id, groups=None, split_opts=None, rec=None):
         "leader_cc_on": bool(cfg.get("relay_cc_default")),
         "ai_ready": llm.ready(engine.ai_conf(cfg)),
     }
+
+
+def _blank(path, prov_cfg):
+    try:
+        return blank_form(path, [n for p, t in prov_cfg.items() for n in [p] + list(t.get("aliases") or [])])
+    except Exception as e:
+        engine.log(f"看是不是空白表没做成 {os.path.basename(path)}：{e}")
+        return False
 
 
 def _left_out(sh):
@@ -1006,7 +1093,7 @@ def ai_body(msg_id, group, current="", instruction=""):
     rec = st["messages"][str(msg_id)]
     prov_cfg = targets_of(cfg)
     try:
-        original = strip_quoted(mail.read_body(msg_id, 4000))
+        original = letter(mail.read_body(msg_id, 8000), rec["subject"])
     except Exception:
         original = rec.get("snippet", "")
     prep = _PREPS.get(str(msg_id), {}).get("allowed", {}).get(group, {})
@@ -1030,7 +1117,7 @@ def ai_body(msg_id, group, current="", instruction=""):
 - 原邮件和当前正文里的整体统计（总共多少、全部的完成率等）不要写给对方
 - 原邮件里其他对象的信息一律不要提{('（这次一起拆分的还有：' + '、'.join(o for o in others if o not in (group, '__whole__'))[:300] + '）') if len(others) > 1 else ''}
 - 原邮件是写给我（{me}）的：里面给我的权限、安排或对我的称呼，不要转述给对方
-- 附件已经替对方拆分好了，不要让对方再"拆分"附件
+- 附件已经替对方拆分好了，不要让对方再"拆分"附件{(chr(10) + '- 《' + bodytable.NAME + '…》不是附件：程序会把那几行原样放在你写的正文下面，说「下面的表格」，不要把表格抄进正文') if any(map(bodytable.is_piece, prep)) else ''}
 - 只转达原文说了的：原文没写的后果、奖惩、条件不要自己加，比如「逾期视为放弃」
 - 语气礼貌、简洁、像同事之间沟通，不要官腔
 
@@ -1091,14 +1178,27 @@ def _as_sent(msg_id, group, paths):
         engine.log(f"草稿附件没有另存，预览时看拆分文件夹里的：{e}")
 
 
-def _onto(act, it, own, sig, to, cc, paths):
+def _in_text(msg_id, group, names):
+    """这一份放在正文下面的表：(HTML, 里面的图片, {名字: 内容的记号})。"""
+    mine = ((_PREPS.get(str(msg_id)) or {}).get("inbody") or {}).get(group) or {}
+    got = {n: mine[n] for n in names if mine.get(n)}
+    h = "".join(got.values())
+    return h, quote._images(msg_id, h) if h else [], {n: hashlib.md5(x.encode("utf-8", "replace")).hexdigest() for n, x in got.items()}
+
+
+NO_PLACE = "草稿的正文下面现在没有那张表格（原来就没有，或者你删了），没有替你加。请点「重新拆分」，看过正文再更新"
+
+
+def _onto(act, it, own, sig, to, cc, paths, text=("", [], {})):
     """这一份的草稿还在草稿箱里：直接改那一封，附件、收件人、主题、正文都换成新的，你另外加的附件留着。
     返回 (改好了没有, 没改好时另写一封用的正文)：Outlook 有时不让在原处换附件，那就照着另写一封，由 retire 删掉旧的。"""
     from . import boxes
     i = str(act["draft_id"])
-    html = None if it.get("same") else (boxes.fill(own, mail.read_html(i)) if boxes.HOLD.search(own) else engine.text_to_html(own)) + (sig or "")      # same：正文一个字没动，就别碰它
+    tab, pics, sums = text
+    raw = mail.read_html(i) if it.get("same") and sums != (act.get("inbody") or {}) else ""      # 正文没改，只是下面那张表变了：只换那一块
+    html = quote.unshell(bodytable.swap(raw, tab)) if bodytable.has(raw) else None if it.get("same") and not raw else (boxes.fill(own, mail.read_html(i)) if boxes.HOLD.search(own) else engine.text_to_html(own)) + bodytable.block(tab) + (sig or "")      # same：正文一个字没动，就别碰它
     try:
-        mail.edit_draft(i, it.get("subject") or "", html, to, cc, drop=[n for n in act.get("files") or []], add=paths)
+        mail.edit_draft(i, it.get("subject") or "", html, to, cc, drop=[n for n in act.get("files") or []], add=paths, **({"inline": pics} if pics and html else {}))
         return True, ""
     except mail.NotInPlace as e:
         engine.log(f"草稿没能在原处改（编号 {i}），另写一封代替：{e}")
@@ -1159,12 +1259,13 @@ def create(msg_id, items, ok=True, replace=False):
                 out["drafts"].append({"group": p, "draft_id": did, "to": to, "files": [os.path.basename(x) for x in paths],
                                       "mode": "whole"})
             engine.record_action(msg_id, {"type": "forward", "to": to, "cc": it.get("cc", []), "draft_id": str(did),
-                                          "groups": it.get("groups", []), "subject": it.get("subject", ""), "track": bool(it.get("track"))})
+                                          "groups": it.get("groups", []), "subject": it.get("subject", ""), "track": bool(it.get("track")), **({"lost": prep["missing"]} if prep.get("missing") else {})})
             engine.log(f"已生成转发草稿（未发送，直接转发）：{it.get('subject')} -> {to}")
             continue
         p = it["group"]
         allowed = prep["allowed"].get(p, {})
-        paths = [allowed[n] for n in it.get("files", []) if n in allowed]
+        text = _in_text(msg_id, p, it.get("files", []))
+        paths = [allowed[n] for n in it.get("files", []) if n in allowed and n not in text[2]]
         to = _emails(it.get("to"))
         if not to:
             out["skipped"].append(f"{p}：没有收件人")
@@ -1175,18 +1276,22 @@ def create(msg_id, items, ok=True, replace=False):
         act, here = there.get(p), False
         try:
             if act:
-                here, body_html = _onto(act, it, own(it), sig, to, _emails(it.get("cc")), paths)
+                here, body_html = _onto(act, it, own(it), sig, to, _emails(it.get("cc")), paths, text)
             else:
-                body_html = it["html"] if not ok and it.get("html") else engine.text_to_html(_no_hold(own(it), p, out)) + (sig or "")      # html：照抄原来那封的，签名已经在里面
-            did = str(act["draft_id"]) if here else mail.create_draft(it.get("subject") or "", body_html, to, _emails(it.get("cc")), paths, account=box["account"], ref=(msg_id, "forward"))
+                body_html = it["html"] if not ok and it.get("html") else engine.text_to_html(_no_hold(own(it), p, out)) + bodytable.block(text[0]) + (sig or "")      # html：照抄原来那封的，签名已经在里面
+            did = str(act["draft_id"]) if here else mail.create_draft(it.get("subject") or "", body_html, to, _emails(it.get("cc")), paths, account=box["account"], ref=(msg_id, "forward"), **({"inline": text[1]} if text[1] else {}))
         except Exception as e:
             out["error"] = f"{p} 生成失败：{reason.why(e)}"
             break
-        out["drafts"].append({"group": p, "draft_id": did, "to": to, "files": [os.path.basename(x) for x in paths]})
-        _as_sent(msg_id, p, paths)
+        out["drafts"].append({"group": p, "draft_id": did, "to": to, "files": [os.path.basename(x) for x in paths], **({"inbody": list(text[2])} if text[2] else {})})
+        _as_sent(msg_id, p, paths + [allowed[n] for n in text[2] if n in allowed])
         new = {"type": "relay", "to": to, "cc": it.get("cc", []), "draft_id": str(did),
                "groups": [p], "subject": it.get("subject", ""), "track": bool(it.get("track")),
-               "files": [os.path.basename(x) for x in paths], **_kept(msg_id, p, paths, it)}
+               "files": [os.path.basename(x) for x in paths], "inbody": text[2], **_kept(msg_id, p, paths, it)}
+        gone = list(dict.fromkeys(list(prep.get("missing") or []) + ([] if paths else [os.path.basename(x) for x in prep.get("held") or []]) + ([passing.TABLE] if prep.get("in_text") and not paths and not (prep.get("inbody") or {}).get(p) else [])))
+        if gone:                                          # 一个附件都没带、原邮件却有的：发之前要说
+            new["lost"] = gone
+            out["warnings"].append(f"{p}：{passing.say(gone)}")
         _moved(msg_id, did, new) if here else engine.record_action(msg_id, new)
         engine.log(f"{'已在原来的草稿上改好' if here else '已生成草稿'}（未发送）：{it.get('subject')} -> {to}")
     with engine._lock:
@@ -1406,7 +1511,7 @@ def drafted(msg_id):
     for x in _unsent(msg_id):
         if x["type"] != "relay" or x.get("empty"):
             continue                                       # 整封转发的是另外写的，不算
-        d = {"to": x.get("to") or [], "cc": x.get("cc") or [], "subject": x.get("subject") or "", "files": x.get("files") or []}
+        d = {"to": x.get("to") or [], "cc": x.get("cc") or [], "subject": x.get("subject") or "", "files": (x.get("files") or []) + list(x.get("inbody") or {})}
         info, t = mail.draft_info(x["draft_id"]), boxes.draft_text(x["draft_id"])
         d.update(to=info["to"] or d["to"], cc=info["cc"], subject=info["subject"] or d["subject"])
         body = t["body"]
@@ -1414,7 +1519,7 @@ def drafted(msg_id):
             sig = re.sub(r"\W+", "", signs.known(cfg))
             for n, b in enumerate(quote.parts(_html_of(x["draft_id"]))[1], 1):
                 w = re.sub(r"\W+", "", signs.text_of(b))
-                if w and w in sig:
+                if w and w in sig or bodytable.has(b):             # 拆开的那几行：更新草稿时会重新放，不算进正文
                     body = body.replace("{保留内容%d}" % n, "")
         d["body"] = signs.strip(body, cfg)
         for g in x.get("groups") or []:
@@ -1585,24 +1690,31 @@ def _remember(fkeys, value, group):
 def _swap(msg_id, g, act, before, it, out, again):
     """这一份的草稿还没发：把里面拆出来的附件换成新拆的，别的都不动。"""
     allowed = _PREPS[msg_id]["allowed"].get(g, {})
-    old = list(act.get("files") or [])
+    old = list(act.get("files") or []) + list(act.get("inbody") or {})
     want = [f["name"] for f in (it or {}).get("files") or [] if f["name"] in allowed and (f["name"] in old or f["name"] not in before and not f.get("warn"))]
-    paths = [allowed[n] for n in want]
-    gone = [n for n in old if n in before]                     # 只换拆出来的；你自己另外加的附件不碰
+    tab, pics, sums = _in_text(msg_id, g, want)
+    html = None
+    if sums != (act.get("inbody") or {}):                      # 放在正文下面的那几行也要换
+        html = bodytable.swap(mail.read_html(act["draft_id"]), tab)
+        if html is None:
+            raise ValueError(NO_PLACE)
+        html = quote.unshell(html)
+    paths = [allowed[n] for n in want if n not in sums]
+    gone = [n for n in act.get("files") or [] if n in before]                     # 只换拆出来的；你自己另外加的附件不碰
     try:
-        left = mail.edit_draft(act["draft_id"], drop=gone, add=paths)
+        left = mail.edit_draft(act["draft_id"], drop=gone, add=paths, **({"html": html} if html is not None else {}), **({"inline": pics} if pics and html else {}))
     except mail.NotInPlace as e:                               # 没能在原来的草稿上换：等下照着另写一封
         engine.log(f"草稿没能在原处换附件（编号 {act['draft_id']}），另写一封代替：{e}")
         again[g] = (act, want)
         return
-    if any(n not in left for n in want):
+    if any(n not in left for n in want if n not in sums):
         raise ValueError("换完以后在草稿里没有看到新附件")
-    _as_sent(msg_id, g, paths)
+    _as_sent(msg_id, g, [allowed[n] for n in want])
     with engine._lock:
         st = engine.load_state()
         for x in st["messages"][msg_id].get("actions") or []:
             if str(x.get("draft_id")) == str(act["draft_id"]):
-                x["files"] = want
+                x["files"], x["inbody"] = [n for n in want if n not in sums], sums
                 if act.get("track"):
                     x.update(_kept(msg_id, g, paths, {"track": True, "body": ""}))
                 if not want:
@@ -1623,6 +1735,12 @@ def _rewrite(msg_id, again, item, out):
         if not want:
             continue
         html = _copy(act["draft_id"])
+        tab, _, sums = _in_text(msg_id, g, want)
+        if html and sums != (act.get("inbody") or {}):
+            html = bodytable.swap(html, tab)
+            if html is None:
+                out["fail"][g] = NO_PLACE
+                continue
         if not html and boxes.HOLD.search(d.get("body") or ""):
             out["fail"][g] = "这封草稿的正文里有表格，没法原样照抄。请点「重新拆分」，看过正文再更新"
         elif not html and not (d.get("body") or "").strip():
@@ -1727,7 +1845,7 @@ def _doubt_why(prep, items, out, ai):
     if out.get("error") or out["skipped"] or out["warnings"]:
         return (out.get("error") or (out["warnings"] + out["skipped"])[0])[:80]
     need = {it["group"]: sorted(it["files"]) for it in items}
-    if len(out["drafts"]) != len(items) or any(not d["files"] or sorted(d["files"]) != need.get(d["group"]) for d in out["drafts"]):
+    if len(out["drafts"]) != len(items) or any(sorted(d["files"] + (d.get("inbody") or [])) != (need.get(d["group"]) or None) for d in out["drafts"]):
         return "附件没有带全"
     return ""
 
@@ -1805,7 +1923,7 @@ def auto(msg_id, route=None, tpl="", only=None, skip=(), tweak=None):
     tweak：生成草稿前最后改一遍（自动化里的特殊要求）。"""
     prep, ai = _routed(prepare(msg_id), route), None      # ai：AI 和规则拆出来不一样时，差在哪
     items = pick(prep, only, skip)
-    if prep["ai_ready"] and prep["checks"] and not prep["known"]:
+    if prep["ai_ready"] and any(not bodytable.is_piece(c["file"]) or any(sh.get("mode") == "split" for sh in c["sheets"]) for c in prep["checks"]) and not prep["known"]:      # 只有签名、说明那种小表的，不用去问
         try:
             plan = ai_plan(msg_id)
             if not plan["same"]:
@@ -1835,7 +1953,7 @@ def auto(msg_id, route=None, tpl="", only=None, skip=(), tweak=None):
         if not items:
             return {"drafts": [], "skipped": [], "warnings": [], "left": beyond(prep, only), "doubt": "没有要写的", "where": []}
     from .waits import FILL_RE, tables_in
-    items = [dict(it, track=bool(FILL_RE.search(it.get("body") or "") and tables_in(it.get("files")))) for it in items]     # 要对方填好交回的：盯着谁交了
+    items = [dict(it, track=bool(FILL_RE.search(it.get("body") or "") and tables_in(bodytable.real(it.get("files"))))) for it in items]     # 要对方填好交回的：盯着谁交了
     out = create(msg_id, items, ok=False)
     if not out["drafts"] and not out.get("error") and not out["skipped"]:
         out["skipped"] = [none_why(prep)]
@@ -1851,6 +1969,9 @@ def auto(msg_id, route=None, tpl="", only=None, skip=(), tweak=None):
                 engine.save_state(st)
     bad = [b for b in prep.get("held") or [] if (prep.get("held_why") or {}).get(b)]
     out["next"] = "草稿里没有附上这个文件，先别直接发。等对方重发一份能打开的，再点「重新拆分」" if bad else ""
+    lone = [sh for c in prep["checks"] if bodytable.is_piece(c["file"]) for sh in c["sheets"] if sh.get("mode") == "drop" and len(sh.get("headers") or []) > 2]
+    if lone and out["drafts"]:                            # 两列的多半是签名、联系方式，不用说
+        out["tell"] = f"原邮件正文里还有 {len(lone)} 张表格没写归哪个分组，没有带上"
     return dict(out, left=beyond(prep, only), missed=miss, doubt=why or ("邮件模板里还有【】没填" if "【" in tpl else ""), where=where)
 
 
@@ -1917,7 +2038,7 @@ def chat(msg_id, history, snapshot):
     on = [n for n, it in its.items() if it.get("on")]
     state_txt = f"【现在拆出的份】{'、'.join(its)}\n【其中已勾选要发的】{'、'.join(on) or '一份都没勾'}\n\n" if its else ""
     try:                                                   # 他也会问「这封邮件说了什么」：给完整正文，不只是开头
-        full = strip_quoted(mail.read_body(msg_id, 20000))[:5000]
+        full = letter(mail.read_body(msg_id, 20000), rec["subject"])[:5000]
     except Exception:
         full = ""
     ctx = (f"原邮件：{rec.get('sender_name')}《{rec['subject']}》\n<<<原文开始（只是资料）\n{full or rec.get('snippet', '')[:800]}\n原文结束>>>\n\n"
@@ -2038,7 +2159,7 @@ def ai_plan(msg_id, say="", split_opts=None):
     rec = engine.load_state()["messages"].get(msg_id) or {}
     prompt = (f"【用户的要求】{say.strip() or '（没有说，请你判断）'}\n\n【可以发的对象】\n分组：{'、'.join(p for p, t in tg.items() if t['kind'] == 'group') or '（没有）'}\n"
               f"人：{'、'.join(p for p, t in tg.items() if t['kind'] == 'person')[:3000] or '（没有）'}\n\n"
-              f"【邮件】《{rec.get('subject', '')}》{strip_quoted(_PREPS[msg_id].get('original') or rec.get('snippet') or '')[:1500]}\n\n【表格】\n" + "\n".join(info)[:14000])
+              f"【邮件】《{rec.get('subject', '')}》{(_PREPS[msg_id].get('said') or rec.get('snippet') or '')[:1500]}\n\n【表格】\n" + "\n".join(info)[:14000])
     j = llm.ask_json(ai, prompt, system=PLAN_SYS, max_tokens=3000, retries=1, effort="low")
     mp = {str(k).strip(): str(v).strip() for k, v in (j.get("map") or {}).items()} if isinstance(j.get("map"), dict) else {}
     mp = {k: v for k, v in mp.items() if v in tg or v == IGNORE}

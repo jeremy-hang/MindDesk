@@ -13,7 +13,7 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 
 from . import accounts, mail, osutil, reason, signs
-from .analyzer import CAT_LABEL, SELF_SUBJECTS, analyze, clean_subject, forward_title, is_self_mail, strip_quoted
+from .analyzer import CAT_LABEL, SELF_SUBJECTS, analyze, clean_subject, forward_title, is_self_mail, letter, strip_quoted
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEMO = bool(os.environ.get("MINDDESK_HOME"))            # 演示和测试用单独的文件夹
@@ -982,7 +982,7 @@ def _fill_unread(cfg, msgs, created_ids):
             rec = st["messages"].get(m["id"])
             if not rec or not rec.pop("unreadable", None):
                 continue
-            rec.update({k: m[k] for k in ("subject", "sender_name", "sender", "attachments", "conversation")}, snippet=strip_quoted(m["body"])[:400],
+            rec.update({k: m[k] for k in ("subject", "sender_name", "sender", "attachments", "conversation")}, snippet=letter(m["body"], m["subject"])[:400],
                        to_me=cfg["account"].lower() in m["to"], cc_me=cfg["account"].lower() in m["cc"])
             td = st["todos"].get(rec.get("todo_id") or "")
             if not (rec.get("manual_done") or rec.get("late") or str(rec.get("reason", "")).startswith("你改为") or (td and td["status"] == "done")):
@@ -1411,7 +1411,7 @@ def _scan(full, progress, dry_run=False, auto=False):
                             continue
                         rec = {k: m[k] for k in ("id", "time", "subject", "sender_name", "sender", "attachments", "conversation")}
                         rec.update(to_me=bc["account"].lower() in m["to"], cc_me=bc["account"].lower() in m["cc"],
-                                   snippet=strip_quoted(m["body"])[:400], category=res["category"], tag=res.get("tag") or "", priority=res["priority"],
+                                   snippet=letter(m["body"], m["subject"])[:400], category=res["category"], tag=res.get("tag") or "", priority=res["priority"],
                                    summary=res["summary"], reason=res["reason"], engine=res["engine"], forward=res.get("forward"),
                                    evidence=res.get("evidence", []), ol_replied=m.get("replied"), ol_forwarded=m.get("forwarded"),
                                    todo_id=None)
@@ -1564,13 +1564,13 @@ def _scan(full, progress, dry_run=False, auto=False):
             if rec0.get("category") != "meeting" or rec0.get("meeting_event"):
                 continue
             try:
-                when, minutes, src = find_meeting_time(m["subject"] + "\n" + strip_quoted(m.get("body", ""))[:3000],
+                when, minutes, src = find_meeting_time(m["subject"] + "\n" + letter(m.get("body", ""), m["subject"])[:3000],
                                                        dt.datetime.fromisoformat(m["time"][:19]))
                 if not when or when < now():
                     continue
                 if mail.message_class(m["id"]) != "incoming message":
                     continue                      # 正式会议邀请本来就在日历里
-                notes = f"来自邮件：{m['subject']}\n发件人：{m.get('sender_name', '')}\n时间：{src}\n\n{strip_quoted(m.get('body', ''))[:800]}"
+                notes = f"来自邮件：{m['subject']}\n发件人：{m.get('sender_name', '')}\n时间：{src}\n\n{letter(m.get('body', ''), m['subject'])[:800]}"
                 meet_events[m["id"]] = mail.create_event(cfg["calendar_id"], "[会议] " + clean_subject(m["subject"]),
                                                             when, minutes or 60, notes, 30)
                 events += 1
@@ -1710,9 +1710,11 @@ def auto_forward_one(mid, rule, subj):
         go = {"mid": mid, "tab": "split"}
         miss = r.get("missed") or {}
         less = f"。还有 {len(miss)} 份没写草稿：" + "；".join(f"{g}，{w}" for g, w in list(miss.items())[:3]) if miss and n else ""
-        more = f"。{r['note']}" if by_topic and r.get("note") else ""
+        tell = "；".join(x for x in str(r.get("note") or "").split("；") if x and x != note)      # 没发出的原因已经说过的，不再说一遍
+        less += f"。{r['tell']}" if r.get("tell") and n else ""
+        more = f"。{tell}" if by_topic and tell else ""
         if by_topic and not sent and not note:
-            gs, extra = "、".join(dict.fromkeys(d["group"] for d in r["drafts"])), f"。{r['note']}" if r.get("note") else ""
+            gs, extra = "、".join(dict.fromkeys(d["group"] for d in r["drafts"])), "".join(f"。{r[k]}" for k in ("note", "tell") if r.get(k))
             notices.safe("confirm" if n else "remind" if r.get("hold") else "system", f"「{_cs(subj)[:30]}」符合{gs or '、'.join(rule['hit'])}，" + (f"写好了 {n} 封草稿，检查后再发送{extra}" if n else f"没有写草稿{extra}"),
                          go, key=f"fwd:{mid}", popup=bool(n or r.get("hold")))
         elif sent and not left:

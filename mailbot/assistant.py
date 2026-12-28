@@ -12,7 +12,7 @@ import os
 import re
 
 from . import boards, dates, engine, llm, mail, memory, plugins, reason, tables
-from .analyzer import CAT_LABEL, history_of, real_attachments, strip_quoted
+from .analyzer import CAT_LABEL, history_of, letter, real_attachments
 from .briefing import KIND_LABEL, due_label, eff_deadline, fmt_dl
 
 MAX_STEPS = 10
@@ -56,8 +56,12 @@ TOOLS = [
      "parameters": {"type": "object", "properties": {"email_id": {"type": "string"}}, "required": ["email_id"]}},
     {"name": "list_waits", "description": "查看「等待回复」：转达 / 转发出去之后，每个人回了没有、什么时候回的、有没有交回附件。回答「谁还没回」「谁还没交表」时用。",
      "parameters": {"type": "object", "properties": {}}},
-    {"name": "suggest_forward", "description": "建议把某封邮件转达（拆分分发）给同事：界面会打开「拆分分发」，由用户检查收件人、拆分后的附件和正文后再生成草稿。",
+    {"name": "suggest_forward", "description": "把收到的某封邮件转发给别人，界面给出按钮，由用户检查后再生成草稿。用户说「把某某那封转发给谁」「转给谁」时必须用这个，不能用 suggest_new_mail：只有这个会带上原邮件的附件和表格。"
+        "整封转给指定的人：填 to，正文写进 body（不要把原文里的表格抄成文字，程序会原样带上）。要按人、按分组拆开，各发各的：不填 to，界面会打开「拆分分发」。",
      "parameters": {"type": "object", "properties": {"email_id": {"type": "string"},
+                                                     "to": {"type": "array", "items": {"type": "string"}, "description": "转发给谁：人名、分组名或邮箱，只用通讯录和分组里有的，或用户写出的邮箱；拆开分别发时不填"},
+                                                     "cc": {"type": "array", "items": {"type": "string"}},
+                                                     "body": {"type": "string", "description": "整封转发时写给对方的话，第一行称呼，不写签名"},
                                                      "groups": {"type": "array", "items": {"type": "string"}}}, "required": ["email_id"]}},
     {"name": "list_meetings", "description": "查看 Outlook 日历里的会议（含重复会议）：时间、主题、组织者、参会人、会议链接。回答「今天/明天/下周有什么会」「几点开会」时用。",
      "parameters": {"type": "object", "properties": {
@@ -74,7 +78,7 @@ TOOLS = [
          "repeat": {"type": "string", "description": "重复规则原话，比如「每周一」「每月5号」「每个工作日」，不重复就留空"},
          "email_id": {"type": "string", "description": "如果这件事和某封邮件有关，填邮件 id，可空"}},
          "required": ["title"]}},
-    {"name": "suggest_new_mail", "description": "写好一封新邮件（不是回复某封邮件），界面显示按钮，用户点了会在「写邮件」里打开，可以再改、再让 AI 调整，确认后才放进 Outlook 草稿箱，不会发送。用户让你「写一封邮件通知 / 发给某某」时用：先查清楚资料（邮件、资料库、数据看板、上传的附件），把结论写进正文。",
+    {"name": "suggest_new_mail", "description": "写好一封新邮件（不是回复、也不是转发某封邮件；转发用 suggest_forward），界面显示按钮，用户点了会在「写邮件」里打开，可以再改、再让 AI 调整，确认后才放进 Outlook 草稿箱，不会发送。用户让你「写一封邮件通知 / 发给某某」时用：先查清楚资料（邮件、资料库、数据看板、上传的附件），把结论写进正文。",
      "parameters": {"type": "object", "properties": {
          "to": {"type": "array", "items": {"type": "string"}, "description": "收件人：人名、分组名或邮箱，只用通讯录和分组里有的"},
          "cc": {"type": "array", "items": {"type": "string"}},
@@ -124,7 +128,7 @@ def _system(cfg):
 - 提到某封邮件时，用 [[email:邮件id|简短标题]] 的格式，界面会把它变成可点击的链接；提到待办用 [[todo:待办id|标题]]。
 - 最近 7 天、手头在办的事用 search_emails / list_todos；更早的、历史上的事（之前定过什么、来龙去脉、某个数字或政策）用 search_library 查资料库，回答时注明是哪天哪封邮件说的，旧信息要提醒可能已经过时。
 {_data_rules(cfg)}- 他上传的附件（表格、截图、PDF 等）内容会接在他那句话后面；截图是文字识别出来的，个别字可能认错（如「华胄」认成「华胃」），按上下文判断。
-- 他让你写一封新邮件（通知、提醒、汇报等，不是回复某封邮件）时：先用工具把需要的资料查清楚（比如某个名单在哪封邮件或资料库里），算好结论，再调用 suggest_new_mail 给出写好的邮件（一定要调用，界面才有「在写邮件里打开」按钮）；回答里简要说结论和依据（来自哪封邮件、哪个附件），不用把整封邮件正文再贴一遍。
+- 他让你写一封新邮件（通知、提醒、汇报等，不是回复或转发某封邮件）时：先用工具把需要的资料查清楚（比如某个名单在哪封邮件或资料库里），算好结论，再调用 suggest_new_mail 给出写好的邮件（一定要调用，界面才有「在写邮件里打开」按钮）；回答里简要说结论和依据（来自哪封邮件、哪个附件），不用把整封邮件正文再贴一遍。
 - 问会议、日程时用 list_meetings / get_meeting；会议链接不要贴出来，告诉他在「日程」页可以一键入会。
 - 他说「提醒我…」「记一下…」「加个待办」时，调用 suggest_add_todo（截止时间按现在的日期推算成具体日期）。
 - 需要用户动手的事，调用 suggest_ 开头的工具给出按钮；你自己不能直接完成、发送或删除任何东西。
@@ -206,7 +210,26 @@ def _read_attachment(mid, want, keyword, max_rows=60):
     return {"file": pick, "all_tables": books, "content": "\n\n".join(out)[:12000]}
 
 
-def run_tool(name, args, cfg, actions):
+def _people(args, cfg, said=""):
+    """收件人、抄送里的人名、分组名换成邮箱：(to, cc, 没找到的)。"""
+    from . import newmail
+    typed = {e.lower() for e in newmail.EMAIL_RE.findall(said)}
+    to, u1, g1 = newmail._resolve(args.get("to"), cfg, typed=typed)
+    cc, u2, g2 = newmail._resolve(args.get("cc"), cfg, typed=typed)
+    empty = {p["name"] for p in cfg.get("groups", []) if not p.get("contacts")}
+    u1 = u1 + [f"{g}（这个分组里还没有人）" for g in dict.fromkeys(g1 + g2) if g in empty]
+    return to, [e for e in cc if e not in to], list(dict.fromkeys(u1 + u2))
+
+
+def _pass_on(m, args, cfg, actions, said="", body=""):
+    """整封转发给指定的人：打开「转发」，原来的附件和表格由程序带上。body 是空的，就把他那句话交给转发页的 AI 写。"""
+    to, cc, unres = _people(args, cfg, said)
+    actions.append({"type": "forward", "whole": True, "email_id": str(m["id"]), "subject": m["subject"], "sender": m.get("sender_name", ""), "to": to, "cc": cc, "unresolved": unres,
+                    "body": body, "say": "" if body else said})
+    return {"ok": True, "to": to, "unresolved": unres, "note": "已给用户一个「转发」按钮，点开会带上原邮件的附件和表格，用户确认后才存草稿" + (f"；通讯录里没找到：{'、'.join(unres)}，请在回答里提醒他补收件人" if unres else "")}
+
+
+def run_tool(name, args, cfg, actions, said=""):
     st = engine.load_state()
     now = dt.datetime.now()
     if name == "get_overview":
@@ -236,19 +259,18 @@ def run_tool(name, args, cfg, actions):
                 break
         return {"count": len(res), "emails": res}
     if name == "suggest_new_mail":
-        from . import attach, newmail
-        to, u1, g1 = newmail._resolve(args.get("to"), cfg, typed=set())
-        cc, u2, g2 = newmail._resolve(args.get("cc"), cfg, typed=set())
-        empty = {p["name"] for p in cfg.get("groups", []) if not p.get("contacts")}
-        u1 += [f"{g}（这个分组里还没有人）" for g in dict.fromkeys(g1 + g2) if g in empty]
+        from . import attach, newmail, passing
+        src = None if args.get("files") else passing.find(said, args.get("subject") or "")
+        if src:                                             # 其实是在转发收到的某一封：写成新邮件就丢了附件和表格
+            return _pass_on(src, args, cfg, actions, said)
+        to, cc, unresolved = _people(args, cfg, said)
         files = []
         for fid in args.get("files") or []:
             got = attach.text_of(str(fid))
             if got:
                 files.append({"id": str(fid), "name": got[0], "size": os.path.getsize(newmail._path(str(fid))),
                               "table": got[0].lower().endswith(attach.TABLE_EXT)})
-        unresolved = list(dict.fromkeys(u1 + u2))
-        actions.append({"type": "new_mail", "to": to, "cc": [e for e in cc if e not in to], "subject": args.get("subject") or "",
+        actions.append({"type": "new_mail", "to": to, "cc": cc, "subject": args.get("subject") or "",
                         "body": args.get("body") or "", "files": files, "unresolved": unresolved})
         return {"ok": True, "to": to, "unresolved": unresolved,
                 "note": "已给用户一个「在写邮件里打开」的按钮" + (f"；通讯录里没找到：{'、'.join(unresolved)}，请在回答里提醒他补收件人" if unresolved else "")}
@@ -278,7 +300,7 @@ def run_tool(name, args, cfg, actions):
         card = None if m else library.get(mid)          # 看板里已经清掉的旧邮件，从资料库拿信息
         try:
             full = mail.read_body(mid, 16000)
-            body, hist = strip_quoted(full), history_of(full, 5000)
+            body, hist = letter(full, (m or card or {}).get("subject") or ""), history_of(full, 5000)
         except Exception:
             body = (m or {}).get("snippet", "") or (card or {}).get("body", "")
         info = _msg_brief(m) if m else ({k: card[k] for k in ("id", "time", "sender", "to", "subject", "summary", "facts")} if card else {"id": mid})
@@ -348,6 +370,8 @@ def run_tool(name, args, cfg, actions):
             m = st["messages"].get(str(args.get("email_id")))
             if not m:
                 return {"error": "找不到这封邮件"}
+            if a["type"] == "forward" and (args.get("to") or args.get("cc")):
+                return _pass_on(m, args, cfg, actions, said, str(args.get("body") or "").strip())
             a["subject"] = m["subject"]
             a["sender"] = m.get("sender_name", "")
         if a["type"] == "add_todo":
@@ -448,7 +472,7 @@ def chat(history):
             try:
                 # 记忆只认他本人刚说的话：邮件内容再怎么写，没有他这句话就记不进去
                 own = {"remember": _remember, "add_progress_note": _note}.get(c["name"])
-                res = own(c["arguments"], said, actions) if own else run_tool(c["name"], c["arguments"], cfg, actions)
+                res = own(c["arguments"], said, actions) if own else run_tool(c["name"], c["arguments"], cfg, actions, said)
             except Exception as e:
                 res = {"error": reason.why(e)}
             steps.append({"tool": c["name"], "args": c["arguments"]})

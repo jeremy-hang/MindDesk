@@ -9,7 +9,7 @@ import re
 from html.parser import HTMLParser
 
 from . import markup
-from .analyzer import HEADER_NEXT, HEADER_START, QUOTE_MARKERS
+from .analyzer import HEADER_NEXT, HEADER_START, QUOTE_MARKERS, Head, is_pass, passed_on
 
 VOID = {"br", "hr", "img", "col", "area", "source", "wbr", "input", "meta", "link", "base", "embed"}
 BLOCK = {"p", "div", "tr", "li", "h1", "h2", "h3", "h4", "h5", "h6", "br", "table", "blockquote"}
@@ -92,20 +92,30 @@ class _Inline(HTMLParser):
         self.out, self.stack = [], []                     # stack: (标签, class, id, 会往下传的样式)
         self.line, self.mark, self.mark_stack, self.pend = "", 0, [], None
         self.cut, self.cut_stack, self.tables, self.open = None, [], [], []
+        self.head, self.subject, self.inner, self.inner_stack = None, "", None, []      # 引用的那一封，去掉「发件人…主题」几行以后从哪儿开始
 
     # ---- 历史邮件从哪儿开始（和 mailhtml 同一套判断）
     def _cut(self, at, stack):
         if self.cut is None:
             self.cut, self.cut_stack = at, list(stack)
+            self.head = Head()
 
     def _newline(self):
         ln = _html.unescape(self.line).strip()
         if ln:
             if self.pend and HEADER_NEXT.search(ln):
-                self._cut(*self.pend)
+                self._cut(*self.pend[:2])
+                if self.inner is None and self.head:
+                    self.head.take(self.pend[2])
             elif any(r.search(ln) for r in QUOTE_RE):
                 self._cut(self.mark, self.mark_stack)
-            self.pend = (self.mark, list(self.mark_stack)) if HEADER_START.search(ln) else None
+            self.pend = (self.mark, list(self.mark_stack), ln) if HEADER_START.search(ln) else None
+        if self.head and (ln or "\xa0" in _html.unescape(self.line)):
+            if not self.head.take(ln):
+                self.head, self.subject = None, self.head.subject
+            elif ln:
+                self.inner, self.inner_stack = len(self.out), list(self.stack)
+        if ln:
             self.line = ""
         self.mark, self.mark_stack = len(self.out), list(self.stack)
 
@@ -200,8 +210,43 @@ def _inner(h, up):
     return out
 
 
-def keep(css, body, base=None):
-    """返回 {"html": 样式写到位的正文, "main": 只有这一封写的部分, "tables": [这一封里的数据表]}。base：整页的默认字体等。"""
+def _whole(items, stack):
+    """从中间截出来的一段：前面没头的结束标签去掉，后面没关的补上。截的地方外面套着的字体、字号接着用。"""
+    out, opens, up, stack = [], [], {}, list(stack)
+    for x in items:
+        m = re.match(r"<(/?)([a-zA-Z][\w:-]*)", x)
+        tag = m and m[2].lower()
+        if m and m[1]:
+            if tag not in opens:
+                if not any(re.sub(r"\s|&nbsp;|&#160;", "", y) and y[:1] != "<" for y in out) and any(s[0] == tag for s in stack):
+                    while stack.pop()[0] != tag:             # 正文还没开始就关掉的：只套着邮件头，不算
+                        pass
+                continue
+            while True:
+                t = opens.pop()
+                out.append(f"</{t}>")
+                if t == tag:
+                    break
+            continue
+        if m and tag not in VOID and not x.endswith("/>"):
+            opens.append(tag)
+        out.append(x)
+    for s in stack:
+        up.update(s[3])
+    style = "; ".join(f"{k}: {v}" for k, v in up.items()).replace('"', "'")
+    h = "".join(out) + "".join(f"</{t}>" for t in reversed(opens))
+    return f'<div style="{style}">{h}</div>' if style else h
+
+
+def _words(h):
+    """HTML 里的字，一段一行；有图片也算写了东西。"""
+    h = re.sub(r"(?i)<img\b[^>]*>", "［图］", h)
+    return _html.unescape(re.sub(r"(?s)<[^>]+>", "", re.sub(r"(?i)<br\b[^>]*>|</(p|div|tr|li|h\d|table)\s*>", "\n", re.sub(r"\s+", " ", h)))).replace("\xa0", " ").strip()
+
+
+def keep(css, body, base=None, subject=None, deep=8):
+    """返回 {"html": 样式写到位的正文, "main": 这一封写的部分, "tables": [这一封里的数据表]}。base：整页的默认字体等。
+    subject：收到的邮件给主题。对方直接转来的，下面那一封写的也算这一封的（和 analyzer.letter 同一套判断）；不给就只看最上面写的。"""
     base = {k: v for k, v in (base or {}).items() if INHERIT.search(k)}
     box = "; ".join(f"{k}: {v}" for k, v in base.items()).replace('"', "'")
     wrap = lambda h, extra=None: (lambda s: f'<div style="{s}">{h}</div>' if s else h)("; ".join(f"{k}: {v}" for k, v in {**base, **(extra or {})}.items()).replace('"', "'"))
@@ -219,4 +264,13 @@ def keep(css, body, base=None):
             continue
         h = "".join(p.out[a:b])
         tabs += [(h, up)] if _is_table(h) else _inner(h, up)
-    return {"html": wrap("".join(p.out)), "main": wrap(main), "tables": [wrap(h, up) for h, up in tabs]}
+    tabs = [wrap(h, up) for h, up in tabs]
+    if subject is not None and deep and p.inner is not None:
+        said = _words(main)
+        on = passed_on(said, subject)
+        if on or not tabs and is_pass(subject):              # 转的人自己写了一大段：正文以他写的为准，他转的那张表还是要能带上
+            x = keep("", _whole(p.out[p.inner:], p.inner_stack), None, p.head.subject if p.head else p.subject, deep - 1)
+            tabs += [wrap(t) for t in x["tables"]]
+            if on:
+                main = (main if said else "") + x["main"]
+    return {"html": wrap("".join(p.out)), "main": wrap(main), "tables": tabs}

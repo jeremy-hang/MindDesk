@@ -651,7 +651,7 @@ def forward_to(msg_id, rule):
     r = forward.create(msg_id, [{"mode": "whole", "to": rule["to"], "cc": rule.get("cc") or [], "subject": w["subject"], "body": body, "include_quote": with_q,
                                     "files": [f["name"] for f in w["files"]], "groups": ["、".join(names.get(e, e) for e in rule["to"])]}])
     d = r["drafts"][0] if len(r["drafts"]) == 1 else None
-    r["doubt"] = "" if d and not r.get("error") and not r["skipped"] and len(d["files"]) == len(w["files"]) else "附件没有带全"
+    r["doubt"] = "" if d and not r.get("error") and not r["skipped"] and len(d["files"]) == len(w["files"]) and not prep.get("missing") else "附件没有带全"
     r["doubt"] = r["doubt"] or ("模板里还有【】要补充" if "【" in tpl else "")
     return r
 
@@ -1396,7 +1396,7 @@ def history(rid=None, sender="", keyword="", limit=30):
         who = list(dict.fromkeys(names.get(e, e) for a in acts for e in a.get("to") or []))
         verb = next((done[a["type"]] for a in acts if a.get("type") in done), "")
         drafts = [{"id": str(a["draft_id"]), "kind": done.get(a.get("type"), ""), "to": a.get("to") or [], "cc": a.get("cc") or [],
-                   "groups": a.get("groups") or [], "files": a.get("files") or [], "sent": a.get("state") == "sent", "off": a.get("state") == "off", "erased": bool(a.get("erased")), "why": ((st.get("erase") or {}).get(str(a["draft_id"])) or {}).get("why") or "", "time": a.get("time") or ""}
+                   "groups": a.get("groups") or [], "files": (a.get("files") or []) + list(a.get("inbody") or {}), "sent": a.get("state") == "sent", "off": a.get("state") == "off", "erased": bool(a.get("erased")), "why": ((st.get("erase") or {}).get(str(a["draft_id"])) or {}).get("why") or "", "time": a.get("time") or ""}
                   for a in all_ if a.get("draft_id")]
         out.append({"id": m["id"], "time": m["time"], "subject": m["subject"], "category": m.get("category"), "auto": bool(m.get("auto_by")), "ai": m.get("ai_rule") == rid and bool(rid),
                     "did": (f"{verb}给 {'、'.join((who or groups) if verb == '转发' else (groups or who))[:60]}" if verb else ("已在邮箱里处理" if m.get("ol_replied") or m.get("ol_forwarded") else "不发了" if all_ else "")),

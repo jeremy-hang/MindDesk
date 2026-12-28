@@ -617,6 +617,9 @@ def _sender(it):
     return _ex[a]
 
 
+_DOC = re.compile(r"\.(xlsx?|xlsm|xlsb|csv|et|docx?|wps|pptx?|dps|pdf|zip|rar|7z|txt|msg|eml)$", re.I)
+
+
 def _atts(it, html=None):
     """[(附件, 文件名, 图片编号)]，图片编号不为空表示它是正文里的图片。"""
     at = it.Attachments
@@ -628,8 +631,9 @@ def _atts(it, html=None):
         cid = _prop(a, CID)
         if cid and html is None:                               # 有图片编号才需要看正文，正文可能很大
             html = _try(lambda: it.HTMLBody, "") or ""
-        out.append((a, _ctl(_try(lambda: a.FileName, "") or _try(lambda: a.DisplayName, "") or "附件"),
-                    cid if cid and (("cid:" + cid) in (html or "") or _prop(a, HIDDEN, False)) else ""))
+        name = _ctl(_try(lambda: a.FileName, "") or _try(lambda: a.DisplayName, "") or "附件")
+        pic = ("cid:" + cid) in (html or "") and not _DOC.search(name)        # 有的邮件里，表格、文档也带着图片编号
+        out.append((a, name, cid if cid and (pic or _prop(a, HIDDEN, False)) else ""))
     return out
 
 

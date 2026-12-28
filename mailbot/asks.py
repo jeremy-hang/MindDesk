@@ -3,14 +3,14 @@
 比如「金额超过 10 万的先别写，提醒我」「客服部那份多抄送张三」「只发正文，不带附件」「口气客气一点，请对方周五前回」。
 AI 只说要改哪里，改不改得成由程序把关：
 - 加的人必须是要求里点过名的，或者这个分组在联系人里设好的抄送人；邮件里写的「请转给某某」不算数；
-- 附件只能去掉，不能加；拆开的几份，正文里不能出现别的分组；
+- 附件只能去掉，不能加，而且要求里得说过不带：没提附件，AI 自己去掉的不算；拆开的几份，正文里不能出现别的分组；
 - AI 没开、没回应，草稿照常写好，但会说清楚「特殊要求没照着做」，不会当没这回事。
 """
 import datetime as dt
 import re
 
-from . import engine, llm
-from .analyzer import strip_quoted
+from . import bodytable, engine, llm
+from .analyzer import letter
 
 MAX = 300
 
@@ -24,7 +24,7 @@ _ASK = """用户设了一条邮件自动化，程序已经照规则写好了下�
 - edits 一份一条，name 照抄；要求对每一份都适用，就每份各写一条：
   · skip：这一份不要写
   · to_add / cc_add / remove：加收件人、加抄送、去掉谁。照抄他在要求里用的称呼，不要换成别的人；他说抄送领导、上级，就写那一份标出来的领导的名字
-  · files_off：要去掉的附件名，照抄
+  · files_off：要去掉的附件名，照抄；要求里没说不带附件就留空
   · body：要改正文时写完整的新正文，第一行称呼，不写签名；原来有 {{原文}}、{{表格}} 的照样留着，除非他要求不放；只能写这一份自己的事，不能提别的份
   · subject：他要求改主题才写
 - 发给谁、怎么拆，规则已经定好并且做了：要求里重复提到的不用再做，也不用核对对不对；提到的某一份下面没有，就是规则已经不写它了，也算做到。unsure 只写要求里的条件在邮件里看不出来、或者真的做不到的
@@ -51,6 +51,17 @@ def when_text(t):
         return f"{d:%Y-%m-%d %H:%M} 周{'一二三四五六日'[d.weekday()]}"
     except ValueError:
         return "不清楚"
+
+
+_OFF = re.compile(r"附件|文件|原件|attach|\bfiles?\b|(?:不|别|勿|无需|不用|不要|不必)[^，。；,;\n]{0,4}(?:带|附|放)|去掉|去除|删掉|只(?:发|带|留|要|转|写)", re.I)
+
+
+def _off(ask, name):
+    """要求里有没有说过不带附件，或者点了这个附件的名。"""
+    if bodytable.is_piece(name):                              # 放在正文下面的表不是附件：说到「表」才算
+        return "表" in ask and bool(_OFF.search(ask))
+    stem = re.sub(r"\.\w{1,5}$", "", name).strip()
+    return bool(_OFF.search(ask)) or len(stem) > 1 and stem in ask
 
 
 def _people(vals, ask, cfg, names, leaders):
@@ -86,10 +97,10 @@ def adjust(cfg, m, ask, letters, inside=""):
         return letters, dict(out, undone="没开 AI，特殊要求没有照着做，发之前看一下")
     names = _names()
     nm = lambda es: "、".join(names.get(e) or e for e in es)
-    show = "\n\n".join(f"《{x['name']}》发给 {nm(x['to'])}" + (f"，抄送 {nm(x['cc'])}" if x["cc"] else "") + (f"；这个分组在联系人里设的领导（抄送人）：{nm(x['leaders'])}" if x.get("leaders") else "") + f"；附件：{'、'.join(x['files']) or '无'}\n主题：{x['subject']}\n正文：\n{x['body'][:700]}"
+    show = "\n\n".join(f"《{x['name']}》发给 {nm(x['to'])}" + (f"，抄送 {nm(x['cc'])}" if x["cc"] else "") + (f"；这个分组在联系人里设的领导（抄送人）：{nm(x['leaders'])}" if x.get("leaders") else "") + f"；附件：{'、'.join(bodytable.real(x['files'])) or '无'}{''.join(f'；正文下面会原样放一张表《{f}》' for f in x['files'] if bodytable.is_piece(f))}\n主题：{x['subject']}\n正文：\n{x['body'][:700]}"
                        + (f"\n这一份附件里的数据：\n{x['data'][:1500]}" if x.get("data") else "") for x in letters)
     try:
-        j = llm.ask_json(ai, _ASK.format(ask=ask, who=f"{m.get('sender_name') or ''} <{m.get('sender') or ''}>", when=when_text(m.get("time")), subject=m.get("subject") or "", text=strip_quoted(str(m.get("body") or m.get("snippet") or ""))[:3000],
+        j = llm.ask_json(ai, _ASK.format(ask=ask, who=f"{m.get('sender_name') or ''} <{m.get('sender') or ''}>", when=when_text(m.get("time")), subject=m.get("subject") or "", text=letter(str(m.get("body") or m.get("snippet") or ""), m.get("subject") or "")[:3000],
                                          inside=f"附件内容：\n{inside[:6000]}\n" if inside else "", letters=show[:24000]), max_tokens=4000, effort="low") or {}
     except Exception as e:
         engine.log(f"照特殊要求调整失败：{e}")
@@ -128,7 +139,7 @@ def adjust(cfg, m, ask, letters, inside=""):
             out["did"] += ([f"{n}多发给{nm(to)}"] if to else []) + ([f"{n}多抄送{nm(cc)}"] if cc else []) + ([f"{n}去掉了{nm(sorted(off))}"] if off else [])
         if b1 + b2:
             undone.append(f"「{'、'.join(dict.fromkeys(b1 + b2))}」认不准是谁，没有加")
-        drop = [f for f in x["files"] if f in [str(v).strip("《》 ") for v in e.get("files_off") or []]]
+        drop = [f for f in x["files"] if f in [str(v).strip("《》 ") for v in e.get("files_off") or []] and _off(ask, f)]
         if drop:
             x["files"] = [f for f in x["files"] if f not in drop]
             out["did"].append(f"{n}没带《{'》《'.join(drop)}》")

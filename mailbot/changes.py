@@ -15,7 +15,7 @@ import re
 import threading
 
 from . import engine, llm, osutil, reason, sheetfile, tables
-from .analyzer import clean_subject, real_attachments, strip_quoted
+from .analyzer import clean_subject, letter, real_attachments
 from .fillback import norm
 
 ROWS, COLS, CELLS, KEEP = 20000, 80, 60, 300      # 一张表最多比多少行、多少列；一列最多列出多少处变化；结果留最近多少封
@@ -456,7 +456,7 @@ def _same_file(old, new):
 def _body(mid):
     from . import library, mail
     c = library.get(str(mid)) or {}
-    return strip_quoted(c.get("body") or mail.read_body(str(mid), 8000) or "")
+    return letter(c.get("body") or mail.read_body(str(mid), 8000) or "", c.get("subject") or "")
 
 
 def _against(rec, old, work):

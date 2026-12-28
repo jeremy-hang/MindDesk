@@ -19,7 +19,7 @@ from .dates import ai_time, find_deadline, asof_dates
 
 CAT_LABEL = scenes.LABEL
 
-QUOTE_MARKERS = [r"^-{2,}\s*原始邮件", r"^_{8,}", r"^\s*-----Original Message", r"^\s*在.{4,40}写道[:：]"]
+QUOTE_MARKERS = [r"^\s*-{2,}\s*原始邮件", r"^_{8,}", r"^\s*-----Original Message", r"^\s*在.{4,40}写道[:：]", r"^\s*-{2,}\s*(转发的?邮件|Forwarded message)", r"^\s*(开始转发的邮件|Begin forwarded message)\s*[:：]"]
 # 「发件人：/ From:」开头的行只有后面紧跟着时间、收件人等邮件头时才算引用开始（正文里写「From: 某某」不会被误截）
 HEADER_START = re.compile(r"^\s*(发件人|From)\s*[:：]", re.I)
 HEADER_NEXT = re.compile(r"^\s*(发送时间|发送日期|日期|时间|收件人|抄送|主题|Sent|Date|To|Cc|Subject)\s*[:：]", re.I)
@@ -54,19 +54,90 @@ def clean_subject(s: str) -> str:
     return PREFIX.sub("", s or "").strip()
 
 
-def strip_quoted(body: str) -> str:
-    """去掉引用的历史邮件，只保留最新一段。"""
-    lines = (body or "").splitlines()
-    out = []
+def _quote_at(lines):
+    """引用的历史邮件从第几行开始；没有就是总行数。"""
     for i, ln in enumerate(lines):
         if any(re.search(p, ln, re.I) for p in QUOTE_MARKERS):
-            break
+            return i
         nxt = next((x for x in lines[i + 1:i + 3] if x.strip()), "")      # 紧跟着的下一行
         if HEADER_START.search(ln) and HEADER_NEXT.search(nxt):
+            return i
+    return len(lines)
+
+
+def strip_quoted(body: str) -> str:
+    """去掉引用的历史邮件，只保留发件人自己写的。问「他自己说了什么」（答应的事、回复、写作习惯）用这个；问「这封邮件讲什么」用 letter。"""
+    lines = (body or "").splitlines()
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(lines[:_quote_at(lines)]).strip())
+
+
+_REPLY = re.compile(r"^\s*(回复|答复|回覆|re)\s*[:：]", re.I)
+_PASS = re.compile(r"^\s*(转发|转|fwd?|fw)\s*[:：]", re.I)
+_SIGN = re.compile(r"^[-—_=*]{2,}\s*$|^(发自|来自|Sent from|顺祝|此致|祝好)|\d[\d\s-]{6,}\d|[\w.+-]+@[\w-]+\.", re.I)
+
+
+def is_pass(subject):
+    """主题写着是转发的。"""
+    return bool(_PASS.search(subject or ""))
+
+
+def passed_on(own, subject=""):
+    """对方自己没写什么、直接转来的（空着，或者只有一句「请看下面」）：内容都在下面引用的那一封里，不能当成历史邮件去掉。
+    回复不算：空着正文的回复，下面是别人以前写的话。"""
+    if _REPLY.search(subject or ""):
+        return False
+    if not re.sub(r"\s|\xa0", "", own or ""):
+        return True
+    said = []
+    for ln in own.splitlines():
+        if said and _SIGN.search(ln.strip()):
             break
-        out.append(ln)
-    txt = "\n".join(out).strip()
-    return re.sub(r"\n{3,}", "\n\n", txt)
+        said += [ln.strip()] if ln.strip() else []
+    return is_pass(subject) and len("".join(said)) <= 60
+
+
+class Head:
+    """引用的那一封开头「发件人、发送时间、收件人、主题」这几行，一行行认，认到正文为止。
+    同一项出现第二次就是正文了：「时间：周五下午」「收件人：各班班主任」常常是通知里的话。"""
+    KEYS = ((r"发件人|From", "from"), (r"发送时间|发送日期|日期|时间|Sent|Date", "date"), (r"收件人|To", "to"), (r"抄送人?|Cc", "cc"), (r"密送|Bcc", "bcc"), (r"主题|Subject", "subject"), (r"重要性|Importance", "mark"))
+
+    def __init__(self):
+        self.seen, self.last, self.subject, self.gap = set(), "", "", False
+
+    def take(self, line):
+        """这一行还是不是邮件头。"""
+        t = line.replace("\xa0", " ").strip()
+        if not t:
+            self.gap = self.gap or bool(self.seen)
+            return True
+        if not self.seen and any(re.search(p, t, re.I) for p in QUOTE_MARKERS):
+            return True
+        for p, k in self.KEYS:
+            m = re.match(rf"(?:{p})\s*[:：]\s*(.*)", t, re.I | re.S)
+            if m:
+                if k in self.seen or not self.seen and k != "from" or "subject" in self.seen and self.gap:
+                    return False
+                self.seen.add(k)
+                self.last, self.gap = k, False
+                if k == "subject":
+                    self.subject = m[1].strip()
+                return True
+        if self.last == "subject" and not self.gap and self.subject.endswith((":", "：")):      # 主题长，在「转发:」后面折了行
+            self.subject += t
+            return True
+        return self.last in ("to", "cc", "bcc") and bool(t[0] in ";；<" or t.endswith((";", "；")) or re.fullmatch(r"[^。！？]*<[\w.+-]+@[\w.-]+>", t))      # 收件人多，折成了好几行
+
+
+def letter(body, subject="", deep=8):
+    """这封邮件讲的内容：发件人自己写的；直接转来的，还有下面那一封写的（不含谁发给谁那几行，也不含更早的往来）。"""
+    own, lines = strip_quoted(body), (body or "").splitlines()
+    i = _quote_at(lines)
+    if i >= len(lines) or not deep or not passed_on(own, subject):
+        return own
+    head = Head()
+    while i < len(lines) and head.take(lines[i]):
+        i += 1
+    return (own + "\n\n" + letter("\n".join(lines[i:]), head.subject, deep - 1)).strip()
 
 
 def history_of(body: str, limit=9000) -> str:
@@ -102,6 +173,19 @@ def real_attachments(names):
     return [n for n in names if not NOISE_IMG.match(n)]
 
 
+def absent(names, files):
+    """names 是邮件里写着有的附件，files 是真的拿到的：哪几个没拿到。存成文件时名字里的特殊字符会换掉，比的时候不算。"""
+    flat = lambda n: re.sub(r'[\\/:*?"<>|_\s\x00-\x1f]+', "", str(n)).lstrip(".").lower()
+    have = [flat(f) for f in files]
+    out = []
+    for n in names:
+        if flat(n) in have:
+            have.remove(flat(n))
+        else:
+            out.append(n)
+    return out[:max(0, len(names) - len(files))]           # 个数对得上，只是名字写法不同的，不算少
+
+
 def _first_sentence_with(text, words, maxlen=80):
     for sent in re.split(r"[。！!\n；;]", text):
         if any(w in sent for w in words):
@@ -114,7 +198,7 @@ def analyze_rules(msg: dict, cfg: dict) -> dict:
     me = cfg["account"].lower()
     subj = msg.get("subject", "")
     csubj = clean_subject(subj)
-    body = strip_quoted(msg.get("body", ""))
+    body = letter(msg.get("body", ""), subj)
     text = subj + "\n" + body
     ref = dt.datetime.fromisoformat(msg["time"])
     to_me = me in msg.get("to", [])
@@ -295,7 +379,7 @@ def analyze_ai(msg: dict, cfg: dict, base: dict) -> dict:
         flag=_sender_flag(msg, cfg), time=msg["time"], sender=f'{msg.get("sender_name")} <{msg.get("sender")}>',
         to_me="是" if me in msg.get("to", []) else "否", cc_me="是" if me in msg.get("cc", []) else "否",
         subject=msg.get("subject", ""), atts="、".join(real_attachments(msg.get("attachments", []))) or "无",
-        body=strip_quoted(msg.get("body", ""))[:2500])
+        body=letter(msg.get("body", ""), msg.get("subject", ""))[:2500])
     j = _call_llm(ai, prompt)
     res = dict(base)
     res["engine"] = "ai"
@@ -307,7 +391,7 @@ def analyze_ai(msg: dict, cfg: dict, base: dict) -> dict:
     dl = ai_time(j.get("deadline"), j.get("deadline_text"))
     dl = dl and dl.isoformat()
     ref = dt.datetime.fromisoformat(msg["time"])
-    if dl and dt.datetime.fromisoformat(dl).date() in asof_dates(msg.get("subject", "") + "\n" + strip_quoted(msg.get("body", "")), ref):
+    if dl and dt.datetime.fromisoformat(dl).date() in asof_dates(msg.get("subject", "") + "\n" + letter(msg.get("body", ""), msg.get("subject", "")), ref):
         dl, j["deadline_text"] = None, ""                # AI 把统计日期当成了期限
     dl = dl or (base["todo"] or {}).get("deadline")
     if cat in ("todo", "forward"):

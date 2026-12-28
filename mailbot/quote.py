@@ -2,6 +2,7 @@
 
 - 完整的邮件头（发件人、发送时间、收件人、抄送、主题）；
 - 原邮件的正文原样带上：字体、颜色、表格、更早的往来记录都不变（样式写到每个标签上，见 keepstyle.py）；
+- 对方自己没写什么、直接转来的：下面那一封写的就是原文，{原文}、表格都从那里取；
 - 不带原邮件（转达）：只有你写的话，加上原文里的表格，表格的样子不变；模板里可以用 {原文}、{表格} 指定放哪儿；
 - 正文里的图片一起带上（inline 交给邮箱模块放进草稿）；
 - 去掉脚本和会影响新正文的整页样式。
@@ -10,7 +11,7 @@ import html as _html
 import os
 import re
 
-from . import engine, keepstyle, mail, markup
+from . import bodytable, engine, keepstyle, mail, markup
 
 MARK = "divRplyFwdMsg"        # 各家 Outlook 通用的「原邮件从这里开始」标记，改草稿时靠它原样保留下面的内容
 KEEP = "mdKeepBlock"          # 转达时放进正文的原文、表格：改草稿时按原样式放回去
@@ -44,8 +45,10 @@ def _clean(raw):
     return css.strip(), body.strip(), base
 
 
-def _load(email_id, fallback="", raw=None):
-    """原邮件的正文，样式都写到位：{"html", "main", "tables"}。读不到原格式时用纯文本。"""
+def _load(email_id, fallback="", raw=None, subject=None):
+    """原邮件的正文，样式都写到位：{"html", "main", "tables"}。读不到原格式时用纯文本。subject 不给就去邮件记录里取。"""
+    if subject is None:
+        subject = (engine.load_state()["messages"].get(str(email_id)) or {}).get("subject") or ""
     try:
         css, body, base = _clean(mail.read_html(email_id) if raw is None else raw)
     except Exception as e:
@@ -54,7 +57,7 @@ def _load(email_id, fallback="", raw=None):
     if not re.sub(r"(?s)<(?!img)[^>]+>|&nbsp;|\s", "", body):
         body = markup.to_html(fallback, rich=False)          # 别人写的原文，照字面放
     try:
-        return keepstyle.keep(css, body, base), css
+        return keepstyle.keep(css, body, base, subject), css
     except Exception as e:                                 # 写法太怪、整理不了的：原样带上，不能因此转不出去
         engine.log(f"原邮件的样式没能写到标签上，按原来的写法带上：{e}")
         return {"html": body, "main": body, "tables": []}, css
@@ -74,9 +77,9 @@ def _images(email_id, html):
         return []
 
 
-def tables(email_id, raw=None):
-    """原文里的数据表（只算这一封写的，不算下面引用的历史邮件），转达时原样带上。"""
-    return _load(email_id, raw=raw)[0]["tables"]
+def tables(email_id, raw=None, subject=None):
+    """原文里的数据表（只算这一封写的和他直接转来的，不算更早的历史邮件），转达时原样带上。"""
+    return _load(email_id, raw=raw, subject=subject)[0]["tables"]
 
 
 SLOT = re.compile(r"\{(原文|表格)\}")
@@ -164,7 +167,7 @@ def parts(raw):
     返回 (正文 HTML，这几块换成了 {保留内容1} 这样的占位, [每一块的 HTML])。改草稿只能改文字，不能把表格变成一堆字。"""
     css, body, base = _clean(raw)
     h, out, blocks, at = keepstyle.keep(css, body, base)["main"], "", [], 0
-    for m in re.finditer(rf"(?i)<div\b[^>]*\bid\s*=\s*[\"']?(?:x_)*{KEEP}\b[^>]*>|<table\b[^>]*>", h):
+    for m in re.finditer(rf"(?i)<div\b[^>]*\bid\s*=\s*[\"']?(?:x_)*(?:{KEEP}|{bodytable.MARK})\b[^>]*>|<table\b[^>]*>", h):
         if m.start() < at:
             continue
         div = m[0][:4].lower() == "<div"

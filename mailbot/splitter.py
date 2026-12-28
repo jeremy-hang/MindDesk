@@ -318,6 +318,17 @@ def _below_head(rows, header, col, first):
     return r
 
 
+def _one_row(rows, c, at, prefer):
+    """整张表只有一行数据：数不出规律，但上面紧挨着就是写着「地区、部门」这类字的表头，就按它拆。at：这一行是第几行（从 1 数）。"""
+    if at < 2:
+        return False
+    up, row = rows[at - 2], rows[at - 1]
+    heads = [v for v in up if v not in (None, "")]
+    return len(heads) >= 2 and all(isinstance(v, str) for v in heads) and sum(1 for v in row if v not in (None, "")) >= 2 \
+        and _hint_score(up[c] if c < len(up) else None, prefer) > 0 and not any(_nonempty(r) and not _is_sum_row(r) for r in rows[at:]) \
+        and not any(sum(1 for v in r if v not in (None, "")) > 1 for r in rows[:at - 2])
+
+
 def _detect(ws, scan_rows=400, matcher=None, prefer=None, only=None):
     """自动找按哪一列拆：返回 (列号, 表头行号, 数据起始行号) 或 None。only：你指定了按哪一列，只看这一列。
     每一列数一数有多少格能对上拆分对象（地区、分组、人名），再按表头文字加分。"""
@@ -346,7 +357,7 @@ def _detect(ws, scan_rows=400, matcher=None, prefer=None, only=None):
         # 证据要够：至少 2 行对得上，并且（对上了好几个不同对象，或这一列大部分都对得上）；
         # 一列里偶尔出现一个人名（如会议纪要里的「负责人」）不算，留给你手动选
         ratio = total / max(filled, 1)
-        if only is None and (total < 2 or ratio < 0.3 or (len(keys) < 2 and ratio < 0.6)):
+        if only is None and (total < 2 or ratio < 0.3 or (len(keys) < 2 and ratio < 0.6)) and not (total == 1 and _one_row(rows, c, first, prefer)):
             continue
         # 表头 = 第一个匹配值上方、离它最近的带表头字样的那一行（多段表格里后面几段的表头不能算）
         header, bonus = None, 0
@@ -896,7 +907,7 @@ def look(path, targets, sheet=None, col=None, vals=None):
     return sh, c, sh.get("headers") or [], data_row, counts, also, [{"sheet": x["sheet"], "col": x.get("col"), "headers": x.get("headers", [])} for x in plan]
 
 
-SPLIT_VERSION = "2026-12-24.1"   # 拆分逻辑有改动就改这个号，旧的拆分缓存自动失效
+SPLIT_VERSION = "2026-12-28.1"   # 拆分逻辑有改动就改这个号，旧的拆分缓存自动失效
 
 
 def _remap_ranges(ranges, rowmap, keep_from):
@@ -1525,6 +1536,12 @@ def _split_excel(path, groups_cfg, out_dir, only=None, opts=None):
         if ver["ok"] and n != expect:
             item["mismatch"] = [n, expect]
             result["notes"].append(f"{base}：{pname} 拆出 {n} 行，和统计的 {expect} 行对不上，请预览确认。")
+        if f and opts.get("rows"):                         # 正文里的表：回头从原来的 HTML 里挑这几行（见 bodytable）
+            item["kept"] = {s["sheet"]: None for s in all_sheets}
+            for s in split_sheets:
+                keep, k = _plan_rows(read, [(s["sheet"], s["data_row"], s["col"])], {pname: tmap[pname]})[0][pname][s["sheet"]]
+                if k:
+                    item["kept"][s["sheet"]] = list(range(1, s["data_row"])) + sorted(keep)
         result["by_group"][pname] = item
     if removed_all:
         result["notes"].append(f"{base}：为防止带出别人的数据，拆分文件里去掉了{'、'.join(sorted(removed_all))}（单元格里的数值都保留）。")

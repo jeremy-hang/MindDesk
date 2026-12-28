@@ -378,7 +378,7 @@ def search(q="", limit=40, who=""):
 def full(msg_id):
     """一封的内容和当时的处理。自己发出的，收件人以邮箱里的为准（to 是邮箱地址）。"""
     from . import accounts, autorules, library, mail
-    from .analyzer import real_attachments, strip_quoted
+    from .analyzer import letter, real_attachments, strip_quoted
     i = str(msg_id)
     m, card = engine.load_state()["messages"].get(i), None
     if not m:
@@ -386,10 +386,11 @@ def full(msg_id):
         if not card:
             raise ValueError("找不到这封邮件")
     try:
-        body = strip_quoted(mail.read_body(i, 12000))
+        raw = mail.read_body(i, 12000)
     except Exception:
-        body = (m or {}).get("snippet") or (card or {}).get("body") or ""
+        raw = (m or {}).get("snippet") or (card or {}).get("body") or ""
     x = next(iter(pick([i])), None) or {}
+    body = strip_quoted(raw) if x.get("mine") else letter(raw, (m or card).get("subject") or "")
     if x.get("mine"):
         body = signs.strip(body, engine.load_config())                        # 签名不用学，写的时候系统会加
     src, did, to = m or card, x.get("did") or [], []

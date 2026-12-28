@@ -11,7 +11,7 @@ import os
 import re
 import uuid
 
-from . import contacts, dates, engine, llm, mail, markup, osutil, memory, recall, splitrules, tables, writer, reason, sheetfile, signs
+from . import contacts, dates, engine, llm, mail, markup, osutil, memory, passing, recall, splitrules, tables, writer, reason, sheetfile, signs
 
 EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
 UP_DIR = os.path.join(engine.DATA, "outgoing")
@@ -253,6 +253,11 @@ def turn(history, draft):
     if who:                                                  # 照那次发的人已经按邮箱填好了，AI 又把名字列了一遍不算没找到
         had = " ".join(e.split("@")[0].lower() for w in who for e in w["to"] + w["cc"]) + " " + " ".join(n for x in ref["past"] for p in x["pieces"] for n in p.get("to") or [])
         unresolved = [n for n in unresolved if n.lower() not in had]
+    if new["mode"] == "one" and not new["files"] and not reg:      # 让我「把某某那封转发给谁」：这里写的是新邮件，带不了原附件和原表格，改走真正的转发
+        m = passing.find(said, new["subject"], [r["id"] for r in new.get("refs") or [] if r["sender"] != "他自己"])
+        if m:
+            return {"answer": True, "say": f"这是转发《{m['subject'][:40]}》，换到「转发」里写，原来的附件和表格会一起带上。", "draft": draft or {}, "unresolved": [],
+                    "forward": {"email_id": m["id"], "to": new["to"], "cc": new["cc"], "say": said}}
     say = j.get("say") or "已写好"
     if unresolved:
         say += f"（联系人里没有：{'、'.join(unresolved)}，右边列出了可能是谁，确认一下就填上）"
@@ -359,7 +364,8 @@ def save(draft):
         except Exception as e:
             err = f"「{jb['target'] or '、'.join(jb['to'])}」生成失败：{reason.why(e)}"
             break
-        out.append({"draft_id": str(did), "to": jb["to"], "cc": jb["cc"], "target": jb["target"], "subject": jb.get("subject") or subject, "job": jb,
+        lost = passing.note(jb.get("subject") or subject, [os.path.basename(f) for f in jb["files"]], engine.text_to_html(jb["body"]))
+        out.append({**({"lost": lost, "lost_say": passing.say(lost)} if lost else {}), "draft_id": str(did), "to": jb["to"], "cc": jb["cc"], "target": jb["target"], "subject": jb.get("subject") or subject, "job": jb,
                     "files": [os.path.basename(f) for f in jb["files"]]})
         engine.log(f"已生成新邮件草稿（未发送）：{subject} -> {jb['to']}")
     if not out:
@@ -377,7 +383,7 @@ def save(draft):
         nm = st.setdefault("new_mails", {})
         for o in out:
             nm[o["draft_id"]] = {"subject": o["subject"], "to": o["to"], "target": o["target"],
-                                 "time": engine.now().isoformat(), "sent": False, "track": bool(draft.get("track")), "box": accounts.key(box)}
+                                 "time": engine.now().isoformat(), "sent": False, "track": bool(draft.get("track")), "box": accounts.key(box), **({"lost": o["lost"]} if o.get("lost") else {})}
         if draft.get("track"):
             key = "n" + out[0]["draft_id"]
             people = {}

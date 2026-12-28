@@ -164,9 +164,10 @@ def _meta(c, k, v=None):
     c.execute("INSERT OR REPLACE INTO meta(k, v) VALUES(?, ?)", (k, v))
 
 
-def _clean_body(body, category):
-    from .analyzer import strip_quoted
-    t = strip_quoted(body or "")
+def _clean_body(body, category, subject=""):
+    """自己发出的只留自己写的；收到的，对方直接转来的内容也留着，不然以后搜不到。"""
+    from .analyzer import letter, strip_quoted
+    t = strip_quoted(body or "") if category == "sent" else letter(body or "", subject)
     t = re.sub(r"[ \t]+\n", "\n", t.replace("\r", "\n"))
     t = re.sub(r"\n{3,}", "\n\n", t).strip()
     return t[:LOW_BODY_MAX if category == "low" else BODY_MAX]
@@ -203,7 +204,7 @@ def card_from(msg, res, source="scan"):
             "sender_name": msg.get("sender_name", ""), "category": cat, "priority": res.get("priority", 3),
             "summary": res.get("summary", ""), "digest": lib.get("digest", ""), "facts": lib.get("facts") or [],
             "topics": lib.get("topics") or [], "attachments": real_attachments(msg.get("attachments") or []),
-            "body": _clean_body(msg.get("body"), cat), "engine": res.get("engine", "rules"),
+            "body": _clean_body(msg.get("body"), cat, msg.get("subject") or ""), "engine": res.get("engine", "rules"),
             "enriched": bool(lib) or cat == "low", "source": source}
 
 
@@ -722,7 +723,7 @@ def complete(ids, most=5):
             continue
         old = _out(r)
         card = {**{k: r[k] for k in ("id", "time", "subject", "sender", "sender_name", "category", "priority", "summary", "digest", "engine")}, "facts": old["facts"], "topics": old["topics"],
-                "recipients": old["to"], "attachments": m.get("attachments") or old["attachments"], "body": _clean_body(body, r["category"]), "enriched": bool(r["enriched"]), "source": "backfill"}
+                "recipients": old["to"], "attachments": m.get("attachments") or old["attachments"], "body": _clean_body(body, r["category"], old["subject"] or ""), "enriched": bool(r["enriched"]), "source": "backfill"}
         add([card])
         out[str(i)] = card
     return out

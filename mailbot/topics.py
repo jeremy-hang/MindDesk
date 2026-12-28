@@ -15,7 +15,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 
 from . import asks, engine, llm, reason
-from .analyzer import is_self_mail, real_attachments, strip_quoted
+from .analyzer import is_self_mail, letter, real_attachments
 
 BATCH = 8                                      # 一次请 AI 看几封
 LOOK = 4                                       # 一批里最多打开几封的附件
@@ -109,7 +109,7 @@ def _files(m):
 
 
 def _text(m):
-    return " ".join(strip_quoted(str(m.get("body") or m.get("snippet") or "")).split())
+    return " ".join(letter(str(m.get("body") or m.get("snippet") or ""), m.get("subject") or "").split())
 
 
 def named(m, tg):
@@ -266,7 +266,7 @@ def match(cfg, msgs, rules=None):
                     continue
                 gs = named(m, {n: t for n, t in targets(cfg, r).items() if not t["off"]})
                 if gs:
-                    out[m["id"]] = (r, "里面写了" + "、".join(gs)[:20], gs)
+                    out[m["id"]] = (dict(r, sure=False, plain=True), "里面写了" + "、".join(gs)[:20], gs)      # plain：没经过 AI，只看到了字
                     break
     return out, [i for i in miss if i not in out] if on else []
 
@@ -325,6 +325,7 @@ def _got(msg_id, m):
 
 
 WHOLE_FILES = "附件是整份的，发之前看看里面有没有别的分组的数据"
+NO_SPLIT = "附件和正文的表里都没有能按分组拆开的内容，所以没写。如果是讲到哪个分组就整封转给谁，请在「自动化」里点「编辑」，把做法改成「整封转给讲到的那个分组」"
 TRY_SPLIT = 4                                  # 试的时候最多真的写几封：要打开附件、问 AI，多了就慢
 
 
@@ -416,7 +417,7 @@ def try_out(rule, n=16, ids=None):
     nm = lambda es: [names.get(e) or e for e in es]
     how = lambda x: {"name": x.get("group") or x["name"], "to": nm(x["to"]), "cc": nm(x["cc"]), "files": x["files"], "subject": x["subject"], "body": x["body"]}
     def orig(b, m):                                                      # 给人看的：把 {原文} 换成真的内容（开头一段）
-        t = strip_quoted(str(m.get("body") or m.get("snippet") or "")).strip()
+        t = letter(str(m.get("body") or m.get("snippet") or ""), m.get("subject") or "").strip()
         return b.replace("{原文}", t[:300] + ("……" if len(t) > 300 else "")).replace("{表格}", "（原邮件里的表格）")
     todo_, out, lock = [], [], threading.Lock()
     for m in ex + ms:
@@ -457,7 +458,7 @@ def try_out(rule, n=16, ids=None):
                 x["go"] += [dict(how(i), how=DO["split"]) for i in cut_]
                 left = forward.beyond(prep, list(parts))
                 note += [f"表里还有{'、'.join(left[:4])}的数据，没选它们，不会写"] if left else []
-                note += [] if got_ else ["没有能按分组拆开的内容，会提醒你自己处理"]
+                note += [] if got_ else [NO_SPLIT]
             if want and not special["hold"]:
                 try:
                     d = asks.reply(cfg, m, ask, [g["name"] for g in x["go"] if g["to"]])
@@ -516,12 +517,12 @@ def drafts(msg_id, rule, groups):
                                        **({"tweak": lambda items: _asked(cfg, m, msg_id, [dict(x, name=x["group"], own=True, asks=ask.get(x["group"]) or []) for x in items], special)} if any(ask.values()) else {}))
         by = {g: part(c, g) for c in split for g in tg[c]["parts"]}
         r["drafts"] += [dict(d, key=by.get(d["group"], d["group"])) for d in s.get("drafts") or []]
-        r.update({k: s[k] for k in ("where", "missed", "next") if s.get(k)})
+        r.update({k: s[k] for k in ("where", "missed", "next", "tell") if s.get(k)})
         doubt += [s["doubt"]] if s.get("doubt") else [] if "doubt" in s else ["没有核对过"]
         if s.get("left"):
             note.append(f"表里还有{'、'.join(s['left'][:4])}的数据，这条自动化没选它们，没有写")
         if not s.get("drafts") and not special["hold"]:
-            note.append("没有能按分组拆开的内容，请打开看看")
+            note.append(NO_SPLIT)
     want, ask = _replies(tg, groups)
     if want and not special["hold"]:
         try:
@@ -543,7 +544,7 @@ def drafts(msg_id, rule, groups):
         note.append(f"{'、'.join(had)}的人原邮件里已经收到，没有再写")
     if none:
         note.append(f"{'、'.join(none)}还没设发给谁")
-    doubt = (["AI 拿不准这封是不是这一类，要你看一眼"] if not rule.get("sure") else []) + ([f"{m.get('sender_name') or m.get('sender') or '发件人'}不是你们公司的，也不在联系人里，先给你看"] if not known_sender(cfg, rule, m) else []) \
+    doubt = (["这封没有经过 AI 判断，只看到里面写了" + "、".join(groups)[:30] + "，要你看一眼" if rule.get("plain") else "AI 拿不准这封是不是这一类，要你看一眼"] if not rule.get("sure") else []) + ([f"{m.get('sender_name') or m.get('sender') or '发件人'}不是你们公司的，也不在联系人里，先给你看"] if not known_sender(cfg, rule, m) else []) \
         + [f"特殊要求没有全做到：{u}" for u in special["undone"][:1]] + doubt
     if doubt and "也不在联系人里" in doubt[0]:
         r["next"] = "草稿已经写好，看过没问题就点「发送」。常收到这个人的邮件，就把 TA 加进联系人，以后会直接发出"

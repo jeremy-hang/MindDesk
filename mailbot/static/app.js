@@ -1157,7 +1157,7 @@ function fwdFormHtml(){
      <div class="f"><label>收件人</label>${rcpHtml('ff_to')}${it.role_note?`<div class="rolen">${esc(it.role_note)}</div>`:''}</div>
      <div class="f"><label>抄送</label>${rcpHtml('ff_cc')}${(it.leaders||[]).some(e=>!it.cc.includes(e))?`<button class="btn sm" style="margin-top:6px" onclick="ffAddLeaders()">${ic('book')}+ 抄送：${esc((it.leaders||[]).filter(e=>!it.cc.includes(e)).map(e=>(personOf(e)||{}).name||e).join('、'))}</button>`:''}</div>
      <div class="f"><label>主题</label><input id="ff_subj" value="${esc(it.subject)}"></div>
-     <div class="f"><label>附件</label><div class="files" id="ff_files">${it.files.length?it.files.map(f=>`<label class="file"><input type="checkbox" value="${esc(f.name)}" ${it.fileOn[f.name]?'checked':''}>${ic('clip')}<span style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(f.name)}</span><span class="how">${esc(f.how)}${f.warn?`<br><b style="color:var(--redInk)">${esc(f.warn)}</b>`:''}</span>${fileBtns(f.name,it.group)}</label>`).join(''):'<div style="font-size:12px;color:var(--sub)">没有附件</div>'}</div></div>
+     <div class="f"><label>${it.files.some(f=>f.inbody)?it.files.every(f=>f.inbody)?'正文下面的表格':'附件和正文下面的表格':'附件'}</label><div class="files" id="ff_files">${it.files.length?it.files.map(f=>`<label class="file"><input type="checkbox" value="${esc(f.name)}" ${it.fileOn[f.name]?'checked':''}>${ic(f.inbody?'list':'clip')}<span style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(f.inbody?f.name.replace(/\.xlsx$/,''):f.name)}</span><span class="how">${esc(f.how)}${f.warn?`<br><b style="color:var(--redInk)">${esc(f.warn)}</b>`:''}</span>${fileBtns(f.name,it.group)}</label>`).join(''):'<div style="font-size:12px;color:var(--sub)">没有附件</div>'}</div></div>
      <div class="f"><label style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">正文<span class="sp"></span>
         ${FP.ai_ready&&FP.items.filter(x=>x.on&&!x.skip).length>1?`<button class="btn sm soft" onclick="aiRewriteAllBtn()" ${FP.aiAll?'disabled':''} title="一次写好所有勾选的，每封只用它自己的数据">${ic('spark')}${FP.aiAll?'AI 正在写…':`AI 按每份数据写正文（全部 ${FP.items.filter(x=>x.on&&!x.skip).length} 份）`}</button>`:''}
         <button class="btn sm" id="aiBodyBtn" onclick="aiRewrite()" ${FP.ai_ready?it.aiBusy?'disabled':'':'disabled title="请先开启 AI 模式"'}>${ic('spark')}${it.aiBusy?'AI 正在写…':'AI 改写正文'}</button>
@@ -1218,7 +1218,7 @@ async function _createForward(){syncForm();if(FPN.has(FP.sid))return toast('AI �
   const fp=FP,r=await post('/api/forward/create',{msg_id:fp.msg_id,items:payload,replace:!!FP.redo});
   if(!r.ok){if(pb)pb.disabled=false;return toast('失败：'+r.error,6000)}
   const res=r.result;load();post('/api/edit/put',{key:'fwd:'+fp.msg_id,data:null});if(FP===fp)clearTimeout(fwdSaveH);
-  const by={};res.drafts.forEach(d=>{(by[d.draft_id]=by[d.draft_id]||{id:d.draft_id,provs:[],to:d.to,files:d.files}).provs.push(d.group)});
+  const by={};res.drafts.forEach(d=>{(by[d.draft_id]=by[d.draft_id]||{id:d.draft_id,provs:[],to:d.to,files:[...d.files,...(d.inbody||[])]}).provs.push(d.group)});
   fp.done=Object.values(by);fp.doneNotes=[...res.warnings,...res.skipped,...oldSay(res.swept)];fp.redid=!!fp.redo;fp.redo=0;fp.seed=null;fp.auto_note=null;post('/api/rules',{op:'find',msg_id:fp.msg_id}).then(x=>{if(x.ok){fp.rule=x.result||null;if(FP===fp&&view==='work')renderWork()}});FPS.delete(fp.msg_id);if(FP===fp)renderWork();else toast(`${fp.redid?'已改好':'已生成'} ${fp.done.length} 封草稿，在草稿箱里`,4000);wbRefreshList();}
 function renderForwardDone(){renderWork()}
 async function ruleFromFwd(b){const fp=FP;b.disabled=true;const r=await post('/api/rules',{op:'add',action:'split',msg_id:fp.msg_id});if(!r.ok){b.disabled=false;return toast('没设成：'+r.error,5000)}
@@ -1306,7 +1306,7 @@ function actHtml(a,i,j){
   const short=t=>esc((t||'').length>18?(t||'').slice(0,18)+'…':(t||''));
   if(a.type==='open_email')return `<button class="btn sm" title="${esc(a.subject)}" onclick="openMsg(${jsArg(a.email_id)})">${ic('open')}${short(a.subject)}</button>`;
   if(a.type==='complete_todo')return a.done?`<button class="btn sm" disabled>${ic('check')}已完成</button>`:`<button class="btn sm" title="${esc(a.title)}" onclick="doAct(${i},${j})">${ic('check')}完成：${short(a.title)}</button>`;
-  if(a.type==='forward')return `<button class="btn sm" title="${esc(a.subject)}" onclick="openForward(${jsArg(a.email_id)})">${ic('send')}转发：${short(a.subject)}</button>`;
+  if(a.type==='forward')return `<button class="btn sm${a.whole?' pri':''}" title="${esc(a.subject)}" onclick="${a.whole?`openPassFromChat(${i},${j})`:`openForward(${jsArg(a.email_id)})`}">${ic('send')}转发：${short(String(a.subject||'').replace(/^((回复|答复|转发|RE|FW|Fwd)\s*[:：]\s*)+/i,''))}</button>`;
   if(a.type==='new_mail')return `<button class="btn sm pri" title="${esc(a.subject)}" onclick="openNewMailFromChat(${i},${j})">${ic('mail')}在写邮件里打开：${short(a.subject)}</button>`;
   if(a.type==='reply_draft')return `<button class="btn sm pri" title="${esc(a.subject)}" onclick="openReplyFromChat(${i},${j})">${ic('mail')}查看回复草稿</button>`;
   if(a.type==='memory')return a.done?`<button class="btn sm" disabled>已撤销</button>`:`<span class="memchip" title="${esc(a.text)}">${ic('check')}已记住：${short(a.text)}</span><button class="btn sm ghost" onclick="doAct(${i},${j})">撤销</button>`;
@@ -1465,6 +1465,7 @@ function cpFormHtml(){const i=CP.info,d=CP.draft;
        <label style="display:flex;gap:6px;align-items:center;color:var(--ink2);margin:0" title="对方回信后自动打勾；可以在「跟进」里一键催办"><input type="checkbox" id="cp_track" ${(d.track??autoTrack(d.body))?'checked':''} onchange="CP.draft.track=this.checked">追踪对方回复${d.track===undefined&&autoTrack(d.body)?'<span style="color:var(--sub);font-size:12px">（正文要求对方回复，已自动勾上）</span>':''}</label></div>
      ${CP.prev&&!CP.busy?`<div style="margin:-6px 0 10px;font-size:12px;color:var(--sub)">AI 刚改写了草稿 · <a class="lnk" onclick="cpUndo()">撤销 AI 修改</a></div>`:''}
      ${warnHtml}
+     ${CP.saved&&!CP.sent&&(CP.saved.missing||[]).length?`<div class="warn">原邮件的附件${CP.saved.missing.map(n=>`《${esc(n)}》`).join('')}没有取出来，这封草稿里没有。请在邮箱里打开原邮件存下来，再加到草稿里</div>`:''}
      ${CP.saved?(CP.sent?`<div class="note ok">已发送给：${esc(CP.saved.to.map(e=>nameOf(e)||e).join('、'))}</div>`:`<div class="note ok" style="display:flex;align-items:center;gap:10px;flex-wrap:wrap"><span>已存入草稿箱（收件人：${esc(CP.saved.to.map(e=>nameOf(e)||e).join('、'))}）${D.allow_send?'。现在发送吗？':''}</span><span class="sp"></span>
         ${D.allow_send?`<button class="btn sm pri" onclick="cpSendMail()">${ic('send')}发送…</button>`:''}<button class="btn sm" onclick="wbDone()">${ic('check')}完成，下一封</button></div>`)+(CP.draft.action==='forward'&&D.ai_enabled?`<div class="cp-auto"><a class="lnk" onclick="rnFromMail(${jsArg(CP.info.id||WB.mid)})">${ic('zap')}以后这类事都这样处理</a></div>`:''):''}`}
 // 没允许发送时不放「发送」按钮，免得点了才说不能发
@@ -1517,6 +1518,11 @@ async function _cpSendMail(){const cp=CP;
   const r=await sendDrafts([cp.saved.draft_id],true);if(r&&r.sentIds&&r.sentIds.length){cp.sent=true;
     if(CP!==cp){askDone([String(cp.id)]);return cpStore(cp)}renderCompose();
     if(view!=='work')askDone([String(cp.id)]);else{toast('已发送，这件事已完成，正在打开下一封',2500);setTimeout(()=>{if(CP===cp&&view==='work')wbDone(true)},900)}}}
+/* 整封转发：原来的附件和表格由程序带上。body 是 AI 写好的话；没有就把他说的那句话（say）交给转发页的 AI 写 */
+async function openPass(o){const id=String(o.email_id);await openWork(id,'forward',{opts:{action:'forward',to:o.to||[],cc:o.cc||[]}});
+  if(WB.mid!==id||!CP||!CP.info)return;CP.pristine=false;if(o.body)CP.draft.body=o.body;CP.unres=o.unresolved||[];renderCompose();saveCpSoon();
+  if(!o.body&&o.say&&CP.info.ai_ready)cpSend(o.say)}
+function openPassFromChat(i,j){const a=CH.msgs[i].actions[j];closeAssistant();return openPass(a)}
 function openReplyFromChat(i,j){const a=CH.msgs[i].actions[j];openReply(a.email_id,a.body)}
 
 /* ---------- 处理邮件工作台：左边列表 · 中间原邮件和 AI 助理 · 右边回复 / 转发 / 拆分分发 ---------- */
@@ -1811,8 +1817,8 @@ function wbMailHtml(){
   return `<div class="wbm-sc"><div class="wbm-h">${wbBack()}<div class="wbm-s">${esc(i.subject)}</div>
       <div class="wbm-f">${av(i.sender)}<div style="min-width:0"><b title="${esc(i.sender_email||'')}">${esc(shortName(i.sender))}</b><div style="color:var(--sub);font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${fmtTime(i.time)}${(()=>{const all=[...(i.orig_to||[]),...(i.orig_cc||[])];return all.length?` · <span title="${esc(all.map(e=>nameOf(e)||e).join('、'))}">发给 ${all.length} 人</span>`:''})()}</div></div>
       <span class="sp"></span>${wbNav()}</div>${aiLine}<div id="wbDiff">${dfHtml(WB.mid)}</div></div>
-    ${i.body_html?`<div class="wbm-b mhtml" id="wbBody">${i.body_html}</div>`:`<div class="wbm-b full" id="wbBody">${esc(i.body)}</div>`}
-    ${i.quote_html?`<div class="wbm-q ${WB.quoteOpen?'on':''}"><a class="lnk" onclick="WB.quoteOpen=!WB.quoteOpen;this.parentNode.classList.toggle('on')">${ic('mail')}<span class="qo">展开</span><span class="qc">收起</span>历史邮件</a><div class="mhtml">${i.quote_html}</div></div>`:''}
+    ${i.body_html?`<div class="wbm-b mhtml" id="wbBody">${i.body_html}</div>`:i.passed?'<div id="wbBody"></div>':`<div class="wbm-b full" id="wbBody">${esc(i.body)}</div>`}
+    ${i.quote_html?`<div class="wbm-q ${i.passed||WB.quoteOpen?'on':''}"><a class="lnk" onclick="${i.passed?'':'WB.quoteOpen=!WB.quoteOpen;'}this.parentNode.classList.toggle('on')">${ic('mail')}<span class="qo">展开</span><span class="qc">收起</span>${i.passed?'对方转来的邮件':'历史邮件'}</a><div class="mhtml">${i.quote_html}</div></div>`:''}
     ${i.attachments.length?`<div class="wbm-a">${ic('clip')}<span>${i.attachments.map(esc).join('、')}</span></div>`:''}</div>
     <div class="wbai">${ai?fwdChatHtml():cpChatHtml()}</div>`}
 /* 中栏上下怎么分：'' 自动（短邮件把空间让给 AI），'mail' 原文占满、AI 收成一行，'ai' 对话占满、原文只留标题 */
@@ -2174,7 +2180,7 @@ function drawNewMail(){const box=$('#v-compose');const each=NM.mode==='each';
 `}
       <div class="f" style="display:flex;gap:18px;align-items:center;flex-wrap:wrap"><label style="display:flex;gap:6px;align-items:center;margin:0;color:var(--ink2)"><input type="checkbox" ${nmTrack()?'checked':''} onchange="NM.track=this.checked;nmSaveSoon();renderNewMail()">${each&&NM.split_file?'要他们填好交回：谁交了自动打勾，收齐自动填回总表':'追踪对方回复'}${NM.track===undefined&&nmTrack()?'<span style="color:var(--sub);font-size:12px">（正文要求对方回复，已自动勾上）</span>':''}</label>
         ${nmTrack()?`<label style="display:flex;gap:6px;align-items:center;margin:0;color:var(--ink2)">截止 <input type="date" value="${(NM.deadline||'').slice(0,10)}" onchange="NM.deadline=this.value?this.value+'T18:00':null;nmSaveSoon()" style="width:auto;height:30px"></label>`:''}</div>
-      ${NM.saved?`<div class="note ok" style="display:flex;align-items:center;gap:10px;flex-wrap:wrap"><span>已存入草稿箱 ${NM.saved.length} 封：${esc(NM.saved.map(x=>x.target||x.to.map(e=>nameOf(e)||e).join('、')).join('；'))}</span><span class="sp"></span>${D.allow_send?`<button class="btn sm pri" onclick="nmSend()">${ic('send')}发送…</button>`:''}<button class="btn sm" onclick="nmNext()">${ic('pen')}写下一封</button><span style="flex-basis:100%;color:var(--sub);font-size:12px">${D.allow_send?'不急着发的话，以后':''}在「邮件 → 草稿箱」或 Outlook 里都能找到它</span></div>`:''}
+      ${NM.saved?`<div class="note ok" style="display:flex;align-items:center;gap:10px;flex-wrap:wrap"><span>已存入草稿箱 ${NM.saved.length} 封：${esc(NM.saved.map(x=>x.target||x.to.map(e=>nameOf(e)||e).join('、')).join('；'))}</span><span class="sp"></span>${D.allow_send?`<button class="btn sm pri" onclick="nmSend()">${ic('send')}发送…</button>`:''}<button class="btn sm" onclick="nmNext()">${ic('pen')}写下一封</button><span style="flex-basis:100%;color:var(--sub);font-size:12px">${D.allow_send?'不急着发的话，以后':''}在「邮件 → 草稿箱」或 Outlook 里都能找到它</span></div>${NM.saved.filter(x=>x.lost_say).slice(0,3).map(x=>`<div class="warn">${esc(x.lost_say)}。请回到那封邮件，点「转发」再发，附件和表格会原样带上</div>`).join('')}`:''}
      </div>
      <div class="wf">${each?'<span class="fn">每份一封，只带自己的数据</span>':''}<span class="sp"></span><button class="btn ${D.allow_send?'':'pri'}" onclick="nmSave()">${ic('mail')}${each?`生成 ${(NM.pieces||[]).filter(p=>p.on!==false).length} 封草稿`:(NM.saved?'更新草稿箱':'放进草稿箱')}</button>${D.allow_send?`<button class="btn pri" onclick="nmSend()" title="发出前会再让你确认一次">${ic('send')}发送邮件…</button>`:''}</div>
    </div></div>`;
@@ -2344,7 +2350,9 @@ async function nmAsk(text){nmSync();text=(text||($('#nm_ask')||{}).value||'').tr
 /* nm 是让 AI 写的那一封；等的时候它可能已经被清空或换掉，那这次的结果就不要了 */
 async function nmTurn(nm,tbl,r,fail){if(NM!==nm)return;nm.busy=false;
   if(!r.ok){fail();NM.hist.push({role:'assistant',content:'出错了：'+r.error});return renderNewMail()}
-  if(r.result.answer){NM.hist.push({role:'assistant',content:r.result.say});renderNewMail();return nmSaveSoon()}   // 只是问问题：草稿不动
+  if(r.result.answer){NM.hist.push({role:'assistant',content:r.result.say});renderNewMail();nmSaveSoon();   // 只是问问题：草稿不动
+    const f=r.result.forward;if(f&&view==='compose'){const j=AIJ.get('nm');if(j)j.quiet=true;toast('这是转发收到的邮件，换到「转发」里写，原来的附件和表格会带上',5000);return openPass(f)}
+    return}
   const x=r.result;Object.assign(NM,{mode:x.draft.mode,to:x.draft.to,cc:x.draft.cc,targets:x.draft.targets,subject:x.draft.subject,body:x.draft.body,look:x.draft.look||null,saved:null});
   NM.unres=(x.unresolved||[]).filter(u=>x.draft.mode==='one'||u.as==='cc');if(x.draft.who)NM.who=x.draft.who;const rf=x.draft.refs;
   if(NM.mode==='each'&&!NM.split_file&&!tbl&&x.draft.who){const have=new Map((NM.pieces||[]).map(p=>[p.name,p]));NM.pieces=x.draft.who.map((w,i)=>{const n=w.name||w.to.map(e=>nameOf(e)||e.split('@')[0]).slice(0,2).join('、')||`第 ${i+1} 份`;return have.get(n)||Object.assign(nmPieceFromTarget(n),{names:w.to.map(e=>nameOf(e)).filter(Boolean)})})}
@@ -2729,7 +2737,8 @@ function fileBtns(name,prov){const x=/\.(xlsx|xlsm|xls|et|csv)$/i.test(name);
 let PV=null;
 /* 草稿里的附件：表格点开就能看 */
 const isTable=n=>/\.(xlsx|xlsm|xls|et|csv)$/i.test(n);
-const attLinks=(files,mid,g)=>files.map(f=>isTable(f)&&mid?`<a class="lnk" title="看表格内容" onclick="event.stopPropagation();previewFile(${jsArg(f)},${jsArg(g||null)},{mid:${jsArg(mid)},draft:true})">${esc(f)}</a>`:esc(f)).join('、');
+const inText=f=>/^正文里的表格（.*\.xlsx$/.test(f);      // 和 bodytable.is_piece 一致：放在正文下面的表，不是附件
+const attLinks=(files,mid,g)=>files.map(f=>isTable(f)&&mid?`<a class="lnk" title="看表格内容" onclick="event.stopPropagation();previewFile(${jsArg(f)},${jsArg(g||null)},{mid:${jsArg(mid)},draft:true})">${inText(f)?'正文下面的表格':esc(f)}</a>`:inText(f)?'正文下面的表格':esc(f)).join('、');
 /* 自动处理没做成、没发出去：写清原因、在哪张表的哪几行，点一下就看那几行 */
 function autoNote(n,mid,did){if(!n)return '';const w=n.where||[],cut=t=>t.replace(/[。；]+$/,''),ms=Object.entries(n.missed||{});
   const miss=ms.length?`<div class="whyno">${ic('info')}<div><b>还有 ${ms.length} 份没写草稿</b>${ms.map(([g,t])=>`<div class="whyat">${esc(g)}：<span>${esc(cut(t))}</span></div>`).join('')}<div class="whydo"><span>表里有他们的数据。</span> ${view==='work'&&FP&&String(FP.msg_id)===String(mid)?`<a class="lnk" onclick="fwdRedoNow()">重新拆分，把这几份勾上再生成</a>`:`<a class="lnk" onclick="openWork(${jsArg(mid)},'split')">打开这封邮件，点「重新拆分」补上</a>`}</div></div></div>`:'';
