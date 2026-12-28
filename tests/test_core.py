@@ -876,7 +876,7 @@ class 待办和自动规则(unittest.TestCase):
         self.assertEqual((self.cfg["auto_rules"], self.cfg["learned_rules"]), ([], []))
         # 扫描里只有一处能发，而且要先过 autorules.sends（两个开关都要本人打开，见 test_autosend.py）；拆分的始终只存草稿
         eng = _src("mailbot/engine.py")
-        block = eng[eng.index("for mid, rule, subj in auto_forward:"):][:3500]
+        block = eng[eng.index("def auto_forward_one("):eng.index("def make_forward_drafts(")]
         self.assertIn("make_forward_drafts(mid,", block)
         self.assertEqual((eng.count("send_auto("), eng.count("send_confirm")), (1, 0))
         self.assertLess(block.index("autorules.sends(load_config(), rule)"), block.index("compose.send_auto("))
@@ -1051,7 +1051,7 @@ class 待办和自动规则(unittest.TestCase):
         self.assertEqual([(i["group"], i["to"], i["cc"]) for i in autorules.apply_route(items, route)],
                          [("江苏", ["1@test.cn"], ["x@test.cn"]), ("上海", ["s@test.cn"], [])])
         with mock.patch.object(forward, "prepare", return_value={"items": [dict(i, subject="s", body="b", files=[], skip=False, selected=True) for i in items],
-                                                                  "ai_ready": False, "checks": [], "known": True}), \
+                                                                  "ai_ready": False, "checks": [], "known": True, "recommend": "split", "needs_review": False}), \
              mock.patch.object(forward, "create", side_effect=lambda mid, its, **k: {"drafts": its, "skipped": [], "warnings": []}):
             r2 = engine.make_forward_drafts("m1", route)
             self.assertEqual([i["group"] for i in r2["drafts"]], ["江苏", "上海"])   # 扫描自动拆时用上

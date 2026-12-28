@@ -4230,7 +4230,7 @@ function ruDetail(){const x=ruCur();if(x&&x.topic&&RN&&RN.edit===x.id)return '<d
     <div class="f"><label>发件人</label><div class="auro">${x.who||x.sender?`${esc(x.who||'')} <span>${esc(x.sender||'')}</span>`:'任何人'}</div></div>
     <div class="f"><label>主题里有</label><div><input id="au_kw" value="${esc(x.kw||x.example)}" oninput="ruDirty();ruKwPeek(${jsArg(x.sender||'')})"><div class="tipline" id="au_kwp">主题里有这几个字就算这一类</div></div></div>
     ${!x.sg&&x.sender&&['split','forward_to','star','changes'].includes(x.action)?`<div class="f"><label></label><label class="ck auaim"><input type="checkbox" ${x.ai_match!==false?'checked':''} onchange="ruOp({op:'ai_match',id:'${x.id}',on:this.checked},this.checked?'已打开 AI 判断':'已改成只按关键词')">
-      <span>关键词没对上时，让 AI 判断${esc(x.who||'这个人')}的邮件是不是这一类${D.ai_enabled?'':'（开启 AI 后生效）'}</span></label></div>`:''}
+      <span>关键词没对上时，让 AI 判断${esc(x.who||'这个人')}的邮件是不是这一类（AI 认出来的只写草稿，不自动发出）${D.ai_enabled?'':'（开启 AI 后生效）'}</span></label></div>`:''}
     <div class="f"><label>怎么处理</label><div><select id="au_act" onchange="ruDirty()">${acts.map(([k,l])=>`<option value="${k}" ${k===x.action?'selected':''}>${l}</option>`).join('')}</select><div class="tipline" id="au_tip" ${x.action==='split'?'':'hidden'}>${RU_TIP}</div></div></div>
     <div id="au_tow" style="${x.action==='forward_to'?'':'display:none'}"><div class="f"><label>转发给</label><div oninput="ruDirty()">${rcpHtml('au_to')}</div></div>
       <div class="f"><label>抄送</label><div oninput="ruDirty()">${rcpHtml('au_cc')}</div></div></div>

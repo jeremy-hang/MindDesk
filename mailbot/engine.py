@@ -1684,7 +1684,7 @@ def auto_forward_one(mid, rule, subj):
     try:
         SCAN_STATUS.update(msg="正在生成转发草稿……", writing=True)      # 写草稿时退出会留下重复的草稿，退出前等它写完这一件
         by_topic = bool(rule) and rule.get("action") == "to_group"
-        r = topics.drafts(mid, rule, rule["hit"]) if by_topic else autorules.forward_to(mid, rule) if rule and rule.get("action") == "forward_to" else make_forward_drafts(mid, (rule or {}).get("route"), (rule or {}).get("tpl") or "")
+        r = topics.drafts(mid, rule, rule["hit"]) if by_topic else autorules.forward_to(mid, rule) if rule and rule.get("action") == "forward_to" else make_forward_drafts(mid, (rule or {}).get("route"), (rule or {}).get("tpl") or "", must=bool(rule))
         n = len({d.get("draft_id") for d in r.get("drafts", [])})
         made = len(r.get("drafts", []))
         if rid:
@@ -1693,6 +1693,8 @@ def auto_forward_one(mid, rule, subj):
         if n and rule and autorules.sends(load_config(), rule):
             from . import compose
             try:
+                if not by_topic and (load_state()["messages"].get(str(mid)) or {}).get("ai_rule") == rid:
+                    raise ValueError(f"主题里没有「{rule.get('kw') or rule.get('example') or ''}」，是 AI 觉得像这一类，要你看一眼" + (f"。另外，{r['doubt']}" if r.get("doubt") else ""))
                 if r.get("doubt", "没有核对过"):
                     raise ValueError(r.get("doubt") or "没有核对过")
                 one = {}                                       # 几个分组合写的一封，只发一次
@@ -1740,10 +1742,10 @@ def auto_forward_one(mid, rule, subj):
     return made
 
 
-def make_forward_drafts(msg_id, route=None, tpl="", only=None, skip=(), tweak=None):
-    """定时扫描自动生成：默认正文 + 默认附件（只存草稿箱）。route：自动化里单独改过的收件人；tpl：自动化里设的邮件模板；only：只写给这几个分组。"""
+def make_forward_drafts(msg_id, route=None, tpl="", only=None, skip=(), tweak=None, must=False):
+    """定时扫描自动生成：默认正文 + 默认附件（只存草稿箱）。route：自动化里单独改过的收件人；tpl：自动化里设的邮件模板；only：只写给这几个分组；must：说好了是拆开分发，拆不开就不写。"""
     from . import forward
-    return forward.auto(msg_id, route, tpl, only, skip, tweak)
+    return forward.auto(msg_id, route, tpl, only, skip, tweak, must)
 
 
 def backfill_evidence():

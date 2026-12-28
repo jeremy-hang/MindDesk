@@ -455,10 +455,15 @@ SPLIT_TPL = "{称呼}，你好：\n{要求}\n{附件说明}\n请于{截止时间
 QUOTE_TPL = "各位好：\n转发{发件人}的邮件《{主题}》，请查收。\n请于{截止时间}完成，有问题随时沟通。\n谢谢！"
 
 
+def note_ok(note, p, prov_cfg):
+    """从原文摘出来的要求能不能写给他：说得清楚，里面没有别人的事。"""
+    return bool(note and len(note) > 6 and not leak_check(note, p, prov_cfg) and len(re.findall(r"\d+", note)) <= 6)
+
+
 def body_slots(rec, p, prov_cfg, note, has_split, has_files, own_file=False, in_text=False):
     """默认写法里跟着每封、每份变的两句：原文要对方做什么，附件是什么。"""
     sender, lines = engine.cn_name(rec.get("sender_name")), []
-    safe = note and len(note) > 6 and not leak_check(note, p, prov_cfg) and len(re.findall(r"\d+", note)) <= 6
+    safe = note_ok(note, p, prov_cfg)
     if safe and rec.get("engine") == "ai":
         lines.append(re.sub(r"^(各位(省区)?(同事)?|大家|您|你)好[，,：:！!]?\s*", "", note))
     elif safe:
@@ -825,6 +830,7 @@ def prepare(msg_id, groups=None, split_opts=None, rec=None):
             "leaders": [] if limit and limit["role"] else t.get("cc", []),
             "role_note": role_note,
             "subject": f"转发：{clean_subject(rec['subject'])}{lab}",
+            "bare": not fl and not note_ok(note, p, prov_cfg),      # 没有附件，也说不出要对方做什么：写出来是一封空话
             "body": body, "slots": body_slots(rec, p, prov_cfg, note, *has),
             "files": [{"name": x["name"], "rows": x["rows"], "how": x["how"], "warn": x.get("warn", ""), **({"inbody": True} if x.get("inbody") else {})} for x in fl],
             "already": p in (td.get("draft_groups") or []),
@@ -1917,10 +1923,19 @@ def beyond(prep, only):
     return [it["group"] for it in prep["items"] if only is not None and it["group"] not in only and any(f["rows"] for f in it["files"])]
 
 
-def auto(msg_id, route=None, tpl="", only=None, skip=(), tweak=None):
+def nothing(prep):
+    """没有能拆开的东西，所以一封都没写：是因为什么、怎么办。"""
+    if prep.get("missing"):
+        return f"附件《{prep['missing'][0]}》没有取出来，不知道每个人该收到什么。请打开这封点「重新拆分」"
+    if prep.get("held") or prep.get("checks"):
+        return none_why(prep)
+    return "里面没有能按分组拆开的表格，不知道每个人该收到什么。要发给别人，请打开这封点「转发」"
+
+
+def auto(msg_id, route=None, tpl="", only=None, skip=(), tweak=None, must=False):
     """定时扫描时自动生成（使用默认正文和默认附件）。怎么拆由 AI 分析；AI 没开、失败或拆不出能发的，就按规则来。
     返回里的 doubt 是能不能直接发出的疑问，空的才可以（见 autorules）；left 是没在 only 里、表里却有数据的分组。
-    tweak：生成草稿前最后改一遍（自动化里的特殊要求）。"""
+    tweak：生成草稿前最后改一遍（自动化里的特殊要求）。must：说好了是拆开分发：拆不开的不写，只给主题里点了名的，不能给所有分组各写一封。"""
     prep, ai = _routed(prepare(msg_id), route), None      # ai：AI 和规则拆出来不一样时，差在哪
     items = pick(prep, only, skip)
     if prep["ai_ready"] and any(not bodytable.is_piece(c["file"]) or any(sh.get("mode") == "split" for sh in c["sheets"]) for c in prep["checks"]) and not prep["known"]:      # 只有签名、说明那种小表的，不用去问
@@ -1942,6 +1957,11 @@ def auto(msg_id, route=None, tpl="", only=None, skip=(), tweak=None):
         except Exception as e:
             engine.log(f"AI 分析怎么拆失败，按规则拆：{e}")
             prepare(msg_id)
+    if prep["recommend"] != "split":
+        had, empty = items, set() if tpl or tweak else {it["group"] for it in prep["items"] if it["bare"]}
+        items = [it for it in items if it["group"] not in empty and (not must or it["group"] in prep["named"])]
+        if had and not items:
+            return {"drafts": [], "skipped": [nothing(prep)], "warnings": [], "left": [], "missed": {}, "doubt": "没有要写的", "where": []}
     miss = missed(prep, {it["group"] for it in items}, only, route)
     if route:                                             # 自动化里单独改过某几份发给谁
         from .autorules import apply_route
