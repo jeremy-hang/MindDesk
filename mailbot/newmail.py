@@ -162,6 +162,14 @@ def _batch(n, past):
 
 
 def turn(history, draft):
+    from . import autorules
+    if autorules.bare(history):
+        return autorules.offer({"answer": True, "say": "", "draft": draft or {}, "unresolved": []}, history)
+    return autorules.offer(_turn(history, draft), history)
+
+
+def _turn(history, draft):
+    from . import autorules
     cfg = engine.load_config()
     ai = writer.model(cfg, "右边手动填写")
     groups = "\n".join(f"{p['name']}：{'、'.join(c['name'] for c in p.get('contacts', [])) or '（没有对接人）'}"
@@ -169,7 +177,7 @@ def turn(history, draft):
     said_all, names = " ".join(writer.said(history, 6)), [f.get("name", "") for f in (draft or {}).get("files") or []]
     ref = writer.refs((said_all + " " + (draft or {}).get("subject", "")).strip(), names)
     sys = NEW_SYS.format(howto=markup.HOWTO, pick_rule=splitrules.PICK_RULE, name=engine.whoami(cfg), me=cfg.get("account", ""), groups=groups,
-                         directory=contacts.for_prompt(cfg)) + engine.style_hint()
+                         directory=contacts.for_prompt(cfg)) + autorules.OFFER_HINT + engine.style_hint()
     sys += writer.extra(said_all + " " + (draft or {}).get("subject", ""), cfg)
     reg = (draft or {}).get("regular") if isinstance((draft or {}).get("regular"), dict) else None
     if reg:                                                  # 在改定期进展的一期：资料用写的时候那一批，不另外找

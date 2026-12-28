@@ -2025,8 +2025,15 @@ CHAT_SYS = """你是{name}的邮件助理，正在帮他把一封邮件转达（
 
 
 def chat(msg_id, history, snapshot):
+    from . import autorules
+    if autorules.bare(history):
+        return autorules.offer({"answer": True, "say": "", "mode": "", "ops": [], "leader_cc": None, "split": None, "pick": None, "rewrite": None}, history)
+    return autorules.offer(_chat(msg_id, history, snapshot), history)
+
+
+def _chat(msg_id, history, snapshot):
     """他说一句话，改这几份。草稿已经写好的（snapshot 里 drafted），先把草稿里现在的内容读回来再改，读到的放在 seed 里一起返回。"""
-    from . import attach, contacts
+    from . import attach, autorules, contacts
     cfg = engine.load_config()
     st = engine.load_state()
     rec = st["messages"][str(msg_id)]
@@ -2034,7 +2041,7 @@ def chat(msg_id, history, snapshot):
     cur = list((snapshot.get("items") or {}).keys()) or [p["name"] for p in cfg["groups"]]
     provs = "\n".join(f"{p}：{'、'.join(c['name'] + ' ' + c['email'] for c in (tg.get(p) or {}).get('contacts', [])) or '无收件人'}"
                       for p in cur)
-    sys = CHAT_SYS.format(pick_rule=splitrules.PICK_RULE, name=cfg.get("my_name", ""), groups=provs, directory=contacts.for_prompt(cfg)) \
+    sys = CHAT_SYS.format(pick_rule=splitrules.PICK_RULE, name=cfg.get("my_name", ""), groups=provs, directory=contacts.for_prompt(cfg)) + autorules.OFFER_HINT \
         + memory.block(rec["subject"] + " " + next((h.get("content", "") for h in reversed(history) if h.get("role") == "user"), ""))
     chk = snapshot.pop("checks", None) or []
     last = next((h.get("content", "") for h in reversed(history) if h.get("role") == "user"), "")

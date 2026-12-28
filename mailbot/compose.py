@@ -188,6 +188,14 @@ def with_quote(draft, action):
 
 
 def turn(email_id, history, draft, auto=False):
+    from . import autorules
+    if not auto and autorules.bare(history):
+        return autorules.offer({"switch": "none", "say": "", "draft": draft, "unresolved": [], "candidates": [], "warnings": []}, history)
+    r = _turn(email_id, history, draft, auto)
+    return r if auto else autorules.offer(r, history)
+
+
+def _turn(email_id, history, draft, auto=False):
     """一轮对话：history=[{role, content}]，draft=当前草稿。返回 {say, draft, unresolved, warnings}。
     auto：他点了「智能处理」，由 AI 判断回复、转发、拆分还是不用写。"""
     cfg = engine.load_config()
@@ -196,6 +204,7 @@ def turn(email_id, history, draft, auto=False):
     if not auto and SPLIT_RE.search(last) and not NO_SPLIT_RE.search(last) and not re.match(r"\s*(请|帮我|麻烦)*(回复|回信|告诉)", last):
         # 「拆分给各组」交给专门的拆分转达流程：每组一封，只带自己的数据
         return _to_split(draft)
+    from . import autorules
     ai = writer.model(cfg, "下面手动填写收件人和正文")
     m, body, to, cc = _original(email_id)
     mine = accounts.mine(cfg)
@@ -204,7 +213,7 @@ def turn(email_id, history, draft, auto=False):
     dir_map = {x["email"]: x for x in cfg.get("directory", [])}
     plines = "\n".join(f"{(dir_map.get(e) or {}).get('name') or contacts.parse_name('', e)}｜{e}"
                        + ("（发件人）" if e == m.get("sender") else "") for e in parts)
-    sys = SYSTEM.format(name=engine.whoami(cfg), me=me, directory=contacts.for_prompt(cfg), participants=plines) + engine.style_hint() \
+    sys = SYSTEM.format(name=engine.whoami(cfg), me=me, directory=contacts.for_prompt(cfg), participants=plines) + autorules.OFFER_HINT + engine.style_hint() \
         + memory.block(" ".join([m.get("subject", ""), last, plines]))
     hist = history_of(body)
     ctx = (f"原邮件\n发件人：{m.get('sender_name')} <{m.get('sender')}>\n时间：{m['time'].replace('T', ' ')[:16]}\n"

@@ -1308,6 +1308,7 @@ function actHtml(a,i,j){
   if(a.type==='complete_todo')return a.done?`<button class="btn sm" disabled>${ic('check')}已完成</button>`:`<button class="btn sm" title="${esc(a.title)}" onclick="doAct(${i},${j})">${ic('check')}完成：${short(a.title)}</button>`;
   if(a.type==='forward')return `<button class="btn sm${a.whole?' pri':''}" title="${esc(a.subject)}" onclick="${a.whole?`openPassFromChat(${i},${j})`:`openForward(${jsArg(a.email_id)})`}">${ic('send')}转发：${short(String(a.subject||'').replace(/^((回复|答复|转发|RE|FW|Fwd)\s*[:：]\s*)+/i,''))}</button>`;
   if(a.type==='new_mail')return `<button class="btn sm pri" title="${esc(a.subject)}" onclick="openNewMailFromChat(${i},${j})">${ic('mail')}在写邮件里打开：${short(a.subject)}</button>`;
+  if(a.type==='rule')return `<button class="btn sm pri" title="${esc(a.text)}" onclick="rnFromChat(${jsArg(a.text)},${jsArg(a.email_id||'')})">${ic('zap')}设成自动化</button>`;
   if(a.type==='reply_draft')return `<button class="btn sm pri" title="${esc(a.subject)}" onclick="openReplyFromChat(${i},${j})">${ic('mail')}查看回复草稿</button>`;
   if(a.type==='memory')return a.done?`<button class="btn sm" disabled>已撤销</button>`:`<span class="memchip" title="${esc(a.text)}">${ic('check')}已记住：${short(a.text)}</span><button class="btn sm ghost" onclick="doAct(${i},${j})">撤销</button>`;
   if(a.type==='regnote')return a.done?`<button class="btn sm" disabled>已撤销</button>`:`<span class="memchip" title="${esc(a.text)}">${ic('check')}记到「${short(a.name)}」：${short(a.text)}</span><button class="btn sm ghost" onclick="doAct(${i},${j})">撤销</button>`;
@@ -1441,7 +1442,7 @@ function setAction(a){syncCompose();CP.notice='';const d=CP.draft,i=CP.info,f=a=
   CP.saved=null;if(WB.tab!=='split')WB.tab=a;renderCompose()}
 function renderCompose(){if(WB.tab==='split')syncForm();renderWork()}
 function cpChatHtml(){const i=CP.info;
-  const chat=CP.hist.map(h=>h.role==='user'?`<div class="bub me">${esc(h.shown||h.content)}</div>`:`<div class="bub ai">${esc(h.content)}</div>`).join('')+(CP.busy?'<div class="bub ai typing"><i></i><i></i><i></i></div>':'');
+  const chat=CP.hist.map(h=>h.role==='user'?`<div class="bub me">${esc(h.shown||h.content)}</div>`:`<div class="bub ai">${esc(h.content)}</div>`+ruleBtn(h,CP.id)).join('')+(CP.busy?'<div class="bub ai typing"><i></i><i></i><i></i></div>':'');
   return `<div class="wbai-h">${ic('spark')}<span class="wbai-t">AI 助理</span><span class="sp"></span>${CP.hist.length?`<a class="lnk" onclick="resetCompose()">重新开始</a>`:''}${mvSw()}</div>
      <div class="wbai-c" id="cp_chat"><div id="wbPlan">${mailPlanHtml(String(CP.id))}</div>${chat||`<div class="wbai-tip">也可以直接说怎么处理，比如「回复说本周内完成」「转发给张三，抄送李四」</div>`}</div>
      <div class="quick one"><span class="qmain" title="AI 看完这封邮件，自己判断该回复、转发、拆分，还是不用写" onclick="cpAuto()">${ic('spark')}智能处理</span>${cpQuicks().map(l=>`<span onclick="cpSend(${jsArg(l)})">${esc(l)}</span>`).join('')}</div>
@@ -1495,6 +1496,7 @@ async function cpSend(text,shown,auto){if(CP.busy)return toast('AI 正在写，�
   else{const x=r.result;if((cp.draft.body||'').trim())cp.prev=JSON.parse(JSON.stringify(cp.draft));   // 留一份，可以「撤销 AI 修改」
     cp.draft=x.draft;cp.warn=x.warnings;cp.unres=x.unresolved;cp.roles=x.roles||{};cp.cand=x.candidates||[];cp.saved=null;
     cp.hist.push({role:'assistant',content:x.say||'已更新右边的草稿，请检查。'});if(here&&WB.tab!=='split')WB.tab=cp.draft.action}
+  if(r.ok&&r.result.rule){cp.hist[cp.hist.length-1].rule=r.result.rule;if(here&&r.result.switch==='split')toastGo('要以后这类都自动拆分，点这里设成自动化',()=>rnFromChat(r.result.rule,id),12000,'去设置')}
   if(here)renderCompose();else if(valid)post('/api/edit/put',{key:'cmp:'+id,data:cpSnapshot(cp)});   // 你在看别的：先存好，打开就能看到
   aiEnd(key,r.ok,here||!valid)}
 function addUnres(u,inp){const e=(inp.value||'').trim().toLowerCase();if(!/^[\w.+-]+@[\w-]+(\.[\w-]+)+$/.test(e)){toast('请填写完整的邮箱地址');return inp.focus()}
@@ -2153,7 +2155,7 @@ const nmJob=nm=>{aiStart('nm',nm.subject||'新邮件',()=>openNewMail(nm===NM?nm
 function renderNewMail(){if(view==='compose')aiSeen('nm');if(!NM)return view==='compose'?openNewMail():undefined;keepAsk(drawNewMail)}
 function drawNewMail(){const box=$('#v-compose');const each=NM.mode==='each';
   const groups=NMT.filter(t=>t.kind==='group'),people=NMT.filter(t=>t.kind==='person');
-  const chat=NM.hist.map(h=>`<div class="bub ${h.role==='user'?'me':'ai'}">${esc(h.content)}${bubFiles(h)}${bubRefs(h)}</div>`).join('')+(NM.busy?'<div class="bub ai typing"><i></i><i></i><i></i></div>':'');
+  const chat=NM.hist.map(h=>`<div class="bub ${h.role==='user'?'me':'ai'}">${esc(h.content)}${bubFiles(h)}${bubRefs(h)}</div>`+ruleBtn(h)).join('')+(NM.busy?'<div class="bub ai typing"><i></i><i></i><i></i></div>':'');
   const quick=NM.regular?['精简一些，突出重点','把要大家配合的事放到最前面','语气正式一点']:['给各分组的对接人发通知，周五前反馈数据','改成每个分组单独一封','语气正式一点','再抄送各分组设好的抄送人'];
   const sp=NM.split||{};
   const fileRow=f=>`<span class="nmf">${ic('clip')}${esc(f.name)}<em>${(f.size/1024/1024).toFixed(f.size>1048576?1:2)} MB</em>
@@ -2350,7 +2352,7 @@ async function nmAsk(text){nmSync();text=(text||($('#nm_ask')||{}).value||'').tr
 /* nm 是让 AI 写的那一封；等的时候它可能已经被清空或换掉，那这次的结果就不要了 */
 async function nmTurn(nm,tbl,r,fail){if(NM!==nm)return;nm.busy=false;
   if(!r.ok){fail();NM.hist.push({role:'assistant',content:'出错了：'+r.error});return renderNewMail()}
-  if(r.result.answer){NM.hist.push({role:'assistant',content:r.result.say});renderNewMail();nmSaveSoon();   // 只是问问题：草稿不动
+  if(r.result.answer){NM.hist.push({role:'assistant',content:r.result.say,rule:r.result.rule});renderNewMail();nmSaveSoon();   // 只是问问题：草稿不动
     const f=r.result.forward;if(f&&view==='compose'){const j=AIJ.get('nm');if(j)j.quiet=true;toast('这是转发收到的邮件，换到「转发」里写，原来的附件和表格会带上',5000);return openPass(f)}
     return}
   const x=r.result;Object.assign(NM,{mode:x.draft.mode,to:x.draft.to,cc:x.draft.cc,targets:x.draft.targets,subject:x.draft.subject,body:x.draft.body,look:x.draft.look||null,saved:null});
@@ -2368,7 +2370,7 @@ async function nmTurn(nm,tbl,r,fail){if(NM!==nm)return;nm.busy=false;
       if(w.length){const h={role:'assistant',content:x.say+`\n正在按每份数据分别写正文（${w.length} 封）……`};NM.hist.push(h);renderNewMail();
         const done=await nmAIBodies('',w);if(NM!==nm)return;NM.hist=NM.hist.filter(z=>z!==h);if(done)x.say+='\n'+done}}}
   if(x.draft.track!==undefined&&NM.track===undefined)NM.track=x.draft.track||undefined;if(x.draft.deadline)NM.deadline=x.draft.deadline;
-  NM.hist.push({role:'assistant',content:x.say,...(rf&&rf.length?{refs:rf}:{})});renderNewMail();nmSaveSoon()}
+  NM.hist.push({role:'assistant',content:x.say,...(x.rule?{rule:x.rule}:{}),...(rf&&rf.length?{refs:rf}:{})});renderNewMail();nmSaveSoon()}
 /* 照以前那次发：每份的收件人、抄送按当时真实发的填。先对份名，对不上再看收件人是不是同一拨人 */
 function nmWho(who){const ps=NM.pieces||[],left=new Set(ps),done=[];
   const put=(p,w)=>{p.to=[...w.to];p.cc=[...w.cc];p.like=w.id;const n=w.to.map(e=>nameOf(e)).filter(Boolean);if(n.length)p.names=n;left.delete(p);done.push(p.name)};
@@ -2810,7 +2812,7 @@ function personOf(e){const k=String(e).toLowerCase();return (PEOPLE||[]).find(p=
 function rcpHtml(key,ph){return `<div class="rcp" data-key="${key}" onclick="this.querySelector('input').focus()"></div>`}
 function mountRecips(root){(root||document).querySelectorAll('.rcp').forEach(el=>{const key=el.dataset.key;const def=RCP[key];if(!def)return;drawRcp(el,def)})}
 function drawRcp(el,def){const list=def.get(),more=def.more||[];
-  el.innerHTML=list.map((e,i)=>{const p=personOf(e)||more.find(p=>p.email===e);return `<span class="cp ${p?'':'ext'}" title="${esc(e)}">${av(p?p.name:e)}${esc(p&&p.name?p.name:e)}${p&&p.name?`<em>${esc(p.title||'')}</em>`:''}${def.ext&&isExt(e)?'<i class="auext">外部</i>':''}<b onclick="event.stopPropagation();rcpRemove('${el.dataset.key}',${i})">×</b></span>`}).join('')
+  el.innerHTML=list.map((e,i)=>{const p=personOf(e)||more.find(p=>p.email===e);return `<span class="cp ${p?'':'ext'}" title="${esc(e)}${list.length>1||rcpKin(el.dataset.key)?'\n按住可以拖动':''}">${av(p?p.name:e)}${esc(p&&p.name?p.name:e)}${p&&p.name?`<em>${esc(p.title||'')}</em>`:''}${def.ext&&isExt(e)?'<i class="auext">外部</i>':''}<b onclick="event.stopPropagation();rcpRemove('${el.dataset.key}',${i})">×</b></span>`}).join('')
     +`<input ${def.label?`aria-label="${esc(def.label)}"`:''} autocomplete="off" placeholder="${list.length?'':esc(def.ph||'输入姓名或邮箱搜索')}"><div class="dd"></div>`;
   const inp=el.querySelector('input'),dd=el.querySelector('.dd');let hl=0,opts=[];
   /* 名单里只有最近的人：没几个对得上时，再去更早的邮件里找，找到就补进名单 */
@@ -2849,6 +2851,27 @@ function drawRcp(el,def){const list=def.get(),more=def.more||[];
 /* 保存前把还没点选的字收进来；有认不出的就停下来说明 */
 function rcpDone(...keys){for(const k of keys){const el=document.querySelector(`.rcp[data-key="${k}"]`),bad=el&&el.rcpTake?el.rcpTake():'';
   if(bad){toast(`认不出「${bad}」。从名单里选，或者写完整邮箱`,5000);el.querySelector('input').focus();return false}}return true}
+/* 按住人名拖：在一栏里换先后，或者在同一封的收件人、抄送之间挪。所有选人框共用 */
+const rcpKin=k=>{const m=/^(nm)([pc])(\d+)$/.exec(k)||/^(.+_)(to|cc)$/.exec(k);return !m?'':m[1]+(m[3]||'')};      // 同一封的收件人和抄送是一家：cp_to/cp_cc、nmp0/nmc0
+function rcpMove(from,to,e,before){const a=RCP[from],b=RCP[to];if(!a||!b)return false;const src=[...a.get()],i=src.indexOf(e);if(i<0||before===e)return false;src.splice(i,1);
+  const dst=(from===to?src:[...b.get()]).filter(x=>x!==e),j=before==null?-1:dst.indexOf(before);dst.splice(j<0?dst.length:j,0,e);
+  if(from===to&&dst.join()===a.get().join())return false;if(from!==to)a.set(src);b.set(dst);
+  document.querySelectorAll('.rcp').forEach(el=>{const k=el.dataset.key;if(k===from||k===to)drawRcp(el,RCP[k])});new Set([a.changed,b.changed]).forEach(f=>f&&f());return true}
+document.addEventListener('pointerdown',ev=>{const cp=ev.target.closest&&ev.target.closest('.rcp .cp');if(!cp||ev.button||ev.pointerType==='touch'||ev.target.closest('b'))return;
+  const box=cp.closest('.rcp'),key=box.dataset.key,def=RCP[key];if(!def)return;const e=def.get()[[...box.querySelectorAll('.cp')].indexOf(cp)],kin=rcpKin(key),x0=ev.clientX,y0=ev.clientY;if(!e||!kin&&def.get().length<2)return;
+  let ghost=null,at=null,r=null;
+  const clean=()=>document.querySelectorAll('.rcp.drop,.rcp .cp.pre,.rcp .cp.post').forEach(n=>n.classList.remove('drop','pre','post'));
+  const move=m=>{if(!ghost){if(Math.hypot(m.clientX-x0,m.clientY-y0)<5)return;if(!cp.isConnected)return end();r=cp.getBoundingClientRect();if(box.contains(document.activeElement))document.activeElement.blur();
+      ghost=cp.cloneNode(true);ghost.className+=' cpghost';ghost.style.width=r.width+'px';document.body.append(ghost);cp.classList.add('lift');document.body.classList.add('rcpdrag')}
+    m.preventDefault();ghost.style.transform=`translate(${r.left+m.clientX-x0}px,${r.top+m.clientY-y0}px)`;clean();at=null;
+    const under=document.elementFromPoint(m.clientX,m.clientY),b=under&&under.closest('.rcp'),k=b&&b.dataset.key;if(!b||!RCP[k]||k!==key&&(!kin||rcpKin(k)!==kin))return;
+    const cs=[...b.querySelectorAll('.cp')],i=cs.findIndex(c=>{const q=c.getBoundingClientRect();return m.clientY<q.top||m.clientY<=q.bottom&&m.clientX<q.left+q.width/2});
+    at={key:k,before:i<0?null:RCP[k].get()[i]};b.classList.add('drop');if(i>=0)cs[i].classList.add('pre');else if(cs.length)cs[cs.length-1].classList.add('post')};
+  const end=()=>{document.removeEventListener('pointermove',move);document.removeEventListener('pointerup',up);document.removeEventListener('pointercancel',end);document.removeEventListener('keydown',esc_,true);clean();if(ghost)ghost.remove();cp.classList.remove('lift');document.body.classList.remove('rcpdrag')};
+  const up=()=>{const go=ghost&&at;if(ghost){const eat=c=>{c.stopPropagation();c.preventDefault()};document.addEventListener('click',eat,{capture:true,once:true});setTimeout(()=>document.removeEventListener('click',eat,true))}      // 松手那一下不算点击，免得又弹出名单
+    end();if(go)rcpMove(key,go.key,e,go.before)};
+  const esc_=k=>{if(k.key==='Escape'&&ghost){k.stopPropagation();k.preventDefault();end()}};
+  document.addEventListener('pointermove',move);document.addEventListener('pointerup',up);document.addEventListener('pointercancel',end);document.addEventListener('keydown',esc_,true)});
 function rcpRemove(key,i){const def=RCP[key];const l=def.get();l.splice(i,1);def.set(l);const el=document.querySelector(`.rcp[data-key="${key}"]`);if(el)drawRcp(el,def);def.changed&&def.changed()}
 
 /* ---------- 表里写着、联系人里没有的人：自动去找，确认一次就填好并存进联系人 ----------
@@ -2943,7 +2966,7 @@ function fwdChatHtml(){const ch=FP.chat||[];const ai=FP.ai_ready;
   const nm=(FP.items||[]).filter(x=>!x.skip).map(x=>x.group);const quick=['这次不抄送',nm[1]?'去掉'+nm[1]:'',  '正文语气正式一点',nm[0]?nm[0]+'不带附件':''].filter(Boolean);
   return `<div class="wbai-h">${ic('spark')}<span class="wbai-t">AI 助理 · 拆分分发</span><span class="sp"></span>${mvSw()}</div>
     <div id="fw_chat" class="wbai-c">
-      ${ch.length?ch.map(h=>`<div class="bub ${h.role==='user'?'me':'ai'}" style="font-size:13px">${esc(h.content)}</div>`).join(''):`<div class="wbai-tip">说一句话告诉我怎么改，比如「去掉某一份」「改成按负责人那一列拆」「把某某算到某组里」</div>`}
+      ${ch.length?ch.map(h=>`<div class="bub ${h.role==='user'?'me':'ai'}" style="font-size:13px">${esc(h.content)}</div>`+ruleBtn(h,FP.msg_id)).join(''):`<div class="wbai-tip">说一句话告诉我怎么改，比如「去掉某一份」「改成按负责人那一列拆」「把某某算到某组里」</div>`}
       ${FP.chatBusy?'<div class="bub ai typing"><i></i><i></i><i></i></div>':''}</div>
     ${ch.length?'':`<div class="quick" style="padding:0 12px 8px">${quick.map(q=>`<span onclick="fwdChat(${jsArg(q)})">${esc(q)}</span>`).join('')}</div>`}
     <div class="din" style="padding:10px 12px 12px"><textarea id="fw_ask" placeholder="${ai?'说说要怎么改，回车发送':'开启 AI 模式后可用'}" ${ai?'':'disabled'} onkeydown="if(event.key==='Enter'&&!event.shiftKey&&!event.isComposing){event.preventDefault();fwdChat()}"></textarea><button class="btn pri" onclick="fwdChat()" ${ai&&!FP.chatBusy?'':'disabled'}>发送</button></div>
@@ -2958,7 +2981,7 @@ async function fwdChat(text,more){syncForm();text=(text||($('#fw_ask')||{}).valu
     if(FP.done&&!(x.owner||[]).length&&(x.leader_cc!=null||x.split||x.pick||x.rewrite||x.mode==='whole'||(x.ops||[]).length)){fwdRedo(x.seed);      // 草稿已经在草稿箱里了：从草稿现在的内容接着改，改完写回原来那几封
       if(FP.redo)x.say=(x.say||'已按你的要求修改').replace(/。$/,'')+`。看过右边没问题，点「更新草稿」，直接改在草稿箱里原来的 ${FP.redo} 封上`}
     if(x.leader_cc===true||x.leader_cc===false)setLeaderCc(x.leader_cc,true)});
-  if(x)await fwdApply(J,x,text);off(r.ok)}
+  if(x)await fwdApply(J,x,text);if(x&&x.rule)fpIn(J,()=>{const h=(FP.chat||[])[(FP.chat||[]).length-1];if(h&&h.role==='assistant'){h.rule=x.rule;renderForward()}});off(r.ok)}
 async function fwdApply(J,x,text){
   if((x.owner||[]).length){const said=[];let done=false;fpIn(J,()=>{done=!!FP.done;if(!done)x.owner.forEach(o=>(FP.owners||[]).filter(w=>w.value===o.value).forEach(w=>setVal(w.file,o.value,o.group)))});
     if(done)for(const o of x.owner){const r=await ownSet(J.mid,o.value,o.group);said.push(r?`「${o.value}」${r.n} 行${r.now?'已算到'+r.now:'不发给谁'}`+(r.changed.length?`，${r.changed.join('、')}的草稿已换上新附件`:'')+oldSay(r).map(x=>'。'+x).join('')+(r.sent.length?`，${r.sent.join('、')}已经发出，那封没有变`:'')+Object.entries(r.fail).map(([k,w])=>`，${k}的草稿没有换成，先别发这一封：${w}`).join(''):`「${o.value}」没有改成，原因见下方提示`)}
@@ -4087,7 +4110,7 @@ function ruLabel(x){return RU.actions[x.action].replace('{to}',(x.to||[]).map(e=
 function ruCur(){const u=RU;if(!u)return null;const sg=u.suggest.map(x=>({...x,sg:true,id:'sg:'+x.sid,label:ruLabel(x),on:true}));return [...sg,...u.items].find(x=>x.id===u.sel)||null}
 async function rulesDraw(r){const v=$('#v-rules');if(!v)return;if(!$('#ruTop'))v.innerHTML='<div id="ruTop"></div><div id="ruBody"></div>';const el=$('#ruBody'),keep=RU&&RU.sel,hist=(RU&&RU.hist)||{};if(r)RU=r;
   else{if(!RU)el.innerHTML='<div class="wbwait"><div class="spinner"></div>正在读取……</div>';await loadPeople();const [x]=await Promise.all([post('/api/rules',{op:'get'}),rgGet()]);if(!x.ok){el.innerHTML=`<div class="wbwait">${esc(x.error||'重启 MindDesk 后可用')}</div>`;return}RU=x.rules}
-  if(!$('#ruTop').firstChild)rnDraw();
+  if(!$('#ruTop').firstChild||RN&&RN.form&&$('#rn_form')&&!$('#rn_form').firstChild)rnDraw();      // 填的内容比列表先准备好：列表读到了再画
   if(view!=='rules')return;const u=RU;u.hist=hist;u.sel=RG.want||keep;RG.want=null;
   const all=[...(RG.items||[]).map(x=>({id:RG_ID+x.id})),...u.suggest.map(x=>({...x,id:'sg:'+x.sid})),...u.items];if(!all.some(x=>x.id===u.sel))u.sel=(all[0]||{}).id;if(RN&&RN.edit&&RN.edit!==u.sel){RN=rnLoad('')||rnBlank();rnDraw()}
   const src={learned:'自动学到',edit:'你改过分类',user:''};
@@ -4126,7 +4149,7 @@ function ruFlow(x,h,pend){const p=h.plan||{groups:[]},nm=a=>a.length?esc(a.join(
     const head=(g,i)=>g.case&&g.case!==g.name&&(!i||p.groups[i-1].case!==g.case)?`<div class="augc"><b>${esc(g.case)}</b>${ruCase(g)?`<small>${ruCase(g)}</small>`:''}${more(g.case)}</div>`:'';
     table=`<div class="augt"><div class="augh"><span>什么情况</span><span>收件人</span><span>抄送</span><span>怎么处理</span></div>${p.groups.map((g,i)=>head(g,i)+(RU.rt===i?ruRouteForm(x,g,i):`<div class="augr ${g.off?'off':''}"><div><b>${esc(g.name)}${x.send&&!g.off&&(g.to_e||[]).length&&['forward','split','each'].includes(g.do)&&!ruSame(x,g)?'<i class="auown" title="这一份还没核对过收件人，先放草稿箱。关掉「自动发送」再打开，就能重新核对">要你确认</i>':''}</b>${g.case&&g.case!==g.name?'':(ruCase(g)?`<small>${ruCase(g)}</small>`:'')+more(g.case)}</div>
       ${g.off?cell(i,'to',g,'<em>这种不处理</em>')+'<span></span>':g.do==='reply'?'<span>写信来的人</span><span><em>—</em></span>':!['forward','split','each'].includes(g.do)?'<span><em>—</em></span><span><em>—</em></span>':cell(i,'to',g,g.to.length?ppl(g.to,g.to_e):'<em class="bad">还没设</em>')+cell(i,'cc',g,ppl(g.cc,g.cc_e))}<span>${nm(g.files)}</span></div>`)).join('')}</div>
-      <div class="tipline">${x.only.length?'都对不上的邮件不动。':'按<a class="lnk" onclick="go(\'contacts\')">联系人</a>里的分组来。'}点名字就能改发给谁</div>`}
+      <div class="tipline">${x.only.length?'都对不上的邮件不动。':'按<a class="lnk" onclick="go(\'contacts\')">联系人</a>里的分组来。'}点名字就能改发给谁，按住名字拖动可以换先后</div>`}
   else if(x.action==='forward_to'){const g=p.groups[0]||{to:[],cc:[]};steps.push(step(2,x.quote?'带原邮件转发':'不带原邮件转发',x.quote?'附上完整原邮件和附件':'只发正文和附件'));
     table=`<div class="augt"><div class="augh"><span>转发</span><span>收件人</span><span>抄送</span><span></span></div>${RU.rt===0?ruRouteForm(x,{name:'整封',to:g.to,cc:g.cc},0,true):`<div class="augr"><b>整封</b>${cell(0,'to',g,g.to.length?ppl(g.to,x.to):'<em class="bad">还没设</em>')}${cell(0,'cc',g,ppl(g.cc,x.cc))}<span></span></div>`}</div>`}
   else steps.push(step(2,esc(x.label)));
@@ -4141,34 +4164,55 @@ function ruFlow(x,h,pend){const p=h.plan||{groups:[]},nm=a=>a.length?esc(a.join(
 /* 这条自动化写的邮件：带不带原邮件、用什么模板 */
 const ruSlots=kind=>Object.entries(RU.slots||{}).filter(([k])=>!(kind==='split'?RU.slot_whole||[]:[...(RU.slot_split||[]),...(kind==='quote'?RU.slot_whole||[]:[])]).includes(k));      // 后台还没换新版时没有这两项
 /* 框里直接放着现在会怎么写：没改过就是默认写法（存成空的，以后默认写法变好了也跟着变），改了一个字就是自己的 */
-const TPL={};
-const tplRows=t=>Math.min(14,Math.max(4,String(t).split('\n').reduce((n,l)=>n+1+Math.floor(l.length/48),0)));
+const TPL={},TPL_WORDS={};
+const tplRows=t=>Math.min(12,Math.max(3,String(t).split('\n').reduce((n,l)=>n+1+Math.floor(l.length/34),0)));
 const tplDef=kind=>(RU.write||{})[kind]||'';
-function ruTplForm(id,kind,tpl,o){TPL[id]={kind,...o};const own=!!(tpl||'').trim();
-  return `<div class="rutpl"><textarea id="${id}" rows="${tplRows(own?tpl:tplDef(kind))}" maxlength="3000" aria-label="邮件怎么写" oninput="ruTplIn('${id}')" ${o.done?`onchange="ruTplDone('${id}')"`:''}>${esc(own?tpl:tplDef(kind))}</textarea>
-    <div class="rutplh"><span id="${id}_st" class="rutpls">${ruTplState(id,own,tpl)}</span><span class="sp"></span><span class="mut">插入</span>${ruSlots(kind).map(([k,t])=>`<button type="button" class="btn sm ghost" title="${esc(t)}" onclick="ruSlot('${id}',${jsArg(k)})">{${esc(k)}}</button>`).join('')}
-    ${(D.templates||[]).length?`<select class="sel" aria-label="用现有的草稿模板" onchange="if(this.value!=='')ruTplPut('${id}',D.templates[+this.value].text);this.value=''"><option value="">用现有的草稿模板…</option>${D.templates.map((t,i)=>`<option value="${i}">${esc(t.name)}</option>`).join('')}</select>`:''}</div>
-    ${D.ai_enabled?`<div class="rutpla"><input id="${id}_ai" maxlength="300" aria-label="想怎么写" placeholder="想怎么写？比如：客气一点，请对方周五前回复。不写就让 AI 直接润色" onkeydown="if(event.key==='Enter'&&!event.isComposing)ruTplAi('${id}')"><button type="button" class="btn sm" id="${id}_go" onclick="ruTplAi('${id}')">${ic('spark')}让 AI 改</button></div>`:''}
-    <div class="tipline">花括号里的，每封会自动换成当时的内容；这封没有的，那一行自动去掉${o.tip?`。${o.tip}`:''}</div></div>`}
-const ruTplState=(id,own,v)=>own?`${TPL[id].kind==='relay'&&!/\{(原文|表格)\}/.test(v)?'<b class="bad">没放 {原文}，对方看不到原邮件写了什么</b>':'<b>你改过的写法</b>'}<a class="lnk" onclick="ruTplReset('${id}')">恢复默认</a>`:'<b>默认写法</b><i>可以直接改</i>';
-const tplVal=id=>{const t=$('#'+id),v=t?t.value.trim():'';return v===tplDef(TPL[id].kind).trim()?'':v};
-function ruTplIn(id){const v=tplVal(id);$('#'+id).rows=tplRows($('#'+id).value);$('#'+id+'_st').innerHTML=ruTplState(id,!!v,v);if(TPL[id].input)TPL[id].input(v)}
+/* 整封转发的邮件写什么，就三种，直接选。{原文} 不给人看：选了哪种就知道放不放，旁边能看到对方收到的样子 */
+const TPL_ORIG='{原文}',TPL_WAYS=[['only','只放原文','原邮件写了什么就发什么，不加别的话'],['say','先说几句，再放原文','前面写你的话，后面跟着原文'],['quote','带上整封原邮件','像平时点「转发」，看得到谁发的、以前的往来']];
+const tplHas=t=>/\{(原文|表格)\}/.test(t);
+const tplWay=(kind,tpl)=>{const t=(tpl||'').trim();return kind!=='relay'?kind:t===TPL_ORIG?'only':!t||tplHas(t)?'say':'none'};      // none：以前改成了不放原文的
+const tplHead=(way,t)=>{t=String(t).trim();const h=t.endsWith(TPL_ORIG)?t.slice(0,-TPL_ORIG.length).trim():t;return way==='say'&&!tplHas(h)?h:t};
+const tplJoin=(way,v)=>{v=String(v).trim();return way==='say'&&!tplHas(v)?(v?v+'\n':'')+TPL_ORIG:v};
+const TPL_NAME={称呼:'对方姓名',主题:'原邮件主题',发件人:'谁发来的',截止时间:'截止时间',分组:'分组名',要求:'要对方做什么',附件说明:'附件说明'};
+const tplWho=l=>!l||!l.length?'对方姓名':l.length<=3&&l.every(nameOf)?l.map(nameOf).join('、'):'各位';
+/* 对方看到的样子：会变的换成这一条真实的人和主题，原文画成一块 */
+function tplSee(id){const c=TPL[id],s=c.see||{},v={称呼:tplWho(s.to),主题:s.subject||'原邮件主题',发件人:s.from||'原发件人',截止时间:'原文写的截止时间',分组:s.group||'分组名',要求:'原文要对方做的事',附件说明:'这一份的附件说明'};
+  const box=(t,x)=>`<div class="tpvo"><b>${t}</b>${x}</div>`,main=box('原文','原邮件写的内容和表格，格式不变'),tab=box('原文里的表格','格式不变'),full=tplVal(id)||tplDef(c.kind);
+  const text=esc(full.trim()).split(/(\{原文\}|\{表格\})/).map((x,i)=>i%2?x===TPL_ORIG?main:tab:x.trim()?`<p>${x.trim().replace(/\{([^{}\n]{1,12})\}/g,(m,k)=>v[k]?`<mark>${esc(v[k])}</mark>`:m)}</p>`:'').join('');
+  return `<b class="tpvh">对方看到的样子</b><div class="tpv">${text}${c.way==='none'?tab:''}${c.way==='quote'?box('整封原邮件','发件人、收件人、时间、正文和以前的往来'):''}<div class="tpvf">${ic('clip')}${c.kind==='split'?'只有这一份的附件':'原邮件的附件'}</div></div>${/\{截止时间\}/.test(full)?'<small>原文没写截止时间的，那一行自动去掉</small>':''}`}
+function ruTplForm(id,kind,tpl,o){const own=!!(tpl||'').trim(),way=tplWay(kind,tpl),v=tplHead(way,own?tpl:tplDef(kind));TPL[id]={kind,way,tpl:tpl||'',...o};
+  setTimeout(()=>tplSeeDraw(id));
+  const ways=way==='none'?[...TPL_WAYS,['none','只写自己的话','不放原文，只跟着原文里的表格']]:TPL_WAYS;
+  return `<div class="rutpl">${kind==='split'?'':`<div class="tpw" role="radiogroup" aria-label="邮件写什么">${ways.map(([k,t,d])=>`<button type="button" role="radio" aria-checked="${k===way}" class="${k===way?'on':''}" onclick="tplWayTo('${id}','${k}')"><b>${t}</b><small>${d}</small></button>`).join('')}</div>`}
+    <div class="tpg ${way==='only'?'one':''}">${way==='only'?'':`<div class="tpe"><div class="tpeh"><b>${kind==='split'?'写什么':way==='none'?'你的话':'前面说什么'}</b><span id="${id}_st" class="rutpls">${ruTplState(id,own)}</span></div>
+      <textarea id="${id}" rows="${tplRows(v)}" maxlength="3000" aria-label="${kind==='split'?'邮件写什么':'前面说什么'}" oninput="ruTplIn('${id}')" ${o.done?`onchange="ruTplDone('${id}')"`:''}>${esc(v)}</textarea>
+      ${D.ai_enabled?`<div class="rutpla"><input id="${id}_ai" maxlength="300" aria-label="想怎么写" placeholder="让 AI 写：比如客气一点，请对方周五前回复" onkeydown="if(event.key==='Enter'&&!event.isComposing)ruTplAi('${id}')"><button type="button" class="btn sm" id="${id}_go" onclick="ruTplAi('${id}')">${ic('spark')}让 AI 改</button></div>`:''}
+      <details class="tpx"><summary>插入每封会自动换的内容，或用现有模板</summary><div class="rutplh">${ruSlots(kind).filter(([k])=>TPL_NAME[k]).map(([k,t])=>`<button type="button" class="btn sm" title="${esc(t)}" onclick="ruSlot('${id}',${jsArg(k)})">${TPL_NAME[k]}</button>`).join('')}
+        ${(D.templates||[]).length?`<select class="sel" aria-label="用现有的草稿模板" onchange="if(this.value!=='')ruTplPut('${id}',D.templates[+this.value].text);this.value=''"><option value="">用现有的草稿模板…</option>${D.templates.map((t,i)=>`<option value="${i}">${esc(t.name)}</option>`).join('')}</select>`:''}</div><div class="tipline">像 {称呼} 这样的，每封会换成当时的内容，右边能看到换成什么</div></details></div>`}
+    <div id="${id}_see" class="tps"></div></div>${o.tip?`<div class="tipline">${o.tip}</div>`:''}</div>`}
+function tplSeeDraw(id){const e=$('#'+id+'_see');if(e&&TPL[id])e.innerHTML=tplSee(id)}
+const ruTplState=(id,own)=>own?`<a class="lnk" onclick="ruTplReset('${id}')">恢复默认</a>`:'';
+/* 现在的整份模板；和默认写法一样就是空的 */
+const tplVal=id=>{const t=$('#'+id),c=TPL[id];if(!t)return c.tpl;const v=t.value.trim()||c.way==='say'?tplJoin(c.way,t.value):'';return v===tplDef(c.kind).trim()?'':v};
+/* 换一种：写过的话留着，换回来还在 */
+function tplWayTo(id,w){const c=TPL[id];if(w===c.way)return;const now=tplVal(id),said=now.replace(/\{(原文|表格)\}/g,'').trim(),key=c.key||id;if(said)TPL_WORDS[key]=said;const words=said||(c.way==='only'?TPL_WORDS[key]:'')||'';
+  c.pick({quote:w==='quote',tpl:w==='only'?TPL_ORIG:w==='quote'?words:words?words+'\n'+TPL_ORIG:''})}
+function ruTplIn(id){const v=tplVal(id);$('#'+id).rows=tplRows($('#'+id).value);$('#'+id+'_st').innerHTML=ruTplState(id,!!v);tplSeeDraw(id);if(TPL[id].input)TPL[id].input(v)}
 function ruTplDone(id){if(TPL[id].done)TPL[id].done(tplVal(id))}
-function ruTplPut(id,v){const t=$('#'+id),old=t.value;t.value=v;ruTplIn(id);ruTplDone(id);return old}
+function ruTplPut(id,v){const t=$('#'+id),old=t.value;t.value=tplHead(TPL[id].way,v);ruTplIn(id);ruTplDone(id);return old}
 function ruTplReset(id){const old=ruTplPut(id,tplDef(TPL[id].kind));if(!TPL[id].done)toastBack('已恢复默认写法',()=>{if($('#'+id))ruTplPut(id,old)})}
-async function ruTplAi(id){const b=$('#'+id+'_go'),h=b.innerHTML,i=$('#'+id+'_ai'),t=$('#'+id),was=t.value;b.disabled=true;b.innerHTML='<span class="spinner sm"></span>正在写…';
-  const r=await post('/api/rules',{op:'tpl',text:i.value,tpl:was,kind:TPL[id].kind,learn:TPL[id].learn?TPL[id].learn():[]});if($('#'+id)!==t)return;b.disabled=false;b.innerHTML=h;
+async function ruTplAi(id){const b=$('#'+id+'_go'),h=b.innerHTML,i=$('#'+id+'_ai'),t=$('#'+id),was=t.value,way=TPL[id].way;b.disabled=true;b.innerHTML='<span class="spinner sm"></span>正在写…';
+  const r=await post('/api/rules',{op:'tpl',text:i.value,tpl:tplJoin(way,was),kind:TPL[id].kind,learn:TPL[id].learn?TPL[id].learn():[]});if($('#'+id)!==t)return;b.disabled=false;b.innerHTML=h;
   if(!r.ok)return toast(r.error,6000);if(t.value!==was)return toast('你刚才又改了内容，没有覆盖。要用 AI 的写法就再点一次',5000);
-  ruTplPut(id,r.result.tpl);i.value='';if(!TPL[id].done)toastBack((r.result.say||'已改好')+(r.result.lost.length?'。没有放原文，对方会看不到原邮件写了什么':''),()=>{if($('#'+id)===t)ruTplPut(id,was)},9000)}
+  ruTplPut(id,r.result.tpl);i.value='';if(!TPL[id].done)toastBack((r.result.say||'已改好')+(r.result.lost.length&&way==='say'?'。原文照样放在后面':''),()=>{if($('#'+id)===t)ruTplPut(id,was)},9000)}
 function ruSlot(id,k){const t=$('#'+id),s=t.selectionStart,v='{'+k+'}';t.value=t.value.slice(0,s)+v+t.value.slice(t.selectionEnd);t.focus();t.selectionStart=t.selectionEnd=s+v.length;ruTplIn(id)}
-const ruKindHtml=(q,fn)=>`<div class="seg" role="group" aria-label="转发方式"><button type="button" class="${q?'':'on'}" aria-pressed="${!q}" onclick="${fn}(false)">不带原邮件</button><button type="button" class="${q?'on':''}" aria-pressed="${!!q}" onclick="${fn}(true)">带原邮件</button></div>`;
 /* 这条写的是哪种邮件：只有拆开的用 split；有整封转发的看带不带原邮件 */
 const wrKind=(does,quote)=>does.some(d=>d==='forward'||d==='each')?quote?'quote':'relay':'split';
 function ruMail(x){const does=x.topic?x.cases.length?x.cases.map(c=>c.do||'forward'):['each']:[x.action==='split'?'split':'forward'],kind=wrKind(does,x.quote),fw=kind!=='split';if(!does.some(d=>['forward','each','split'].includes(d)))return '';
-  return `<div class="rumail">${fw?`<div class="rumr"><b>原邮件</b>${ruKindHtml(x.quote,'ruQuote')}<small>${x.quote?'对方能看到原邮件是谁发的、发给了谁，和以前的往来':'对方只看到正文，原文里的表格格式不变'}</small></div>`:''}
-    <details ${RU.tplShut?'':'open'} ontoggle="RU.tplShut=!this.open"><summary><b>邮件怎么写</b></summary>${ruTplForm('ru_tpl',kind,x.tpl,{done:v=>{const y=ruCur();if(y&&y.id===x.id&&v!==(y.tpl||''))ruMailSave({tpl:v},{tpl:y.tpl||''})},learn:()=>x.learn.map(l=>l.id),tip:'改完自动保存'+(fw&&does.includes('split')?'。拆开的那几份看不到 {原文}，会用拆分的默认写法':'')})}</details></div>`}
+  const h=RU.hist[x.id],g=((h&&h.plan&&h.plan.groups)||[]).find(y=>!y.off&&(y.to_e||[]).length)||{},m=(x.learn||[])[0]||(h&&h.mails||[])[0]||{};
+  return `<div class="rumail"><b class="rumh">邮件写什么</b>${ruTplForm('ru_tpl',kind,x.tpl,{key:x.id,see:{to:x.action==='forward_to'?x.to:g.to_e,group:g.name,subject:m.subject,from:x.who},pick:v=>ruMailSave(v,{quote:!!x.quote,tpl:x.tpl||''}),done:v=>{const y=ruCur();if(y&&y.id===x.id&&v!==(y.tpl||''))ruMailSave({tpl:v},{tpl:y.tpl||''})},learn:()=>x.learn.map(l=>l.id),tip:tplMix(fw,does)})}</div>`}
+const tplMix=(fw,does)=>fw&&does.includes('split')?'拆开发的那几份不放原文，里面有别人的数据，只写要对方做什么':'';
 async function ruMailSave(b,back){const x=ruCur();if(!x)return;const id=x.id,r=await ruOp({op:'mail',id,...b});if(!r)return;if(r.result.send_off||!back)return ruSaved(r);toastBack('已保存',()=>ruOp({op:'mail',id,...back}))}
-const ruQuote=q=>{const x=ruCur();if(x&&!!x.quote!==q)ruMailSave({quote:q},{quote:!q})};
 /* 在流程表里直接改某一份发给谁：和写邮件一样按姓名挑人，挑完就存，点别处收起；拆分的只对这条自动化生效，不动联系人里的分组 */
 function ruRouteForm(x,g,i,whole){
   return `<div class="augr auedr"><b>${esc(g.name)}</b><div>${rcpHtml('rt_to')}</div><div>${rcpHtml('rt_cc')}</div>
@@ -4188,7 +4232,7 @@ function ruPaint(){const el=$('#auDtl');if(!el)return;if(rgCur()){const n=($('#r
   el.innerHTML=ruDetail();mountRecips(el);if($('#ruEd'))rnDraw()}
 function ruRoute(i,f){RU.rt=i;if(i!=null){const c=ruNow(ruCur(),ruRow());RU.rf={to:[...c.to],cc:[...c.cc]}}ruPaint();const t=i!=null&&document.querySelector(`.rcp[data-key="rt_${f||'to'}"] input`);if(t)t.focus()}
 function ruRouteBase(){const g=ruRow();RU.rf={to:[...g.base_to],cc:[...g.base_cc]};$('#rt_off').checked=false;mountRecips($('.auedr'));ruRtSave()}
-const ruEq=(a,b)=>{const n=l=>[...new Set((l||[]).map(e=>String(e).trim().toLowerCase()))].sort().join();return n(a)===n(b)};
+const ruEq=(a,b)=>{const n=l=>[...new Set((l||[]).map(e=>String(e).trim().toLowerCase()))].join();return n(a)===n(b)};      // 顺序不一样也算改了
 /* 一次改动存一次，按先后排队；每次都能撤销。收件人删空了先不存，等选了人再说 */
 let RT_Q=Promise.resolve();
 function ruRtSave(){const x=ruCur();if(!x||RU.rt==null)return;const g=ruRow(),whole=x.action==='forward_to',off=!!($('#rt_off')||{}).checked,to=[...RU.rf.to],cc=RU.rf.cc.filter(e=>!to.includes(e)),st=$('#rt_st');
@@ -4200,7 +4244,8 @@ function ruRtSave(){const x=ruCur();if(!x||RU.rt==null)return;const g=ruRow(),wh
 async function ruRtPost(id,g,whole,v){const x=RU.items.find(y=>y.id===id);if(!x)return null;const keep=x.send&&!v.off?{to:v.to,cc:v.cc}:undefined,reset=!whole&&!v.off&&(v.own===false||ruEq(v.to,g.base_to)&&ruEq(v.cc,g.base_cc));
   const r=await post('/api/rules',{op:'route',id,group:whole?'整封':g.key||g.name,to:v.to,cc:v.cc,off:v.off,reset,keep});if(!r.ok){toast('没有保存：'+r.error,6000);return null}
   const nm=l=>l.map(e=>nameOf(e)||e);if(!whole)Object.assign(g,{to_e:v.off?g.to_e:v.to,cc_e:v.off?g.cc_e:v.cc,to:v.off?g.to:nm(v.to),cc:v.off?g.cc:nm(v.cc),off:v.off,own:!reset});
-  RU.items=r.rules.items;const p=RU.hist[id]&&RU.hist[id].plan;if(whole&&p&&p.groups[0])Object.assign(p.groups[0],{to:nm(v.to),cc:nm(v.cc)});return r}
+  RU.items=r.rules.items;const p=RU.hist[id]&&RU.hist[id].plan;if(whole&&p&&p.groups[0])Object.assign(p.groups[0],{to:nm(v.to),cc:nm(v.cc)});
+  const s=TPL.ru_tpl&&TPL.ru_tpl.key===id&&TPL.ru_tpl.see;if(s&&!v.off&&(whole||s.group===g.name)){s.to=v.to;tplSeeDraw('ru_tpl')}return r}
 /* 收起：还没点选的字先收进来；人删空了就回到原来的 */
 function ruRtClose(){if(RU.rt==null)return true;const el=$('.auedr');if(el&&!($('#rt_off')||{}).checked){const n=RU.rf.to.length+RU.rf.cc.length;if(!rcpDone('rt_to','rt_cc'))return false;if(RU.rf.to.length+RU.rf.cc.length!==n)ruRtSave();if(!RU.rf.to.length)toast('收件人没有改，至少要留一个')}
   RU.rt=null;RT_Q.then(()=>{if(view==='rules'&&RU.rt==null)rulesDraw(RU)});return true}
@@ -4240,7 +4285,7 @@ function ruDetail(){const x=ruCur();if(x&&x.topic&&RN&&RN.edit===x.id)return '<d
    ${pend.length?`<div class="ausec autop"><div class="auhh">等你发送<em>${pend.length} 封草稿</em><span class="sp"></span>${D.allow_send?`<button class="btn sm pri" onclick='ruSend(${esc(JSON.stringify(pend.map(d=>d.id)))})'>${ic('send')}一键发送</button>`:`<a class="lnk" onclick="goSet('安全')">开启发送</a>`}</div>
      <div class="auhl">${[...new Set(pend.map(d=>d.mid))].map(mid=>{const ds=pend.filter(d=>d.mid===mid);return `<div class="audm"><a class="lnk" onclick="openWork(${jsArg(mid)},'split')">${esc(cut(ds[0].subject,40))}</a> · <span>${fmtTime(ds[0].mtime)}</span>${ds.length>1?`<span class="sp"></span><button class="btn sm" onclick="offDrop(${esc(JSON.stringify(ds.map(d=>d.id)))},this)">这 ${ds.length} 封都不发了</button>`:''}</div>${autoNote(ds[0].note,mid,h.mails.some(m=>m.id===mid&&m.drafts.some(d=>d.sent)))}${ds.map(d=>draft(d,mid)).join('')}`}).join('')}</div></div>`:''}
    ${h?ruFlow(x,h,pend):wait}
-   ${x.topic&&x.learn.length?`<div class="aukn">${knowHtml(x.facts||[],x.found||[],`<details><summary>照着这 ${x.learn.length} 封学的</summary>${x.learn.map(l=>`<div class="aukl"><span>${esc(l.subject)}</span><small>${esc((l.did||[]).join('；')||'没有处理记录')}</small></div>`).join('')}</details>`)}</div>`:''}
+   ${x.topic&&x.learn.length?`<details class="aukn"><summary>AI 照着 ${x.learn.length} 封以前的邮件学的，点开看学到了什么</summary>${knowHtml(x.facts||[],x.found||[],x.learn.map(l=>`<div class="aukl"><span>${esc(l.subject)}</span><small>${esc((l.did||[]).join('；')||'没有处理记录')}</small></div>`).join(''))}</details>`:''}
    ${h?dfRule(h,x):''}
    ${stat}
    ${x.sg?`<div class="aubtn" style="padding:4px 18px 12px"><button class="btn pri" onclick="ruAcceptEdit('${x.sid}')">设为自动</button><button class="btn ghost" onclick="ruOp({op:'ignore',sid:'${x.sid}'})">忽略</button></div>`:''}
@@ -4358,6 +4403,12 @@ function rnBack(){RN=rnLoad('')||rnBlank();RN_PAST=RN_LIKE=null;ruPaint();rnDraw
 function rnNew(){rnBack();$('#ruTop').scrollIntoView({block:'start'});const t=$('#rn_t');if(t)t.focus({preventScroll:true})}
 function rnQuit(){const old=rnDirty()&&JSON.stringify(RN),id=RN.edit;rnDrop();rnBack();if(old)toastBack('没有保存，还是原来的样子',()=>{if(view!=='rules'||!RU.items.some(x=>x.id===id))return;RN=JSON.parse(old);RU.sel=id;rnKeep();rulesDraw(RU)})}
 function rnForget(id){try{localStorage.removeItem(rnKey(id))}catch(e){}ruPaint()}
+/* 对话框里说了「以后这类都自动转给谁」：原话和这封邮件带到新建自动化，AI 马上整理好，看过再保存 */
+const ruleBtn=(h,mid)=>h.rule?`<div class="acts2"><button class="btn sm pri" onclick="rnFromChat(${jsArg(h.rule)},${jsArg(String(mid||''))})">${ic('zap')}设成自动化</button></div>`:'';
+async function rnFromChat(text,mid){const r=mid?await post('/api/rules',{op:'past_one',id:mid}):null,was=RN&&!RN.edit?RN:rnLoad(''),old=was&&(was.text||was.form||was.learn.length)&&was.text!==text?JSON.stringify(was):'';
+  RN={...rnBlank(),text};RN_PAST=RN_LIKE=null;RG.open=false;if(RU)ruPaint();if(r&&r.ok)rnTake([r.result]);rnKeep();const el=$('#ruTop');if(el)el.innerHTML='';go('rules');rnDraw();const n=RN;
+  if(old)toastBack('原来没写完的那条先换下来了',()=>{if(RN!==n)return;RN=JSON.parse(old);rnKeep();rnDraw()});
+  for(let i=0;i<100&&!RU;i++)await new Promise(z=>setTimeout(z,100));if(RN===n&&D.ai_enabled&&$('#rn_go'))rnAi()}
 /* 从一封邮件过来：这件事以后都这样处理 */
 async function rnFromMail(mid){const r=await post('/api/rules',{op:'past_one',id:mid});if(!r.ok)return toast(r.error,5000);const x=r.result;if(!RN||RN.edit){RN=rnLoad('')||rnBlank();if(RU)ruPaint()}RN_PAST=null;RN_LIKE=null;
   if(!RN.learn.some(y=>y.id===x.id))rnTake([x]);rnKeep();const el=$('#ruTop');if(el)el.innerHTML='';go('rules');rnDraw()}      // 这一页之前打开过的话，要重新画一遍才看得到刚加的例子
@@ -4416,7 +4467,7 @@ async function rnAi(fresh){const n=RN;if(!n.text.trim()&&!n.learn.length)return 
   if(RN!==n)return;if(!r.ok){n.ai={...(before?{text:before}:{}),err:r.error,of};rnKeep();return rnAir()}
   if(r.result.only_send!=null){const on=r.result.only_send,had=!!n.form.send;n.form.send=on;n.ai={of,text:n.text.trim(),say:on?'写好以后自动发送':'写好以后先放草稿箱',missing:[],found:[],diff:had===on?[]:[rnSendT(on)],topic:true};rnKeep();rnDraw();const s=$('#rn_send');if(s)s.scrollIntoView({block:'center'});return}
   const x=r.result;n.ai={of,text:n.text.trim(),say:x.say,unsure:x.unsure,missing:x.missing,n:x.n,example:x.example,topic:x.topic,learned:x.learned,found:x.found||[],diff:[]};const ks=n.learn.map(x=>x.id).join();if(n.learn.length&&n.ai.found.length&&n.foundOf!==ks){n.found=n.ai.found;n.foundOf=ks}      // 例子没变就不换：你去掉过的不会又冒出来
-  const send=x.send==null?!!(f&&f.send):x.send;n.form=x.topic?rnForm({send,none:!x.only.length,about:x.about,cases:x.only.map(c=>rnCase(c)),quote:x.quote,tpl:f?f.tpl:''}):rnForm({send,mode:'subject',s:x.sender?[x.sender]:[],k:x.keyword,a:x.action,to:x.to,cc:x.cc,quote:x.quote,tpl:f?f.tpl:''});n.ai.diff=was?rnDiff(JSON.parse(was).form,n.form):[];rnDraw();if(x.topic&&!n.ai.missing.length)rnTry(true);
+  const send=x.send==null?!!(f&&f.send):x.send;n.form=x.topic?rnForm({send,none:!x.only.length,about:x.about,cases:x.only.map(c=>rnCase(c)),quote:x.quote,tpl:x.tpl||(f?f.tpl:'')}):rnForm({send,mode:'subject',s:x.sender?[x.sender]:[],k:x.keyword,a:x.action,to:x.to,cc:x.cc,quote:x.quote,tpl:x.tpl||(f?f.tpl:'')});n.ai.diff=was?rnDiff(JSON.parse(was).form,n.form):[];rnDraw();if(x.topic&&!n.ai.missing.length)rnTry(true);
   if(was)toastBack('已更新下面的内容',()=>{if(RN!==n)return;RN={...JSON.parse(was),text:n.text,learn:n.learn};rnKeep();rnDraw()})}
 const rnSendT=on=>`写好以后：改成${on?'自动发送':'先放草稿箱'}`;
 /* AI 改完以后，和改之前比一比：哪一处变了，一条一句。没让它改的地方变了，一眼就看得到 */
@@ -4426,7 +4477,7 @@ function rnDiff(a,b){if(!a||a.mode!==b.mode||a.mode!=='cases')return [];const ou
     if(o.when!==c.when)out.push(`${t}什么邮件：改成「${c.when||'不限'}」`);two(`${t}谁发来的`,o.from,c.from);if(o.do!==c.do)out.push(`${t}怎么处理：改成「${lab(c.do)}」`);
     if(rnBy(c))two(`${t}${c.do==='split'?'拆给':'转给'}`,rnBy(o)?o.groups||all:c.groups||all,c.groups||all);if(c.do==='forward'){two(`${t}收件人`,o.to,c.to);two(`${t}抄送`,o.cc,c.cc)}
     if(rnWr(c)&&(o.ask||'')!==c.ask)out.push(c.ask?`${t}特殊要求：改成「${c.ask}」`:`${t}去掉了特殊要求`);['star','reply'].forEach(k=>{const w={star:'标为重点',reply:'给发件人写回复'}[k];if(c.also.includes(k)&&!(o.also||[]).includes(k))out.push(`${t}同时${w}`);if(!c.also.includes(k)&&(o.also||[]).includes(k))out.push(`${t}不再${w}`)})});
-  left.forEach(o=>out.push(`去掉了「${o.name}」`));if(!!a.quote!==!!b.quote)out.push(b.quote?'带上原邮件':'不带原邮件');if(!!a.send!==!!b.send)out.push(rnSendT(b.send));return out}
+  left.forEach(o=>out.push(`去掉了「${o.name}」`));if((a.tpl||'')!==(b.tpl||'')&&b.tpl===TPL_ORIG)out.push('邮件写什么：只放原文');else if(!!a.quote!==!!b.quote)out.push(b.quote?'带上原邮件':'不带原邮件');if(!!a.send!==!!b.send)out.push(rnSendT(b.send));return out}
 /* AI 的理解，和它认不出的人：点一下就补好，不用重写 */
 function rnAir(){const el=$('#rn_air'),a=RN.ai;if(!el)return;if(!a){el.innerHTML='';return}
   const where=w=>{const [n,k]=String(w).split('|');return n==='s'?'发件人':n==='to'?'转发给':n==='cc'?'抄送':`「${n}」${k==='cc'?'的抄送':k==='from'?'的发件人':'发给'}`};
@@ -4439,25 +4490,29 @@ function rnWho(i,j){const m=RN.ai.missing[i],c=m.cands[j],f=RN.form,[n,k]=String
   RN.ai.missing.splice(i,1);rnDraw()}
 function rnSet(k,v){RN.form[k]=v;rnTried();rnKeep()}
 function rnC(i,k,v){RN.form.cases[i][k]=v;rnTried();rnKeep()}
-function rnFormDraw(){const el=$('#rn_form'),f=RN.form;if(!el)return;if(!f){el.innerHTML='';return}const gs=(RU&&RU.groups)||[],known=n=>gs.find(g=>g.name===n.trim());
-  const seg=`<div class="seg" role="group" aria-label="怎么认邮件"><button type="button" class="${f.mode==='cases'?'on':''}" aria-pressed="${f.mode==='cases'}" onclick="rnSet('mode','cases');rnFormDraw()">AI 看懂内容来认</button><button type="button" class="${f.mode==='subject'?'on':''}" aria-pressed="${f.mode==='subject'}" onclick="rnSet('mode','subject');rnFormDraw()">按主题里的字来认</button></div>`;
+/* 少用的几项收在一起；填过的就一直开着，不会漏看 */
+const RN_MORE={},rnMoreOn=c=>c.from.length||c.ask||c.also.length?RN_MORE[c.name]!==false:!!RN_MORE[c.name];
+const rnMoreT=c=>{const on=[c.from.length&&'限定了谁发来的',rnWr(c)&&c.ask&&'有特殊要求',rnWr(c)&&c.also.length&&'同时还做别的'].filter(Boolean);return on.length?`更多设置<small>${on.join('、')}</small>`:`更多设置<small>${rnWr(c)?'限定谁发来的、特殊要求、标为重点':'限定谁发来的'}</small>`};
+const rnSee=f=>{const c=f.cases.find(y=>rnWr(y)&&y.do!=='reply')||{},gs=(RU&&RU.groups)||[],g=rnBy(c)?gs.find(y=>!c.groups||c.groups.includes(y.name)):gs.find(y=>y.name===c.name),m=RN.learn[0]||{};return {to:f.mode==='subject'?f.to:c.to&&c.to.length?c.to:g&&g.to,group:g&&g.name,subject:m.subject,from:nameOf((f.mode==='subject'?f.s:c.from||[])[0]||'')}};
+function rnFormDraw(){const el=$('#rn_form'),f=RN.form;if(!el)return;if(!f||!RU){el.innerHTML='';return}const gs=RU.groups||[],known=n=>gs.find(g=>g.name===n.trim());
+  const seg=f.mode==='cases'?`<a class="lnk" onclick="rnSet('mode','subject');rnFormDraw()">改成按主题里的字来认</a>`:`<a class="lnk" onclick="rnSet('mode','cases');rnFormDraw()">改成让 AI 看懂内容来认</a>`;
   const kase=(c,i)=>{const g=known(c.name),fw=c.do==='forward';return `<div class="rnc"><div class="rnc0"><input list="rn_gs" value="${esc(c.name)}" aria-label="情况的名字" placeholder="起个名字，或选一个分组" oninput="rnC(${i},'name',this.value)" onchange="rnFormDraw()"><button class="ibtn" onclick="rnDelCase(${i})" aria-label="删掉这种情况" title="删掉这种情况">×</button></div>
       <div class="rncg"><label>什么邮件</label><textarea rows="${c.when.length>40?2:1}" placeholder="${g||rnBy(c)?'不写就是：和这些分组有关的':'比如：讲报价、问价格的'}" oninput="rnC(${i},'when',this.value)">${esc(c.when)}</textarea>
-      <label>谁发来的</label><div>${rcpHtml(`rn_${i}_from`)}</div>
       <label>怎么处理</label><select onchange="rnC(${i},'do',this.value);rnFormDraw()">${RN_DO.map(([k,l])=>`<option value="${k}" ${c.do===k?'selected':''}>${l}</option>`).join('')}</select>
       ${rnBy(c)?`<label>${c.do==='split'?'拆给':'转给'}</label><div>${rnGHtml(c,i)}</div>`:''}
       ${fw?`<label>发给</label><div>${rcpHtml(`rn_${i}_to`)}</div><label>抄送</label><div>${rcpHtml(`rn_${i}_cc`)}</div>`:''}
+</div><details class="rncm" ${rnMoreOn(c)?'open':''} ontoggle="RN_MORE[${jsArg(c.name)}]=this.open"><summary>${rnMoreT(c)}</summary><div class="rncg"><label>谁发来的</label><div>${rcpHtml(`rn_${i}_from`)}</div>
       ${rnWr(c)?`<label>特殊要求</label><div><textarea rows="${c.ask.length>40?2:1}" maxlength="300" aria-label="特殊要求" placeholder="${RN_ASK[c.do]||RN_ASK.each}" oninput="rnC(${i},'ask',this.value)">${esc(c.ask)}</textarea></div>
-      <label>同时</label><div class="rnal"><label class="ck"><input type="checkbox" ${c.also.includes('star')?'checked':''} onchange="rnAlso(${i},'star',this.checked)">标为重点</label>${c.do==='reply'?'':`<label class="ck"><input type="checkbox" ${c.also.includes('reply')?'checked':''} onchange="rnAlso(${i},'reply',this.checked)">给发件人写封回复</label>`}</div>`:''}</div></div>`};
+      <label>同时</label><div class="rnal"><label class="ck"><input type="checkbox" ${c.also.includes('star')?'checked':''} onchange="rnAlso(${i},'star',this.checked)">标为重点</label>${c.do==='reply'?'':`<label class="ck"><input type="checkbox" ${c.also.includes('reply')?'checked':''} onchange="rnAlso(${i},'reply',this.checked)">给发件人写封回复</label>`}</div>`:''}</div></details></div>`};
   const fw=f.mode==='cases'?f.cases.some(c=>c.do==='forward'||c.do==='each'):f.a==='forward_to',wr=fw||f.mode==='subject'&&f.a==='split'||f.mode==='cases'&&f.cases.some(c=>c.do==='split'),does=f.mode==='cases'?f.cases.map(c=>c.do):[f.a==='split'?'split':'forward'],kind=wrKind(does,f.quote);
-  el.innerHTML=`<div class="rnf aunew">${seg}
+  el.innerHTML=`<div class="rnf aunew">
     ${f.mode==='cases'?`${f.cases.length?`<div class="rncs">${f.cases.map(kase).join('')}</div>`:'<div class="rnall">还没有写什么邮件要处理。点「加一种情况」，或者在上面跟 AI 说</div>'}
       <datalist id="rn_gs">${gs.map(g=>`<option value="${esc(g.name)}">`).join('')}</datalist>
-      <div class="rnadd"><button class="btn sm" onclick="RN.form.cases.push(rnCase());rnTried();rnKeep();rnFormDraw()">${ic('plus')}加一种情况</button>${f.about?`<label>只管这类事<input value="${esc(f.about)}" placeholder="不限" oninput="rnSet('about',this.value)"></label>`:''}</div>`
+      <div class="rnadd"><button class="btn sm" onclick="RN.form.cases.push(rnCase());rnTried();rnKeep();rnFormDraw()">${ic('plus')}加一种情况</button>${f.about?`<label>只管这类事<input value="${esc(f.about)}" placeholder="不限" oninput="rnSet('about',this.value)"></label>`:''}<span class="sp"></span>${seg}</div>`
     :`<div class="rncg"><label>谁发来的</label><div>${rcpHtml('rn_s')}</div><label>主题里有</label><input value="${esc(f.k)}" placeholder="比如：周报数据（日期、编号不用写）" oninput="rnSet('k',this.value)">
       <label>怎么处理</label><div><select onchange="rnSet('a',this.value);rnFormDraw()">${RU_ACTS.map(([k,l])=>`<option value="${k}" ${f.a===k?'selected':''}>${l}</option>`).join('')}</select>${f.a==='split'?`<div class="tipline">${RU_TIP}</div>`:''}</div>
-      ${fw?`<label>转发给</label><div>${rcpHtml('rn_to')}</div><label>抄送</label><div>${rcpHtml('rn_cc')}</div>`:''}</div>`}
-    ${wr?`<details class="rnmore" ${RN.shut?'':'open'} ontoggle="RN.shut=!this.open"><summary>邮件怎么写</summary>${fw?`<div class="rnkd2" id="rn_kind">${ruKindHtml(f.quote,'rnKind')}</div>`:''}${ruTplForm('rn_tpl',kind,f.tpl,{input:v=>rnSet('tpl',v),learn:()=>RN.learn.map(x=>x.id),tip:fw&&does.includes('split')?'拆开的那几份看不到 {原文}，会用拆分的默认写法':''})}</details>`:''}
+      ${fw?`<label>转发给</label><div>${rcpHtml('rn_to')}</div><label>抄送</label><div>${rcpHtml('rn_cc')}</div>`:''}</div><div class="rnadd">${seg}</div>`}
+    ${wr?`<div class="rnw2"><b class="rumh">邮件写什么</b>${ruTplForm('rn_tpl',kind,f.tpl,{key:RN.edit||'new',see:rnSee(f),pick:rnWay,input:v=>rnSet('tpl',v),learn:()=>RN.learn.map(x=>x.id),tip:tplMix(fw,does)})}</div>`:''}
     ${wr?rnSendHtml(f):''}
     <div class="rnb"><button class="btn pri" id="rn_save" onclick="rnSave()">${RN.edit?'保存修改':'保存'}</button>${f.mode==='cases'?`<button class="btn" id="rn_tryb" onclick="rnTry()">拿以前的邮件试一下</button>`:''}<span class="tipline">${!wr&&f.mode==='cases'&&f.cases.some(c=>c.do==='reply')?'写好的回复先放草稿箱，你看过再发':''}</span></div></div>`;
   const on=(k,o,p,label,ph,x={})=>RCP[k]={get:()=>o[p],set:l=>{const more=l.length>o[p].length,a=RN.ai&&RN.ai.missing||[],w=o.name===undefined?p:p==='to'?o.name:`${o.name}|${p}`,j=more?a.findIndex(m=>m.as===w):-1;o[p]=l;if(j>=0){a.splice(j,1);rnAir()}rnKeep()},label,ph,ext:p!=='from'&&p!=='s',...x};
@@ -4470,7 +4525,7 @@ const rnSendHtml=f=>{const no=f.mode==='subject'&&!f.s.length,on=!!f.send&&!no,r
 function rnKeepSend(v){RN.form.send=v;rnKeep();rnFormDraw()}
 const RN_ASK={split:'选填，例外都写这里。比如：没有数据的不用发；金额超过 10 万的先别写，提醒我',each:'选填，例外都写这里。比如：不带附件只发正文；语气客气点，请对方周五前回',forward:'选填，例外都写这里。比如：提到合同的多抄送李工；金额超过 10 万的先别写，提醒我',reply:'选填，回什么、例外都写这里。比如：说收到了，三天内给答复'};
 function rnAlso(i,k,on){const c=RN.form.cases[i];rnC(i,'also',on?[...c.also,k]:c.also.filter(x=>x!==k))}
-function rnKind(q){rnSet('quote',q);rnFormDraw()}
+function rnWay(v){rnSet('quote',v.quote);rnSet('tpl',v.tpl);rnFormDraw()}
 const rnTaken=()=>rcpDone(...[...document.querySelectorAll('#rn_form .rcp')].map(e=>e.dataset.key));
 function rnDelCase(i){const f=RN.form,old=JSON.stringify(f.cases);f.cases.splice(i,1);f.none=!f.cases.length;rnTried();rnKeep();rnFormDraw();toastBack('已去掉这种情况',()=>{if(RN.form!==f)return;f.cases=JSON.parse(old);f.none=false;rnKeep();rnFormDraw()})}
 /* 试一下：先拿挑来学的那几封，再看最近收到的。每封写清楚给谁、带什么。改过内容，上一次的结果就不算数了 */

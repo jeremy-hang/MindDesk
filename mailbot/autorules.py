@@ -219,6 +219,42 @@ _AI_MATCH = """下面是用户设的几条邮件自动化，每条管「某个�
 只回 JSON：{{"hits": [{{"i": 序号, "rule": "编号", "why": "15 字内说明为什么是同一类"}}]}}，没有就 {{"hits": []}}"""
 
 
+# 在回复、转发、拆分、助理这些对话框里说「以后这类都自动转给谁」：那里只能写这一封，要给一个「设成自动化」的按钮，把原话带过去
+_ALWAYS = re.compile(r"(设|做|加|建|弄|存|改|变|搞)[^，。；\n]{0,8}自动化|(这类|这种|此类|同类|类似|以后|今后|往后|每次|每封|凡是|只要|每周|每月|每天)[^。；\n]{0,24}(自动|都(要|直接|帮我|给我)?(转|发给|抄送|拆|回复))|自动(帮我|给我)?(转发|转给|发给|拆分|抄送)")
+_NOT_ALWAYS = re.compile(r"^\s*(请|帮我|麻烦)*(回复|回信|告诉|跟他说|跟她说)|(不要|不用|别|取消|关掉|停掉|停止|无需)[^，。；\n]{0,8}自动|自动(回复|化)?(是|怎么|为什么|吗|能不能)")
+_BARE = re.compile(r"^\s*(请|帮我|把|将|给)*(这个|这类|这种|这封|它|这件事)?(邮件|事)?(也|都)?(设|做|加|建|弄|存|改|变|搞)(置|定)?(成|为|个|一条|一个|到)*自动化[吧。！!\s]*$")
+OFFER = "要以后收到这类邮件都自动这样处理，点下面的「设成自动化」，看过再保存"
+OFFER_HINT = """
+
+他说以后这类邮件都自动转发、拆分、回复，或者要设成自动化时：你在这里只写好眼前这一封。自动化由 MindDesk 自己做，界面会在你的回答下面放一个「设成自动化」按钮。所以 say 里不要说已经设好，也不要叫他去邮箱里设置规则。"""
+
+
+def wants(text):
+    """他这句话是不是想让以后的邮件也自动这样处理。"""
+    return bool(_ALWAYS.search(str(text or "")) and not _NOT_ALWAYS.search(str(text or "")))
+
+
+def _words(history):
+    """带到「新建自动化」里的原话：只说了「设成自动化」的，连上一句一起带。"""
+    said = [str(h.get("content") or "").strip() for h in history or [] if h.get("role") == "user"]
+    return "；".join(x for x in (said[-2:] if said and _BARE.match(said[-1]) else said[-1:]) if x)[:TEXT_MAX]
+
+
+def bare(history):
+    """只说了「把这个设成自动化」，没要改眼前这一封：不用问 AI，草稿也不动。"""
+    last = next((str(h.get("content") or "") for h in reversed(history or []) if h.get("role") == "user"), "")
+    return bool(_BARE.match(last))
+
+
+def offer(res, history, key="say"):
+    """对话框的回答里带上「设成自动化」。AI 说的「要去邮箱设置里配置」这类话不对，去掉。"""
+    last = next((str(h.get("content") or "") for h in reversed(history or []) if h.get("role") == "user"), "")
+    if not wants(last):
+        return res
+    own = [x.strip() for x in re.split(r"[；;。\n]", str(res.get(key) or "")) if x.strip() and not re.search(r"自动|规则|邮箱设置|配置", x)]
+    return dict(res, rule=_words(history), **{key: "。".join(own + [OFFER]) + "。"})
+
+
 def _apart(msgs, ids):
     """这几封里，同一个人以前就发过同名的、当时没归哪几条自动化：{邮件编号: 不归的自动化}。那是另一类邮件，不用再问 AI。
     你当时自己拆开发出去的不算：说明这种就是要拆的，照样让 AI 看。"""
@@ -1070,6 +1106,16 @@ def said_send(said, ai=None):
     return True if ai is True and re.search(r"自动发|直接发", said) else None
 
 
+_ORIG = re.compile(r"(?:(?:正文|内容|邮件内容|邮件)(?:里|就)?)?(?:只|直接|就|光|仅|原样|照样|照着)*(?:要|用|放|发|贴|写|转发|转|附|照搬)(?:上|成|出|出去)?(?:原邮件的|邮件的|他的|对方的)?原文(?:就行|就好|即可|就可以|就可以了|过去|给他们|给他)?|原文(?:直接|原样|照样|照)*(?:放|发|转|贴|照搬|搬)(?:过去|上去|进去|出去|上)?(?:就行|就好|即可)?|原封不动(?:地)?(?:转|发)?(?:过去|出去)?")
+_ORIG_NO = re.compile(r"(?:不|别|无需|没)(?:要|用|再|必|需要)*(?:直接|只)*(?:放|发|贴|写|转发|转|附|用|带)*(?:上)?原文|(?:前面|开头|上面|后面|再)(?:要|再)?(?:加|写|说)|原文(?:里|中)(?:的|有|写|没)")
+
+
+def said_write(said):
+    """他说了「直接放原文」：邮件里只放原文，不加别的话。没说、说了不放、还要另外加话的，都是 None（写法不动）。"""
+    said = str(said or "")
+    return "{原文}" if _ORIG.search(said) and not _ORIG_NO.search(said) else None
+
+
 def only_send(said):
     """整句话说的就是要不要自动发送，没有别的要改：不用问 AI。"""
     v = said_send(said)
@@ -1217,6 +1263,11 @@ def ai_draft(text, learn_ids=None, base=None, before=""):
         if fam and len(learn.subject_key(fam["kw"])) >= len(learn.subject_key(kw)) // 2:
             kw = fam["kw"]
     h = history(None, sender, kw, limit=60) if learn.subject_key(kw) else []
+    write = said_write(said) if (any(c["do"] in ("forward", "each") for c in only) if topic else action == "forward_to") else None
+    if write:                                                   # 已经照着设好了：不再当成特殊要求，免得每封都让 AI 改一遍正文
+        for c in only:
+            if c.get("ask"):
+                c["ask"] = "；".join(x for x in re.split(r"[；;。\n]+", c["ask"]) if x.strip() and not (said_write(x) and len(_ORIG.sub("", x).strip(" ，,、")) < 5))
     unsure = str(r.get("unsure") or "").strip()[:100]
     if any(c["do"] in topics.BY_GROUP for c in only) and not own:
         unsure = "联系人里还没有分组，先去建好分组，或者改成转发给指定的人"
@@ -1235,7 +1286,7 @@ def ai_draft(text, learn_ids=None, base=None, before=""):
         say = ""                                                # 它说的分组和核对过的对不上：不显示，免得说一套做一套
     return {"found": ways.proven(r.get("found"), src), "send": said_send(said, r.get("send")),
             "topic": topic, "about": about if topic else "", "only": only, "learned": len(past), "missing": missing,
-            "sender": sender, "who": names.get(sender, ""), "keyword": kw, "action": action, "to": to, "cc": cc, "quote": r.get("with_original") is True,
+            "sender": sender, "who": names.get(sender, ""), "keyword": kw, "action": action, "to": to, "cc": cc, "quote": r.get("with_original") is True and not write, "tpl": write,
             "say": say, "unsure": unsure, "n": len(h), "example": h[0]["subject"] if h else ""}
 
 
@@ -1329,6 +1380,9 @@ def ai_edit(rid, text):
         if isinstance(j.get("with_original"), bool) and act == "forward_to" and j["with_original"] != r.get("quote", True):
             out["quote"] = j["with_original"]
             lines.append("转发时带上原邮件" if out["quote"] else "转发时不带原邮件")
+        if act == "forward_to" and said_write(text) and (r.get("quote", True) or r.get("tpl") != said_write(text)):
+            out.update(quote=False, tpl=said_write(text))
+            lines[:] = [x for x in lines if not x.startswith("转发时")] + ["邮件里只放原文"]
     if act == "split" == (na or act):
         by = {g["name"]: g for g in groups}
         for x in j.get("groups") or []:
@@ -1367,8 +1421,8 @@ def apply(rid, ch):
     was, token = on(rid), _keep(engine.load_config(), rid)
     for x in ch.get("routes") or []:
         set_route(rid, x.get("group"), x.get("to"), x.get("cc"), bool(x.get("off")), bool(x.get("reset")))
-    if isinstance(ch.get("quote"), bool) and _rule(rid).get("action") == "forward_to":
-        set_mail(rid, quote=ch["quote"])
+    if (isinstance(ch.get("quote"), bool) or ch.get("tpl") is not None) and _rule(rid).get("action") == "forward_to":
+        set_mail(rid, quote=ch.get("quote"), tpl=ch.get("tpl"))
     if any(k in ch for k in ("keyword", "action", "to", "cc")):
         rid = edit(rid, ch.get("keyword"), ch.get("action"), ch.get("to"), ch.get("cc"))["id"]
     return {"id": rid, "send_off": was and not on(rid), "undo": token}
