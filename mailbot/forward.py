@@ -9,7 +9,7 @@ import shutil
 import tempfile
 import threading
 
-from . import accounts, bodytable, engine, llm, mail, osutil, memory, passing, quote, splitrules, tables, writer, reason, sheetfile, signs
+from . import accounts, bodytable, engine, llm, mail, openview, osutil, memory, passing, quote, splitrules, tables, writer, reason, sheetfile, signs
 from .analyzer import absent, clean_subject, letter, real_attachments
 from .splitter import ALL_REGIONS, IGNORE, SPLIT_VERSION, SUMMARY_RE, Matcher, column_values, norm_prov, sheet_meta, split_excel
 
@@ -1034,7 +1034,8 @@ def preview_path(path, name, max_rows=300, max_cols=40, want=()):
             continue
         sm = meta.get(ws.title) or {}
         hid_r, hid_c = sm.get("hidden", set()), sm.get("hidden_cols", set())
-        rows, total, n_hidden = [], 0, 0
+        rows, total, n_hidden, lost = [], 0, 0, 0
+        (top, left), ys, xs = openview.spot((sm.get("view") or [None])[0]), *(sm.get("view") or [0, 0, 0])[1:]
         for ri, cells in enumerate(ws.iter_rows(max_col=max_cols), 1):
             vals = [fmt_cell(getattr(c, "value", None), getattr(c, "number_format", None)) for c in cells]
             if not any(vals):
@@ -1042,6 +1043,7 @@ def preview_path(path, name, max_rows=300, max_cols=40, want=()):
             total += 1
             h = ri in hid_r
             n_hidden += h
+            lost += not h and bool(ys) and ri < top                      # 冻结线上面的，用 Excel 打开滚不出来
             if len(rows) < max_rows or ri in want:
                 rows.append({"r": ri, "h": h, "c": vals})
         cols = []
@@ -1051,7 +1053,7 @@ def preview_path(path, name, max_rows=300, max_cols=40, want=()):
             for x in rows:
                 x["c"] = [x["c"][c] if c < len(x["c"]) else "" for c in cols]
         sheets.append({"name": ws.title, "rows": rows, "total": total, "truncated": total > len(rows),
-                       "hidden_rows": n_hidden, "hcols": [i for i, c in enumerate(cols) if c + 1 in hid_c]})
+                       "hidden_rows": n_hidden, "lost": lost, "lost_cols": openview.unseen(top, left, ys, xs, (), [c + 1 for c in cols if c + 1 not in hid_c])[1], "hcols": [i for i, c in enumerate(cols) if c + 1 in hid_c]})
     wb.close()
     return {"name": name, "sheets": sheets}
 

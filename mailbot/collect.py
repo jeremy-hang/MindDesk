@@ -15,7 +15,7 @@ import os
 import re
 import shutil
 
-from . import engine, mail, osutil, reason, sheetfile
+from . import engine, mail, openview, osutil, reason, sheetfile
 from .analyzer import clean_subject
 
 openpyxl = osutil.lazy("openpyxl")
@@ -464,7 +464,7 @@ def _stack(w, got, missing, notes, work, out, cfg):
             new.column_dimensions[key].width = dim.width
             new.column_dimensions[key].hidden = dim.hidden
         new.sheet_format = copy.copy(ws.sheet_format)
-        new.freeze_panes = ws.freeze_panes
+        new.views = copy.deepcopy(ws.views)
         for m in ws.merged_cells.ranges:               # 表头区的合并单元格保留
             if m.max_row < data_row:
                 new.merge_cells(str(m))
@@ -485,6 +485,7 @@ def _stack(w, got, missing, notes, work, out, cfg):
             new.cell(max(1, data_row - 1), c, "谁交的")
             for i2, who in whose.items():
                 new.cell(i2, c, who)
+        openview.start(new, lambda r: min(r, data_row - 1))      # 只有表头还在原来的位置
         title = ws.title
         base.remove(ws)
         new.title = title
@@ -515,7 +516,7 @@ def _stack(w, got, missing, notes, work, out, cfg):
             sm.append([x])
     for i, wdt in enumerate([16, 12, 18, 10, 10], 1):
         sm.column_dimensions[openpyxl.utils.get_column_letter(i)].width = wdt
-    base.active = 0
+    openview.tabs(base)
     base.save(out)
     base.close()
     return {"file": out, "got": [g["who"] for g in got], "rows": rows_by, "warnings": warn, "notes": notes}

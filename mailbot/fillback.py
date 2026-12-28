@@ -12,7 +12,7 @@ import copy
 import datetime as dt
 import re
 
-from . import osutil, splitter
+from . import openview, osutil, splitter
 from .splitter import _is_sum_row, sheet_meta
 
 openpyxl = osutil.lazy("openpyxl")
@@ -237,6 +237,7 @@ def insert_rows(ws, adds):
                     v.ref = _shift(v.ref, new)
     for m in merged:                                            # 竖着合并的：新加的行正好在它下面，不跟着变长，只有夹在中间的才变长
         ws.merge_cells(start_row=new(m.min_row), end_row=new(m.max_row), start_column=m.min_col, end_column=m.max_col)
+    openview.follow(ws, new)
     cfs = ConditionalFormattingList()
     for cf in ws.conditional_formatting:
         for rule in cf.rules:
@@ -489,6 +490,8 @@ def fill(master, out, parts, hint=None):
         notes.append("原来的总表里有图表或透视表，合并出来的这份里不带，需要的话把数据贴回原表")
     if book.calculation is not None:
         book.calculation.fullCalcOnLoad = True                  # 打开时把公式重新算一遍
+    for ws in book.worksheets:
+        openview.mend(ws)
     book.save(out)
     book.close()
     return {"filled": sum(did.values()), "rows": rows_of, "blank": blank, "same": [w for w in seen if not did.get(w)], "notes": list(dict.fromkeys(notes)), "added": added}

@@ -12,12 +12,13 @@
 - 拆分列里写城市名（西安、包头……）也能识别；认不出的值单独统计，可以人工指定归属或让 AI 判断；
 - 统计全表行数做核对：原表行数 = 各分组 + 其他分组 + 未识别 + 空白。
 """
+import bisect
 import os
 import re
 import shutil
 import tempfile
 
-from . import osutil, plugins, scenes, tables
+from . import openview, osutil, plugins, scenes, tables
 
 openpyxl = osutil.lazy("openpyxl")
 
@@ -446,7 +447,7 @@ def sheet_meta(path):
                 rid = sh.get("{%s}id" % ns["r"])
                 t = (target.get(rid, "") or "").lstrip("/")
                 t = t if t.startswith("xl/") else "xl/" + t
-                hid, merges, uncomputed, hcols = set(), [], 0, set()
+                hid, merges, uncomputed, hcols, view = set(), [], 0, set(), [None, 0, 0]
                 try:
                     with z.open(t) as fh:
                         data = None
@@ -454,6 +455,10 @@ def sheet_meta(path):
                             tag = el.tag.rsplit("}", 1)[-1]
                             if ev == "start":
                                 data = el if tag == "sheetData" else data
+                                if tag == "sheetView":
+                                    view[0] = view[0] or el.get("topLeftCell")
+                                elif tag == "pane" and str(el.get("state")).startswith("frozen"):
+                                    view[1:] = [int(float(el.get(k) or 0)) for k in ("ySplit", "xSplit")]
                                 continue
                             if tag == "c":
                                 kids = {k.tag.rsplit("}", 1)[-1]: k for k in el}
@@ -477,7 +482,7 @@ def sheet_meta(path):
                 except Exception:
                     pass
                 out["sheets"][sh.get("name")] = {"hidden": hid, "merges": merges, "uncomputed": uncomputed,
-                                                 "hidden_cols": {c for c in hcols if c < 16385}}
+                                                 "hidden_cols": {c for c in hcols if c < 16385}, "view": view}
     except Exception:
         pass
     return out
@@ -907,7 +912,7 @@ def look(path, targets, sheet=None, col=None, vals=None):
     return sh, c, sh.get("headers") or [], data_row, counts, also, [{"sheet": x["sheet"], "col": x.get("col"), "headers": x.get("headers", [])} for x in plan]
 
 
-SPLIT_VERSION = "2026-12-28.1"   # 拆分逻辑有改动就改这个号，旧的拆分缓存自动失效
+SPLIT_VERSION = "2026-12-28.2"   # 拆分逻辑有改动就改这个号，旧的拆分缓存自动失效
 
 
 def _remap_ranges(ranges, rowmap, keep_from):
@@ -1118,9 +1123,12 @@ def _filter_rows(ws, keep_from, col, wanted, vmap, fill_down=True, count_data_on
     if ws.auto_filter and ws.auto_filter.ref:
         try:
             c1, r1, c2, r2 = range_boundaries(ws.auto_filter.ref)
-            ws.auto_filter.ref = f"{get_column_letter(c1)}{r1}:{get_column_letter(c2)}{max(r1, new_last)}"
+            r1 = r1 if r1 < keep_from else rowmap.get(r1)          # 筛选的表头挪了位置就跟着走，不在了就不要筛选
+            ws.auto_filter.ref = f"{get_column_letter(c1)}{r1}:{get_column_letter(c2)}{max(r1, new_last)}" if r1 else None
         except Exception:
             ws.auto_filter.ref = None
+    openview.unhide(ws, keep_from)
+    openview.start(ws, lambda r: r if r < keep_from else keep_from - 1 + bisect.bisect_right(keep_rows, r))
     return n_data if count_data_only else len(keep_rows)
 
 
@@ -1361,9 +1369,10 @@ def _make_group(path, out, keep, split_specs, wanted, vmap, fills=None, ready=No
         if sheet in keep:
             kept_total += _filter_rows(wb[sheet], data_row, col, wanted, vmap, fills.get(sheet, True), count_data_only=True, ready=ready.get(sheet))
     removed = _strip_risky(wb, split_names)
-    wb.active = 0
     for ws in wb.worksheets:
-        ws.sheet_view.tabSelected = ws is wb.worksheets[0]
+        if ws.title not in split_names:                    # 拆过的在拆的时候就调好了
+            openview.start(ws)
+    openview.tabs(wb)
     wb.save(out)
     wb.close()
     ver = verify_split(out, [x for x in split_specs if x[0] in keep], wanted, vmap)
